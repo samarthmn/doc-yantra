@@ -573,7 +573,8 @@ fn one_cell_anchored_picture_with_source_crop_renders() {
     let (laid, _) = render_xlsx(&doc).unwrap();
     assert_eq!(laid.images.len(), 1);
     let original =
-        image::load_from_memory(&std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap()).unwrap();
+        image::load_from_memory(&std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap())
+            .unwrap();
     let cropped_width = match &laid.images[0] {
         EncodedImage::Jpeg { width, .. }
         | EncodedImage::Rgb8 { width, .. }

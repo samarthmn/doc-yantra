@@ -9,7 +9,8 @@ use pdf_core::testkit::sample_pdf;
 
 // Produced with pypdf 6.x from tests/fixtures/samples/pdf/file1.pdf using an empty user
 // password and a non-empty owner password. Old PyMuPDF shipped decrypted output.
-const OWNER_LOCKED: &[u8] = include_bytes!("../../tests/fixtures/samples/pdf/owner-locked-empty-user-pw.pdf");
+const OWNER_LOCKED: &[u8] =
+    include_bytes!("../../tests/fixtures/samples/pdf/owner-locked-empty-user-pw.pdf");
 
 #[test]
 fn owner_locked_page_count_and_extract_succeed() {

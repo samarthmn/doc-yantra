@@ -5,9 +5,9 @@
 //! with a numbering whose levels carry real indents Word honors). The
 //! style's own indent still wins while its own list is in effect.
 
+use office_core::ConvertOptions;
 use office_core::layout::{Item, WordDoc, layout_docx};
 use office_core::testkit::{DOC_NAMESPACES, zip_package};
-use office_core::ConvertOptions;
 
 /// Style `Lbl` binds numId 1 (label list, style ind 357/357). The document
 /// has one paragraph on the style's own list and one overriding with numId 2
@@ -41,9 +41,7 @@ fn paragraph_label_xs(bytes: &[u8]) -> Vec<f64> {
     for page in &laid.pages {
         for item in &page.items {
             if let Item::Glyphs(_) = &item.item {
-                let row = rows
-                    .iter_mut()
-                    .find(|(y, _)| (*y - item.y_pt).abs() < 2.0);
+                let row = rows.iter_mut().find(|(y, _)| (*y - item.y_pt).abs() < 2.0);
                 match row {
                     Some((_, x)) => *x = x.min(item.x_pt),
                     None => rows.push((item.y_pt, item.x_pt)),

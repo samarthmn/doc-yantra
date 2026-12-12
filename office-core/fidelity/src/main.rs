@@ -1396,7 +1396,8 @@ golden_sha256 = "000000000000000000000000000000000000000000000000000000000000000
     #[test]
     fn provenance_uses_creator_when_pdf_producer_is_absent() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let ground_truth = root.join("tests/fixtures/corpus/docx/gdocs-anchors-toc/ground-truth.pdf");
+        let ground_truth =
+            root.join("tests/fixtures/corpus/docx/gdocs-anchors-toc/ground-truth.pdf");
         let bytes = std::fs::read(&ground_truth).expect("read Creator-only Word PDF");
         let metadata = pdf_core::meta::get_metadata(&bytes).expect("read PDF metadata");
         assert!(
@@ -1879,7 +1880,8 @@ mod roundtrip {
     /// (the DocKosha viewer's per-page text depends on it).
     #[test]
     fn pptx_and_xlsx_text_are_selectable() {
-        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/samples");
+        let fixtures =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/samples");
         for (relative, format, needle) in [
             ("pptx/file1.pptx", OfficeFormat::Pptx, "Dummy Document 1"),
             ("xlsx/file1.xlsx", OfficeFormat::Xlsx, "Column A"),

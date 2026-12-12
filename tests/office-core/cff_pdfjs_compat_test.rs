@@ -129,8 +129,10 @@ fn cff_encoding_cmap_is_invertible_for_pdfjs() {
     .expect("repo-committed Noto Sans CJK JP OTF");
     office_core::register_font(&noto).expect("register CJK face");
 
-    let source =
-        std::fs::read(repo_path("../tests/fixtures/samples/cjk-docx/japanese.docx")).expect("CJK fixture");
+    let source = std::fs::read(repo_path(
+        "../tests/fixtures/samples/cjk-docx/japanese.docx",
+    ))
+    .expect("CJK fixture");
     let output = office_core::convert(
         &source,
         office_core::OfficeFormat::Docx,

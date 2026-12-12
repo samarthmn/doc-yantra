@@ -939,7 +939,8 @@ fn evaluate_case(root: &Path, row: &GoldenRow) -> Vec<Finding> {
 fn every_frozen_office_golden_has_an_honest_typed_disposition() {
     let root = root();
     let manifest: Manifest = read_json(&root, "tests/fixtures/corpus/legacy-goldens/manifest.json");
-    let allowlist: Allowlist = read_json(&root, "tests/fixtures/corpus/legacy-parity-allowlist.json");
+    let allowlist: Allowlist =
+        read_json(&root, "tests/fixtures/corpus/legacy-parity-allowlist.json");
     assert_eq!(allowlist.schema_version, 2, "unknown allowlist schema");
 
     let office_rows: Vec<&GoldenRow> = manifest

@@ -608,7 +608,14 @@ fn place(
         x = segment_x + align_offset;
         for &k in indices {
             let a = &atoms[k];
-            let key = (a.face, a.size_pt, a.color, a.underline, a.synthetic_bold, a.link.clone());
+            let key = (
+                a.face,
+                a.size_pt,
+                a.color,
+                a.underline,
+                a.synthetic_bold,
+                a.link.clone(),
+            );
             let same_style = pstyle.as_ref().is_some_and(|style| {
                 style.0 == key.0
                     && style.1 == key.1

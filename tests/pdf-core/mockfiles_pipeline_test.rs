@@ -17,7 +17,10 @@ use serial_test::serial;
 
 /// Reads a file from the workspace-shared mock corpus (sibling of the crate).
 fn mock(rel: &str) -> Vec<u8> {
-    let path = format!("{}/../tests/fixtures/samples/{rel}", env!("CARGO_MANIFEST_DIR"));
+    let path = format!(
+        "{}/../tests/fixtures/samples/{rel}",
+        env!("CARGO_MANIFEST_DIR")
+    );
     std::fs::read(&path).unwrap_or_else(|e| panic!("read mock {path}: {e}"))
 }
 
