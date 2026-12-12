@@ -10,7 +10,8 @@ Every test suite and fixture in the repository lives under this folder.
 | `office-core/` | `cargo test` in `office-core/` | `office-core` integration tests (DOCX/PPTX/XLSX parsing, layout, fonts, PDF emission, envelope parity). |
 | `text-core/` | `cargo test` in `text-core/` | Shaping and bidi tests. |
 | `fidelity/` | `cargo test --release` in `office-core/fidelity/` | Fidelity-harness parity tests against the legacy goldens. |
-| `fixtures/` | — | Shared inputs: `samples/` (csv, md, pdf, docx, pptx, xlsx and image samples), `corpus/` (the fidelity reference corpus and legacy goldens) and `pdf-core/` (small engine fixtures). |
+| `failure-list/` | `node tests/failure-list/run-failure-list.mjs --check` | The Office failure list (DK-26): 432 real and squad-made Office files, each expected to convert or to be refused with a named reason code. See [`failure-list/README.md`](failure-list/README.md). |
+| `fixtures/` | — | Shared inputs: `samples/` (csv, md, pdf, docx, pptx, xlsx and image samples), `corpus/` (the fidelity reference corpus and legacy goldens), `pdf-core/` (small engine fixtures) and `office-probes/` (24 squad-made Office probe files from the failure list, with `manifest.json`). |
 
 Each crate's `Cargo.toml` sets `autotests = false` and lists its integration
 tests from this folder as `[[test]]` targets, so `cargo test` in the crate
@@ -44,6 +45,26 @@ node --test tests/node/all.test.mjs
 - Avoid bare `node --test`: auto-discovery runs each suite directly and again
   through `all.test.mjs`.
 - Requires Node ≥ 18.
+
+## Office failure list
+
+```bash
+node tests/failure-list/run-failure-list.mjs --check
+```
+
+- Converts every real Office file under `fixtures/corpus/` and
+  `fixtures/samples/` and the 395 squad-made probe files with the built Office
+  package (`office-core/wasm/pkg`), and fails on any verdict that differs from
+  `failure-list/expected.json`, on any file where `profile()` and `convert()`
+  disagree, and on any squad-made file whose bytes differ from the generator's
+  manifest. About 11 seconds.
+- Needs Python 3 with Pillow: the runner makes the squad-made files into
+  `tmp/failure-list/made/` with `failure-list/make-probe-files.py` when they are
+  missing. Results go to `tmp/failure-list/` (`results.json`,
+  `failure-list.csv`).
+- An engine change that fixes files updates their entries in `expected.json`
+  in the same commit (`--accept-fixed` flips only refusals that now convert).
+  How to read a failure and how to add files: `failure-list/README.md`.
 
 ## Rust suites
 

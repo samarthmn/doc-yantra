@@ -1,6 +1,7 @@
 import "./package-features.test.mjs";
 import "./office.test.mjs";
 import "./office-coverage.test.mjs";
+import "./failure-list.test.mjs";
 import "./release-contract.test.mjs";
 import "./doc-yantra-font-provider.test.mjs";
 import "./font-cdn-tools.test.mjs";
