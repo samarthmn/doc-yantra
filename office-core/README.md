@@ -139,8 +139,14 @@ the legend).
   (value, category, percentage, series name, legend key, position) and colours
   varied by point, first-slice angle and doughnut hole size. Bars follow
   Office: a bar is `categoryWidth / (n − (n − 1)·overlap/100 + gapWidth/100)`
-  wide for `n` series. Automatic axis scales keep the earlier rule: from zero
-  (or the lowest negative value) to the highest value, in four steps.
+  wide for `n` series. Automatic value axes follow Office (Microsoft KB 214075
+  as corrected by Peltier Tech's Excel tests): the maximum is the first major
+  unit above `max + (max − min)/20`, and the minimum is zero unless the data
+  lie within the top sixth of the maximum, when it is the first major unit at
+  or below `min − (max − min)/20` (negative data mirror this). The automatic
+  major unit is the smallest 1, 2 or 5 × 10ⁿ giving at most ten intervals; a
+  100% axis runs 0% to 100% in steps of 10%. The file's minimum, maximum and
+  major unit win; with only an end fixed, the unit is still a round one.
 - **Styling.** Chart-part `c:spPr` (solid or no fill; line width, colour and
   dash) and `c:txPr` or rich text (size, bold, italic, colour, typeface and
   rotation) are honoured. A part the file leaves unstyled takes Office's

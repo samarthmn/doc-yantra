@@ -1,9 +1,9 @@
 //! Chart axes (DK-19): what `c:catAx`, `c:dateAx` and `c:valAx` say, the
 //! scales they give, where they go in the plot area and how they are drawn.
 //!
-//! Automatic value scales keep the engine's rule: four equal intervals from
-//! zero up to the data's largest value (at least 1), or down to its smallest
-//! when it is negative. The file's minimum, maximum and major unit win.
+//! Automatic value scales follow Office's rule (see `ValueScale::new`): round
+//! ends and a round major unit, from zero unless the data sit in a narrow
+//! band. The file's minimum, maximum and major unit win.
 
 use super::chart_style::{
     Block, Notes, Paragraphs, Pen, Rect, Shape, TextStyle, Title, Typesetter, child, flag, num,
@@ -27,6 +27,8 @@ const TICK: f64 = 4.0;
 const TITLE_GAP: f64 = 4.0;
 /// The most intervals a value axis may have.
 const MAX_INTERVALS: f64 = 1000.0;
+/// The most intervals an automatic major unit gives.
+const AUTO_INTERVALS: f64 = 10.0;
 
 /// What an axis measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,37 +281,142 @@ pub(crate) struct ValueScale {
     pub(crate) reversed: bool,
 }
 
+/// One end of a value scale before its major unit is known.
+#[derive(Debug, Clone, Copy)]
+enum End {
+    /// Used as it is: the file's `c:min` or `c:max`, zero, or a 100 % end.
+    Fixed(f64),
+    /// Rounded out to a whole major unit.
+    Target(f64),
+}
+
+impl End {
+    fn value(self) -> f64 {
+        match self {
+            End::Fixed(value) | End::Target(value) => value,
+        }
+    }
+
+    /// As a minimum: a target becomes the first whole unit at or below it.
+    fn low(self, unit: f64) -> f64 {
+        match self {
+            End::Fixed(value) => value,
+            End::Target(value) => (value / unit + 1e-9).floor() * unit,
+        }
+    }
+
+    /// As a maximum: a target becomes the first whole unit above it.
+    fn high(self, unit: f64) -> f64 {
+        match self {
+            End::Fixed(value) => value,
+            End::Target(value) => ((value / unit + 1e-9).floor() + 1.0) * unit,
+        }
+    }
+}
+
+/// Office's automatic ends for data from `low` to `high` (Microsoft KB 214075
+/// and Peltier Tech; see `ValueScale::new`). A 100 % plot runs to ±1.
+fn automatic_ends(low: f64, high: f64, percent: bool) -> (End, End) {
+    use End::{Fixed, Target};
+    if percent {
+        return match (low < 0.0, high > 0.0) {
+            (true, true) => (Fixed(-1.0), Fixed(1.0)),
+            (true, false) => (Fixed(-1.0), Fixed(0.0)),
+            _ => (Fixed(0.0), Fixed(1.0)),
+        };
+    }
+    // A single value is measured from zero; no data runs from 0 to 1.
+    let (low, high) = match (low, high) {
+        _ if low < high => (low, high),
+        _ if high > 0.0 => (0.0, high),
+        _ if low < 0.0 => (low, 0.0),
+        _ => return (Fixed(0.0), Fixed(1.0)),
+    };
+    let headroom = (high - low) / 20.0;
+    if low >= 0.0 {
+        // Zero, unless the range is at most 1/6 (16.667 %) of the maximum.
+        let min = if high - low > high / 6.0 {
+            Fixed(0.0)
+        } else {
+            Target(low - headroom)
+        };
+        (min, Target(high + headroom))
+    } else if high <= 0.0 {
+        let max = if high - low > -low / 6.0 {
+            Fixed(0.0)
+        } else {
+            Target(high + headroom)
+        };
+        (Target(low - headroom), max)
+    } else {
+        (Target(low - headroom), Target(high + headroom))
+    }
+}
+
+/// The automatic major unit: the smallest 1, 2 or 5 × 10ⁿ that spans `min`
+/// to `max` in at most `AUTO_INTERVALS` intervals once they are rounded out
+/// to it.
+fn round_unit(min: End, max: End) -> f64 {
+    let span = max.value() - min.value();
+    if !span.is_finite() || span <= 0.0 {
+        return 1.0;
+    }
+    // No unit under a tenth of the span fits, so start a decade below it.
+    let first = (span / AUTO_INTERVALS).log10().floor().clamp(-330.0, 330.0) as i32 - 1;
+    for exponent in first..first + 8 {
+        for step in [1.0, 2.0, 5.0] {
+            let unit = decimal(step, exponent);
+            if (max.high(unit) - min.low(unit)) / unit <= AUTO_INTERVALS + 1e-9 {
+                return unit;
+            }
+        }
+    }
+    decimal(1.0, first + 8)
+}
+
+/// `step` × 10^`exponent`, rounded once, so 0.1 or 0.2 is the closest
+/// binary value and the labels print as written.
+fn decimal(step: f64, exponent: i32) -> f64 {
+    // Powers of ten up to 10^22 are exact binary values.
+    let power = |exponent: i32| {
+        if exponent <= 22 {
+            10f64.powi(exponent)
+        } else {
+            10f64.powf(f64::from(exponent))
+        }
+    };
+    if exponent >= 0 {
+        step * power(exponent)
+    } else {
+        step / power(-exponent)
+    }
+}
+
 impl ValueScale {
     /// The scale of `axis` for data from `low` to `high`; `percent` is a
     /// 100 % stacked plot, measured in fractions of one.
+    ///
+    /// Automatic ends follow Microsoft KB 214075 ("XL2000: How Chart Axis
+    /// Limits Are Determined", also Q101939) as corrected by Jon Peltier's
+    /// tests in Excel 2007 and 2010 ("How Excel Calculates Automatic Chart
+    /// Axis Limits", peltiertech.com): the maximum is the first major unit
+    /// above `Ymax + (Ymax − Ymin)/20`; the minimum is zero unless the range
+    /// is at most a sixth of `Ymax`, and then the first major unit at or below
+    /// `Ymin − (Ymax − Ymin)/20` (the KB's divisor of 2 is its typo, Peltier
+    /// found). Negative data mirror this, and data on both sides of zero get
+    /// the headroom at both ends. The same rule serves line, column, bar,
+    /// area and both axes of a scatter chart (Peltier; the KB's scatter
+    /// exception is not what Excel does). A fixed `c:min` or `c:max` stands
+    /// in for `Ymin` or `Ymax`. Office does not document the automatic major
+    /// unit; it is the smallest 1, 2 or 5 × 10ⁿ giving at most ten intervals
+    /// (`round_unit`), which gives Office's own default charts their axes.
     pub(crate) fn new(axis: &Axis, low: f64, high: f64, percent: bool) -> Result<Self> {
-        let (auto_min, auto_max) = if percent {
-            match (low < 0.0, high > 0.0) {
-                (true, true) => (-1.0, 1.0),
-                (true, false) => (-1.0, 0.0),
-                _ => (0.0, 1.0),
-            }
-        } else if low >= 0.0 {
-            (0.0, high.max(1.0))
-        } else if high <= 0.0 {
-            (low.min(-1.0), 0.0)
-        } else {
-            (low, high)
-        };
-        // An explicit major unit moves the automatic ends out to whole units.
-        let (mut min, mut max) = match axis.major {
-            Some(unit) => (
-                (auto_min / unit + 1e-9).floor() * unit,
-                (auto_max / unit - 1e-9).ceil() * unit,
-            ),
-            None => (auto_min, auto_max),
-        };
-        if let Some(explicit) = axis.min {
-            min = explicit;
-        }
-        if let Some(explicit) = axis.max {
-            max = explicit;
-        }
+        let (auto_min, auto_max) =
+            automatic_ends(axis.min.unwrap_or(low), axis.max.unwrap_or(high), percent);
+        let min_end = axis.min.map_or(auto_min, End::Fixed);
+        let max_end = axis.max.map_or(auto_max, End::Fixed);
+        let mut major = axis.major.unwrap_or_else(|| round_unit(min_end, max_end));
+        let (mut min, mut max) = (min_end.low(major), max_end.high(major));
         if max <= min {
             let unit = axis.major.unwrap_or_else(|| min.abs().max(1.0));
             if axis.max.is_some() && axis.min.is_none() {
@@ -317,8 +424,13 @@ impl ValueScale {
             } else {
                 max = min + unit;
             }
+            if axis.major.is_none() {
+                major = round_unit(End::Fixed(min), End::Fixed(max));
+            }
         }
-        let major = axis.major.unwrap_or((max - min) / 4.0);
+        if !min.is_finite() || !max.is_finite() {
+            return Err(refuse(format!("value scale out of range on {}", axis.name)));
+        }
         if !major.is_finite() || major <= 0.0 || (max - min) / major > MAX_INTERVALS {
             return Err(refuse(format!(
                 "major unit {major} gives more than {MAX_INTERVALS} intervals on {}",

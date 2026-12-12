@@ -1628,8 +1628,12 @@ fn pptx_chart_completions_render_stacks_area_doughnut_and_value_labels() {
             );
         }
         if name == "percent" {
+            // Office's automatic 100% axis runs 0% to 100% in steps of 10%.
             assert!(
-                text.contains("25%"),
+                ["30%", "90%", "100%"]
+                    .iter()
+                    .all(|label| text.contains(label))
+                    && !text.contains("25%"),
                 "percent axis labels missing: {text:?}"
             );
         }

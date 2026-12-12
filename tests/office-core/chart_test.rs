@@ -74,6 +74,8 @@ fn num_cache(values: &[f64]) -> String {
 struct Spec {
     kind: &'static str,
     series: Vec<(&'static str, Vec<f64>)>,
+    /// A scatter chart's x values.
+    x_values: Vec<f64>,
     title: String,
     legend: Option<&'static str>,
     legend_overlay: bool,
@@ -107,6 +109,7 @@ impl Spec {
         Spec {
             kind,
             series: vec![("North", NORTH.to_vec()), ("South", SOUTH.to_vec())],
+            x_values: vec![1.0, 2.0, 3.0, 4.0],
             title: OFFICE_TITLE.to_string(),
             legend: Some("b"),
             legend_overlay: false,
@@ -187,7 +190,7 @@ impl Spec {
         let body = if family == "scatter" {
             format!(
                 r#"<c:xVal><c:numRef><c:f>Sheet1!$A$2:$A$5</c:f>{}</c:numRef></c:xVal><c:yVal><c:numRef><c:f>Sheet1!${col}$2:${col}$5</c:f>{}</c:numRef></c:yVal><c:smooth val="{smooth}"/>"#,
-                num_cache(&[1.0, 2.0, 3.0, 4.0]),
+                num_cache(&self.x_values),
                 num_cache(values)
             )
         } else {
@@ -738,6 +741,42 @@ fn close(actual: f64, expected: f64, what: &str) {
     );
 }
 
+/// The numbers among `words` that `keep` picks, lowest first: a chart's
+/// value-axis labels when it shows no data labels.
+fn numbers(words: &[Word], keep: impl Fn(&Word) -> bool) -> Vec<f64> {
+    let mut numbers: Vec<f64> = words
+        .iter()
+        .filter(|word| keep(word))
+        .filter_map(|word| word.text.parse().ok())
+        .collect();
+    numbers.sort_by(f64::total_cmp);
+    numbers
+}
+
+/// `count` values from `from` in steps of `step`, as labels show them.
+fn ladder(from: f64, step: f64, count: usize) -> Vec<f64> {
+    (0..count)
+        .map(|index| ((from + step * index as f64) * 1e9).round() / 1e9)
+        .collect()
+}
+
+/// Asserts that each chart converts in every format with exactly the
+/// value-axis labels expected.
+fn assert_value_labels(cases: &[(&str, Spec, Vec<f64>)]) {
+    for format in FORMATS {
+        for (label, spec, expected) in cases {
+            let bytes = chart_package(format, &spec.xml());
+            converts(format, &bytes, label);
+            let words = words_of(&chart_scene(format, &bytes));
+            assert_eq!(
+                numbers(&words, |_| true),
+                *expected,
+                "{label} {format:?}: value-axis labels"
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------- types
 
 #[test]
@@ -1107,9 +1146,12 @@ fn axis_minimum_maximum_and_major_unit_set_the_scale() {
             13.0 / 4.0,
             "bars start at the minimum",
         );
-        let words = words_of(&scene);
-        word(&words, "5", "minimum");
-        word(&words, "20", "maximum");
+        // The labels start at the minimum, in the round unit for 5..20.
+        assert_eq!(
+            numbers(&words_of(&scene), |_| true),
+            ladder(5.0, 2.0, 8),
+            "{format:?}: min and max"
+        );
 
         let bytes = chart_package(format, &unit.xml());
         converts(format, &bytes, "major unit");
@@ -1311,6 +1353,170 @@ fn vary_colors_gives_each_point_its_own_colour() {
     }
 }
 
+// ---------------------------------------------------------------- automatic scales
+
+// Office's automatic value axis (Microsoft KB 214075, as corrected and tested
+// by Peltier Tech): the maximum is the first major unit above
+// Ymax + (Ymax − Ymin)/20, the minimum is zero unless Ymin is at least 5/6
+// of Ymax, and the major unit is round.
+
+#[test]
+fn automatic_scale_rounds_negative_columns_out_to_whole_units() {
+    let negative = Spec {
+        series: vec![
+            ("North", vec![12.0, -5.0, 9.0, 18.0]),
+            ("South", vec![-3.0, 11.0, 14.0, 13.0]),
+        ],
+        legend: None,
+        ..Spec::new("col")
+    };
+    // −5 − 23/20 rounds down to −10 and 18 + 23/20 up to 20, in fives.
+    assert_value_labels(&[("negative columns", negative, ladder(-10.0, 5.0, 7))]);
+}
+
+#[test]
+fn automatic_scale_starts_positive_data_at_zero() {
+    // 9..18: 9 is under 5/6 of 18, so the axis starts at zero; 18 + 9/20
+    // rounds up to 20 in twos. Stacks reach 31: 31 + 31/20 rounds up to 35.
+    assert_value_labels(&[
+        ("positive columns", Spec::new("col"), ladder(0.0, 2.0, 11)),
+        ("positive bars", Spec::new("bar"), ladder(0.0, 2.0, 11)),
+        ("positive line", Spec::new("line"), ladder(0.0, 2.0, 11)),
+        (
+            "stacked columns",
+            Spec::new("col-stacked"),
+            ladder(0.0, 5.0, 8),
+        ),
+    ]);
+    for format in FORMATS {
+        let bytes = chart_package(format, &Spec::new("col-percent").xml());
+        converts(format, &bytes, "100% columns");
+        let words = words_of(&chart_scene(format, &bytes));
+        for step in 0..=10 {
+            word(&words, &format!("{}%", step * 10), "100% axis");
+        }
+        assert_eq!(count(&words, "25%"), 0, "{format:?}: steps of 10%");
+    }
+}
+
+#[test]
+fn automatic_scale_lifts_a_narrow_range_off_zero() {
+    let narrow = Spec {
+        series: vec![("North", vec![95.0, 97.0, 100.0, 98.0])],
+        ..Spec::new("line")
+    };
+    // At exactly 5/6 of the maximum the minimum leaves zero; just under it,
+    // the axis still starts at zero.
+    let five_sixths = Spec {
+        series: vec![("North", vec![10.0, 12.0, 11.0, 12.0])],
+        ..Spec::new("line")
+    };
+    let under = Spec {
+        series: vec![("North", vec![9.9, 12.0, 11.0, 12.0])],
+        ..Spec::new("line")
+    };
+    assert_value_labels(&[
+        // 95 − 5/20 rounds down to 94 and 100 + 5/20 up to 101, in ones.
+        ("narrow line", narrow, ladder(94.0, 1.0, 8)),
+        // 10 − 2/20 rounds down to 9.5 and 12 + 2/20 up to 12.5, in halves.
+        ("five sixths", five_sixths, ladder(9.5, 0.5, 7)),
+        ("under five sixths", under, ladder(0.0, 2.0, 8)),
+    ]);
+}
+
+#[test]
+fn explicit_ends_with_an_automatic_unit_pick_a_round_unit() {
+    let maximum = Spec {
+        val_scaling: r#"<c:max val="25"/>"#.into(),
+        legend: None,
+        ..Spec::new("col")
+    };
+    // A fixed minimum stands in for Ymin: 18 + (18 − 6)/20 rounds up to 20.
+    let minimum = Spec {
+        val_scaling: r#"<c:min val="6"/>"#.into(),
+        legend: None,
+        ..Spec::new("col")
+    };
+    assert_value_labels(&[
+        ("explicit maximum", maximum, ladder(0.0, 5.0, 6)),
+        ("explicit minimum", minimum, ladder(6.0, 2.0, 8)),
+    ]);
+}
+
+#[test]
+fn automatic_scale_measures_one_value_or_none_from_zero() {
+    let flat = |values: Vec<f64>| Spec {
+        series: vec![("North", values)],
+        legend: None,
+        ..Spec::new("col")
+    };
+    assert_value_labels(&[
+        ("one value", flat(vec![5.0; 4]), ladder(0.0, 1.0, 7)),
+        (
+            "one negative value",
+            flat(vec![-5.0; 4]),
+            ladder(-6.0, 1.0, 7),
+        ),
+        ("zeros", flat(vec![0.0; 4]), ladder(0.0, 0.1, 11)),
+    ]);
+}
+
+#[test]
+fn office_default_chart_data_gets_office_default_axes() {
+    // The data Office puts in a new column chart, and the axes it draws:
+    // 0 to 6 in ones; stacked, 0 to 14 in twos.
+    let series = vec![
+        ("North", vec![4.3, 2.5, 3.5, 4.5]),
+        ("South", vec![2.4, 4.4, 1.8, 2.8]),
+        ("East", vec![2.0, 2.0, 3.0, 5.0]),
+    ];
+    assert_value_labels(&[
+        (
+            "default column",
+            Spec {
+                series: series.clone(),
+                ..Spec::new("col")
+            },
+            ladder(0.0, 1.0, 7),
+        ),
+        (
+            "default stacked column",
+            Spec {
+                series,
+                ..Spec::new("col-stacked")
+            },
+            ladder(0.0, 2.0, 8),
+        ),
+    ]);
+    // A new scatter chart: x from 0 to 3 and y from 0 to 3.5, in halves.
+    let scatter = Spec {
+        series: vec![("North", vec![2.7, 3.2, 0.8])],
+        x_values: vec![0.7, 1.8, 2.6],
+        ..Spec::new("scatter")
+    };
+    for format in FORMATS {
+        let bytes = chart_package(format, &scatter.xml());
+        converts(format, &bytes, "default scatter");
+        let words = words_of(&chart_scene(format, &bytes));
+        let bottom = words
+            .iter()
+            .filter(|word| word.text.parse::<f64>().is_ok())
+            .map(|word| word.y)
+            .fold(f64::MIN, f64::max);
+        let on_x = |word: &Word| (word.y - bottom).abs() < 0.01;
+        assert_eq!(
+            numbers(&words, on_x),
+            ladder(0.0, 0.5, 7),
+            "{format:?}: x axis"
+        );
+        assert_eq!(
+            numbers(&words, |word| !on_x(word)),
+            ladder(0.0, 0.5, 8),
+            "{format:?}: y axis"
+        );
+    }
+}
+
 // ---------------------------------------------------------------- combos
 
 #[test]
@@ -1332,18 +1538,29 @@ fn column_and_line_combos_convert_on_one_or_two_value_axes() {
                 .any(|pen| pen.color == ACCENT2 && (pen.width - 2.25).abs() < 1e-9),
             "{format:?}: the line is drawn"
         );
-        let words = words_of(&scene);
-        word(&words, "13.5", "one axis");
-        assert_eq!(count(&words, "3.5"), 0, "{format:?}: one value axis");
+        assert_eq!(
+            numbers(&words_of(&scene), |_| true),
+            ladder(0.0, 2.0, 11),
+            "{format:?}: one value axis"
+        );
 
         let bytes = chart_package(format, &office_combo(true, "lineChart"));
         converts(format, &bytes, "combo on two axes");
         let scene = chart_scene(format, &bytes);
         let words = words_of(&scene);
-        let primary = word(&words, "13.5", "primary axis");
-        let secondary = word(&words, "10.5", "secondary axis");
-        let q4 = word(&words, "Q4", "secondary");
-        assert!(primary.x < q4.x && secondary.x > q4.x, "{format:?}");
+        let q1 = word(&words, "Q1", "primary").x;
+        let q4 = word(&words, "Q4", "secondary").x;
+        assert_eq!(
+            numbers(&words, |word| word.x < q1),
+            ladder(0.0, 2.0, 11),
+            "{format:?}: primary axis"
+        );
+        // South alone runs 9..14: 14 + 5/20 rounds up to 16.
+        assert_eq!(
+            numbers(&words, |word| word.x > q4),
+            ladder(0.0, 2.0, 9),
+            "{format:?}: secondary axis"
+        );
     }
 }
 
