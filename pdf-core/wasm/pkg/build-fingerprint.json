@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "c589aed7a943db205db83640384cceb230700c6f375feee98425ffd800b8fb95",
+  "sourceHash": "03d1cba81e79c7301a510b22ac8e0f0d0e0c258bacc6995f4b936062ca4d8974",
   "fileCount": 44,
-  "artifactHash": "91687b4c5339e13db2f47965cc694ab34d5cfe8614dea5217d014f6e5ae6dfab",
+  "artifactHash": "4d71d7b5456170e27714cde8c1278839e4fca350d1e2c8a1065a968672f29412",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -27,8 +27,8 @@
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "c40108638b2bae2d6c45753d3993dbb0fee4127e4b84f042e3d5b6762c424c01",
-      "byteLength": 1256
+      "sha256": "1a3018584c3a9f17b390254d52369c5103ac8c7987fb094967c730d98161846c",
+      "byteLength": 5097
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",

@@ -85,6 +85,14 @@ browser ESM entry point.
 exports for DOCX/PPTX/XLSX, plus host font registration and worker APIs. It is
 fontless by default and fails closed outside its supported envelope.
 
+PowerPoint shapes are drawn from Ecma's ECMA-376 preset table (all 187 preset
+types), with dashed, compound and arrow-ended lines, theme styles, picture
+frames and shape links. A shadow, glow, soft edge or reflection is left out and
+both the profile and the conversion carry the warning `effect_omitted`, whose
+detail names the effect and the shape. 3D shapes still refuse with
+`unknown_element` and warped text with `word_art`. See
+[`office-core/README.md`](office-core/README.md#powerpoint-shapes).
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.

@@ -18,7 +18,8 @@ use crate::oxml::sml::{
     Worksheet,
 };
 use crate::oxml::{Rgb, Rgba};
-use crate::pptx::geometry::{Contour, evaluate_shape, resolve_colorspec};
+use crate::pptx::geometry::{Contour, evaluate_shape, resolve_colorspec, shade_color};
+use crate::pptx::presets::PathFill;
 use crate::profile::Warning;
 use crate::resource_limits::{PageBudget, try_reserve};
 use crate::text::shape;
@@ -547,7 +548,7 @@ fn render_drawings(
                     }),
                     ..ShapeProps::default()
                 };
-                let contours = evaluate_shape(
+                let outline = evaluate_shape(
                     &props,
                     Xfrm {
                         w_pt: width,
@@ -556,21 +557,30 @@ fn render_drawings(
                         ..Xfrm::default()
                     },
                 )?;
-                if let Some(fill) = fill {
-                    fill_shape_contours(&contours, x, y, resolve_colorspec(&doc.theme, fill), page);
-                }
-                if let Some((line, width_pt)) = line {
-                    stroke_shape_contours(
-                        &contours,
-                        x,
-                        y,
-                        Stroke {
-                            width_pt: *width_pt,
-                            color: resolve_colorspec(&doc.theme, line),
-                            dash: None,
-                        },
-                        page,
-                    );
+                // Each preset path is filled (in its fill mode's shade) and
+                // stroked only as its own flags say, in drawing order.
+                for path in &outline.paths {
+                    if let Some(fill) = fill
+                        && path.fill != PathFill::None
+                    {
+                        let color = shade_color(resolve_colorspec(&doc.theme, fill), path.fill);
+                        fill_shape_contours(&path.contours, x, y, color, page);
+                    }
+                    if let Some((line, width_pt)) = line
+                        && path.stroke
+                    {
+                        stroke_shape_contours(
+                            &path.contours,
+                            x,
+                            y,
+                            Stroke {
+                                width_pt: *width_pt,
+                                color: resolve_colorspec(&doc.theme, line),
+                                dash: None,
+                            },
+                            page,
+                        );
+                    }
                 }
             }
             XlsxDrawing::Note { text, fill, .. } => {

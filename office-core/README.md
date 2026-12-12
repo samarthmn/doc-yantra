@@ -21,7 +21,7 @@ predictive `DocProfile` router contract.
 | Format | Status | Notes |
 |---|---|---|
 | DOCX | validated v1 envelope | paragraphs/runs (including paragraph-mark `rPr`), style cascade, lists, tables (nested/merges), headers/footers, sequential footnotes/endnotes, cross-paragraph field results, PAGE/NUMPAGES fields, tab leaders, internal link destinations, inline images, bounded page/paragraph anchors (including multiple anchors), floating-table side wrap, continuously balanced multi-column section bands, decimal measurements, sections, breaks, tracked-changes final view |
-| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, rectangular fills, pictures, tables; non-rectangular geometry fails closed |
+| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, all 187 ECMA-376 preset shapes and custom geometry, line dashes/caps/joins/compound lines/arrowheads, `p:style` theme styles, pictures (preset frames clip them), shape and text links, tables; 3D and warped text fail closed |
 | XLSX | print v1 | number-format engine, MDW column widths, gridlines, cell fills, multi-sheet pagination |
 
 ## Envelope (summary)
@@ -55,8 +55,10 @@ silently omits an out-of-envelope anchor.
 
 Supported conversions may report additive warning codes without changing the
 profile/convert verdict: `bullet_substituted` for a deterministic fallback
-bullet and `floating_table_block_fallback` when a side-wrapped table leaves less
-than the 36 pt text window and is laid out as a block instead. Bundled faces
+bullet, `floating_table_block_fallback` when a side-wrapped table leaves less
+than the 36 pt text window and is laid out as a block instead, and
+`effect_omitted` when a PowerPoint shadow, glow, soft edge or reflection is left
+out (see [PowerPoint shapes](#powerpoint-shapes)). Bundled faces
 cover the supported superscript code points in the U+207x block as actual
 glyphs; an uncovered superscript fails closed with `missing_glyph` rather than
 being synthesized.
@@ -66,7 +68,9 @@ Other representative envelope misses include:
 - legacy binary (`.doc`/`.ppt`/`.xls`) → `legacy_format`; encrypted → `encrypted`
 - feature forms outside their documented bounded subsets
 - charts, SmartArt, OLE, WordArt, equations
-- PPTX non-rectangular preset geometry and custom geometry
+- PPTX 3D shapes and scenes (`a:scene3d`, `a:sp3d`) → `unknown_element`,
+  warped text (`a:prstTxWarp`) → `word_art`, and a shape link to a target
+  text links also refuse → `hyperlink`
 - complex-script (Arabic/Indic/Thai) and RTL; CJK without a covering font
   (hosts register the pan-CJK Noto Sans/Serif CJK faces — serif lineages such
   as SimSun/MingLiU/Mincho/Batang substitute the Serif sibling, bold CJK runs
@@ -77,6 +81,40 @@ Other representative envelope misses include:
 - packages past the decompression budgets (entry count, 64 MiB per part,
   proportional total) → `decompression_limit` — an envelope miss, not corruption
 - anything genuinely unknown → `unknown_element`
+
+## PowerPoint shapes
+
+Every preset shape type in ECMA-376 (`ST_ShapeType`, 187 names) is drawn from
+Ecma's own `presetShapeDefinitions.xml` (Part 1, 5th edition), committed
+unchanged in `src/pptx/presets/` and parsed once. Its source, hashes and
+Ecma's notice are in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
+The table has no `upArrow`, so `upArrow` is the table's `downArrow` mirrored
+top to bottom. Guides, adjustments and arcs follow the table, paths marked
+`darken`/`darkenLess`/`lighten`/`lightenLess` are shaded 40%/20% toward black
+or white, and text sits in the preset's text rectangle.
+
+- **Lines.** Preset and custom dashes, caps, joins and the miter limit become
+  PDF line settings. Compound lines (`dbl`, `thickThin`, `thinThick`, `tri`)
+  are cut from one stroke with a luminosity soft mask at Ecma's ratios; the
+  first line of an uneven pair is on the left of the path's direction (the
+  outside of a clockwise shape). Arrowheads (`triangle`, `stealth`, `diamond`,
+  `oval`, `arrow`; `sm`/`med`/`lg`) are drawn on every line and connector.
+- **Theme styles.** `p:style` fill, line, effect and font references resolve
+  against the theme's `a:fmtScheme`; `phClr` takes the reference colour and an
+  explicit `p:spPr` setting wins. A reference with no theme style fails closed
+  with `unknown_element`.
+- **Soft effects.** Shadows (`a:outerShdw`, `a:innerShdw`, `a:prstShdw`),
+  `a:glow`, `a:softEdge` and `a:reflection`, set on the shape or through its
+  theme effect style, are left out. `profile()` and `convert()` both report
+  the warning `effect_omitted`; the detail names the effect and the shape.
+- **Pictures.** A picture whose frame is a non-rectangular preset is clipped
+  to that shape's path.
+- **Links.** A shape's `a:hlinkClick` becomes a PDF link over the shape, with
+  exactly the targets text links allow (web, `mailto:` and slide links);
+  anything else fails closed with `hyperlink`.
+
+A path the engine cannot draw faithfully fails closed with `shape_geometry`
+naming the shape (for example a picture fill on a darkened path).
 
 ## Quick start
 

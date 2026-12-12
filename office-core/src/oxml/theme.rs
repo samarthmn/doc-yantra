@@ -2,6 +2,7 @@
 //! color resolution (`resolve_color`) shared by WML `themeColor` attributes and
 //! PPTX `a:schemeClr`.
 
+use super::pml::{Fill, LineProps, parse_effect_list, parse_line_props, parse_one_fill};
 use super::{A, Node, Rgb, Rgba, attr, child, children, parse_f64};
 use crate::Result;
 use std::collections::HashMap;
@@ -29,6 +30,74 @@ pub struct Theme {
     /// `w:themeFontLang/@w:eastAsia` from settings — selects which script
     /// font an East Asian theme reference resolves to (Word behavior).
     pub east_asia_lang: Option<String>,
+    /// The formatting styles (`a:fmtScheme`) that `p:style` references index.
+    pub format_scheme: FormatScheme,
+}
+
+/// A theme's formatting styles (`a:fmtScheme`). Colors inside are usually the
+/// `phClr` placeholder, which the referencing style supplies.
+#[derive(Debug, Clone, Default)]
+pub struct FormatScheme {
+    /// `a:fillStyleLst`, referenced by `a:fillRef` 1 to 999.
+    pub fills: Vec<Fill>,
+    /// `a:bgFillStyleLst`, referenced by `a:fillRef` 1001 and up.
+    pub background_fills: Vec<Fill>,
+    /// `a:lnStyleLst`, referenced by `a:lnRef`.
+    pub lines: Vec<LineProps>,
+    /// `a:effectStyleLst`, referenced by `a:effectRef`.
+    pub effects: Vec<EffectStyle>,
+}
+
+/// One theme effect style (`a:effectStyle`).
+#[derive(Debug, Clone, Default)]
+pub struct EffectStyle {
+    /// Soft effects it applies (left out with a warning), as `a:` names.
+    pub effects: Vec<String>,
+    /// Effects outside what is drawn or left out (3D, blur, …), which refuse.
+    pub unsupported: Vec<String>,
+}
+
+impl FormatScheme {
+    fn parse(node: Node) -> FormatScheme {
+        let fills = |name| -> Vec<Fill> {
+            child(node, A, name)
+                .into_iter()
+                .flat_map(children)
+                .map(|fill| parse_one_fill(fill).unwrap_or_else(Fill::Unsupported))
+                .collect()
+        };
+        let lines = child(node, A, "lnStyleLst")
+            .into_iter()
+            .flat_map(children)
+            .filter(|line| line.tag_name().name() == "ln")
+            .map(parse_line_props)
+            .collect();
+        let effects = child(node, A, "effectStyleLst")
+            .into_iter()
+            .flat_map(children)
+            .filter(|style| style.tag_name().name() == "effectStyle")
+            .map(|style| {
+                let mut parsed = EffectStyle::default();
+                for part in children(style) {
+                    match part.tag_name().name() {
+                        "effectLst" => {
+                            let (effects, unsupported) = parse_effect_list(part);
+                            parsed.effects.extend(effects);
+                            parsed.unsupported.extend(unsupported);
+                        }
+                        other => parsed.unsupported.push(format!("a:{other}")),
+                    }
+                }
+                parsed
+            })
+            .collect();
+        FormatScheme {
+            fills: fills("fillStyleLst"),
+            background_fills: fills("bgFillStyleLst"),
+            lines,
+            effects,
+        }
+    }
 }
 
 impl Theme {
@@ -59,6 +128,9 @@ impl Theme {
             theme.minor_complex_script = script_typeface(font_scheme, "minorFont", "cs");
             theme.major_script_fonts = script_font_list(font_scheme, "majorFont");
             theme.minor_script_fonts = script_font_list(font_scheme, "minorFont");
+        }
+        if let Some(format_scheme) = child(elements, A, "fmtScheme") {
+            theme.format_scheme = FormatScheme::parse(format_scheme);
         }
         Ok(theme)
     }

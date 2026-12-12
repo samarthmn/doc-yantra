@@ -975,7 +975,7 @@ fn item_has_rgb(item: &Item, expected: (u8, u8, u8)) -> bool {
                     .as_ref()
                     .is_some_and(|stroke| matches(&stroke.color))
         }
-        Item::Clip { items, .. } => items
+        Item::Clip { items, .. } | Item::Styled { items, .. } => items
             .iter()
             .any(|positioned| item_has_rgb(&positioned.item, expected)),
         Item::SemanticText(_)

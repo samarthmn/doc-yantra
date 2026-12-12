@@ -622,7 +622,7 @@ fn parse_xdr_shape(
         .and_then(|node| node.attribute("prst"))
         .unwrap_or("rect")
         .to_string();
-    if !crate::pptx::geometry::supports_preset(&preset) {
+    if !crate::pptx::geometry::supports_legacy_preset(&preset) {
         return Err(DrawingReason {
             code: UnsupportedCode::ShapeGeometry,
             detail: format!("unsupported xlsx preset:{preset}"),

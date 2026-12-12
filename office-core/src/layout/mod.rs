@@ -154,6 +154,51 @@ pub enum Item {
         /// The link destination.
         target: LinkTarget,
     },
+    /// A group painted with line settings, and optionally through a soft mask,
+    /// that the other primitives cannot express.
+    Styled {
+        /// Graphics state applied while the children paint.
+        style: GraphicsStyle,
+        /// Children positioned relative to the containing [`Positioned`].
+        items: Vec<Positioned>,
+    },
+}
+
+/// Graphics state for an [`Item::Styled`] group. `None` keeps the PDF default.
+#[derive(Debug, Clone, Default)]
+pub struct GraphicsStyle {
+    /// Line cap for every stroke in the group.
+    pub line_cap: Option<StrokeCap>,
+    /// Line join for every stroke in the group.
+    pub line_join: Option<StrokeJoin>,
+    /// Miter limit (a ratio of the line width, at least 1).
+    pub miter_limit: Option<f64>,
+    /// A luminosity soft mask, positioned like the group's children: the
+    /// group shows where the mask paints white and is hidden where it paints
+    /// black or nothing.
+    pub soft_mask: Option<Vec<Positioned>>,
+}
+
+/// How a stroke ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeCap {
+    /// Square end at the end point.
+    Butt,
+    /// Semicircular end.
+    Round,
+    /// Square end extending half the line width past the end point.
+    Square,
+}
+
+/// How two stroke segments meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeJoin {
+    /// Sharp corner, limited by the miter limit.
+    Miter,
+    /// Rounded corner.
+    Round,
+    /// Cut-off corner.
+    Bevel,
 }
 
 /// One command in a general vector path.

@@ -63,14 +63,25 @@ fn render_shapes(
                     present: true,
                     ..Xfrm::default()
                 });
-                let contours = evaluate_shape(props, xfrm).map_err(|error| match error {
+                let outline = evaluate_shape(props, xfrm).map_err(|error| match error {
                     OfficeError::Unsupported { detail, .. } => {
                         OfficeError::unsupported(UnsupportedCode::SmartArt, detail)
                     }
                     other => other,
                 })?;
-                let commands = contours
+                // Filled paths and stroked paths, each merged into one path.
+                let fill_commands: Vec<_> = outline
+                    .paths
                     .iter()
+                    .filter(|path| path.fill != crate::pptx::presets::PathFill::None)
+                    .flat_map(|path| path.contours.iter())
+                    .flat_map(|contour| contour.commands.iter().copied())
+                    .collect();
+                let stroke_commands: Vec<_> = outline
+                    .paths
+                    .iter()
+                    .filter(|path| path.stroke)
+                    .flat_map(|path| path.contours.iter())
                     .flat_map(|contour| contour.commands.iter().copied())
                     .collect();
                 let fill = match props.fill.as_ref() {
@@ -91,18 +102,30 @@ fn render_shapes(
                     color: resolve_colorspec(theme, &line.color),
                     dash: None,
                 });
-                items.push(Positioned {
-                    x_pt: xfrm.x_pt,
-                    y_pt: xfrm.y_pt,
-                    item: Item::Path {
-                        commands,
-                        paint: PathPaint {
-                            fill,
-                            stroke,
-                            fill_rule: FillRule::NonZero,
-                        },
-                    },
-                });
+                let mut push_path = |commands: Vec<_>, fill, stroke| {
+                    if !commands.is_empty() {
+                        items.push(Positioned {
+                            x_pt: xfrm.x_pt,
+                            y_pt: xfrm.y_pt,
+                            item: Item::Path {
+                                commands,
+                                paint: PathPaint {
+                                    fill,
+                                    stroke,
+                                    fill_rule: FillRule::NonZero,
+                                },
+                            },
+                        });
+                    }
+                };
+                if fill_commands == stroke_commands {
+                    push_path(fill_commands, fill, stroke);
+                } else {
+                    push_path(fill_commands, fill, None);
+                    if stroke.is_some() {
+                        push_path(stroke_commands, None, stroke);
+                    }
+                }
                 if let Some(text) = text {
                     let source = basic_text_source(text)?;
                     if !source.is_empty() {

@@ -382,8 +382,11 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
     use crate::oxml::pml::{ShapeElem, TextBody, TextRun};
     use crate::pptx::PptxDoc;
     use crate::pptx::assemble::Category;
-    use crate::pptx::geometry::{evaluate_shape, supports_preset};
+    use crate::pptx::geometry::{
+        evaluate_shape, picture_frame, shaded_picture_fill, supports_preset,
+    };
     use crate::pptx::inherit::resolve_text_body;
+    use crate::pptx::style::{apply_font_ref, apply_shape_style, effect_warnings};
 
     let doc = PptxDoc::open(bytes, opts)?;
     let mut profile = DocProfile::new("pptx");
@@ -551,6 +554,8 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                         continue;
                     }
                     *shape_count += 1;
+                    // `p:style` fills in what `p:spPr` leaves out, as when drawing.
+                    let props = &apply_shape_style(props, theme);
                     for detail in &props.unsupported {
                         profile.add_reason_deduped(UnsupportedCode::UnknownElement, detail.clone());
                     }
@@ -568,9 +573,14 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                         present: true,
                         ..Default::default()
                     });
-                    if let Err(error) = evaluate_shape(props, xfrm) {
-                        profile
-                            .add_reason_deduped(UnsupportedCode::ShapeGeometry, error.to_string());
+                    match evaluate_shape(props, xfrm) {
+                        Err(error) => profile
+                            .add_reason_deduped(UnsupportedCode::ShapeGeometry, error.to_string()),
+                        Ok(outline) => {
+                            if let Some(detail) = shaded_picture_fill(props, &outline) {
+                                profile.add_reason_deduped(UnsupportedCode::ShapeGeometry, detail);
+                            }
+                        }
                     }
                     if let Some(warp) = &props.text_warp
                         && warp != "textNoShape"
@@ -584,12 +594,28 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                     if let Some(fill) = &props.fill {
                         profile_pptx_fill(fill, theme, profile, doc, rels);
                     }
+                    for warning in effect_warnings(props) {
+                        profile.add_warning_deduped(warning);
+                    }
+                    // A shape link allows exactly the targets a text link does.
+                    if let Some(rel_id) = &props.hlink
+                        && doc.link_target(rels, rel_id).is_none()
+                    {
+                        profile.add_reason_deduped(
+                            UnsupportedCode::Hyperlink,
+                            format!("unsupported hyperlink relationship {rel_id}"),
+                        );
+                    }
                     if let Some(body) = text {
-                        let resolved_body = inheritance.map_or_else(
+                        let mut resolved_body = inheritance.map_or_else(
                             || body.clone(),
                             |(layout, master, defaults)| {
                                 resolve_text_body(ph.as_ref(), body, layout, master, defaults)
                             },
+                        );
+                        apply_font_ref(
+                            &mut resolved_body,
+                            props.style.as_ref().and_then(|style| style.font.as_ref()),
                         );
                         let category = crate::pptx::inherit::shape_category(ph.as_ref());
                         walk_body(
@@ -618,13 +644,18 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                             "p:pic missing a:blip",
                         );
                     }
-                    if let Some(preset) = &props.preset
-                        && preset.name != "rect"
-                    {
-                        profile.add_reason_deduped(
-                            UnsupportedCode::ShapeGeometry,
-                            format!("picture frame preset:{}", preset.name),
-                        );
+                    let props = &apply_shape_style(props, theme);
+                    let frame = props.xfrm.unwrap_or_default();
+                    match picture_frame(props, frame) {
+                        Ok(_) => {}
+                        Err(OfficeError::Unsupported { code, detail }) => {
+                            profile.add_reason_deduped(code, detail)
+                        }
+                        Err(error) => profile
+                            .add_reason_deduped(UnsupportedCode::ShapeGeometry, error.to_string()),
+                    }
+                    for warning in effect_warnings(props) {
+                        profile.add_warning_deduped(warning);
                     }
                 }
                 ShapeElem::Table { table, .. } => {

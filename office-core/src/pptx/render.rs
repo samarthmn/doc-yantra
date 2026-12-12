@@ -2,13 +2,21 @@
 //! per slide) of positioned primitives, then the shared PDF emitter runs.
 
 use super::assemble::{Category, PptxDoc, ResolvedSlide};
-use super::geometry::{Contour, evaluate_shape, resolve_colorspec, solid_fill_color};
+use super::geometry::{
+    ShapeOutline, TextBox, evaluate_shape, picture_frame, resolve_colorspec, shade_color,
+    shaded_picture_fill, solid_fill_color,
+};
 use super::inherit::{resolve_text_body, resolve_xfrm, shape_category};
+use super::lines::{self, Ends};
+use super::presets::PathFill;
+use super::style::{apply_font_ref, apply_shape_style, effect_warnings};
 use super::table_style::{CellBounds, TableCellStyle};
 use super::textbody::layout_textbody;
-use crate::layout::{FillRule, Item, LaidOutDocument, Page, PathPaint, Positioned, Stroke};
+use crate::layout::{
+    FillRule, Item, LaidOutDocument, Page, PathCommand, PathPaint, Positioned, Stroke,
+};
 use crate::oxml::pml::{
-    Fill, LineSpec, PictureMode, PmlCell, PmlTable, ShapeElem, ShapeProps, TextBody, Xfrm,
+    Fill, PictureMode, PmlCell, PmlTable, ShapeElem, ShapeProps, TextBody, Xfrm,
 };
 use crate::oxml::{Rgb, Rgba};
 use crate::profile::Warning;
@@ -130,30 +138,76 @@ fn render_elem(
 ) -> Result<()> {
     match elem {
         ShapeElem::Shape { ph, props, text } => {
+            // Profiling refuses these first; a direct render fails the same way.
+            let props = apply_shape_style(props, &rs.theme);
+            if let Some(detail) = props.unsupported.first() {
+                return Err(OfficeError::unsupported(
+                    UnsupportedCode::UnknownElement,
+                    detail.clone(),
+                ));
+            }
             let ph_ref = ph.clone().unwrap_or_default();
             let xfrm = resolve_xfrm(&ph_ref, props.xfrm, &rs.layout, &rs.master);
             let x = xfrm.x_pt + offset.0;
             let y = xfrm.y_pt + offset.1;
             let item_start = page.items.len();
 
-            let contours = evaluate_shape(props, xfrm)?;
-            render_shape_geometry(doc, rs, rels, props, &contours, x, y, xfrm, page)?;
+            let outline = evaluate_shape(&props, xfrm)?;
+            if let Some(detail) = shaded_picture_fill(&props, &outline) {
+                return Err(OfficeError::unsupported(
+                    UnsupportedCode::ShapeGeometry,
+                    detail,
+                ));
+            }
+            if let Some(warp) = word_art(&props) {
+                return Err(OfficeError::unsupported(
+                    UnsupportedCode::WordArt,
+                    format!("a:prstTxWarp:{warp}"),
+                ));
+            }
+            push_warnings(warnings, effect_warnings(&props));
+            render_shape_paint(doc, rs, rels, &props, &outline, x, y, xfrm, page)?;
+            // The shape's own link goes under its text, so text links win.
+            if let Some(rel_id) = &props.hlink {
+                let target = doc.link_target(rels, rel_id).ok_or_else(|| {
+                    OfficeError::unsupported(
+                        UnsupportedCode::Hyperlink,
+                        format!("unsupported hyperlink relationship {rel_id}"),
+                    )
+                })?;
+                page.items.push(Positioned {
+                    x_pt: x,
+                    y_pt: y,
+                    item: Item::Link {
+                        w_pt: xfrm.w_pt,
+                        h_pt: xfrm.h_pt,
+                        target,
+                    },
+                });
+            }
 
-            // Text.
+            // Text, inside the geometry's text rectangle.
             if let Some(body) = text
                 && !body.paragraphs.is_empty()
             {
-                let body =
+                let mut body =
                     resolve_text_body(ph.as_ref(), body, &rs.layout, &rs.master, &rs.text_defaults);
+                apply_font_ref(
+                    &mut body,
+                    props.style.as_ref().and_then(|style| style.font.as_ref()),
+                );
+                let area = TextBox {
+                    x_pt: x + outline.text_rect.x_pt,
+                    y_pt: y + outline.text_rect.y_pt,
+                    ..outline.text_rect
+                };
                 place_text(
                     doc,
                     rs,
                     rels,
                     &body,
                     shape_category(ph.as_ref()),
-                    x,
-                    y,
-                    xfrm,
+                    area,
                     warnings,
                     page,
                 )?;
@@ -161,6 +215,7 @@ fn render_elem(
             transform_new_items(page, item_start, shape_matrix(x, y, xfrm));
         }
         ShapeElem::Picture { props, drawing } => {
+            let props = apply_shape_style(props, &rs.theme);
             let authored_xfrm = props.xfrm.unwrap_or_default();
             let xfrm = if quantize_picture_frame {
                 powerpoint_web_picture_frame(authored_xfrm)
@@ -188,30 +243,69 @@ fn render_elem(
                         format!("image relationship {rel_id} has no decoded resource"),
                     )
                 })?;
-            page.items.push(Positioned {
-                x_pt: xfrm.x_pt + offset.0,
-                y_pt: xfrm.y_pt + offset.1,
-                item: Item::Image {
-                    w_pt: xfrm.w_pt,
-                    h_pt: xfrm.h_pt,
-                    image_id,
-                },
-            });
-            transform_new_items(
-                page,
-                item_start,
-                shape_matrix(xfrm.x_pt + offset.0, xfrm.y_pt + offset.1, xfrm),
-            );
-            if let Some(stroke) = outline_stroke(rs, props) {
-                render_contours(
-                    &[rect_contour(xfrm.w_pt, xfrm.h_pt)],
-                    xfrm.x_pt + offset.0,
-                    xfrm.y_pt + offset.1,
-                    &stroke,
-                    props.line.as_ref(),
-                    page,
-                );
+            let (x, y) = (xfrm.x_pt + offset.0, xfrm.y_pt + offset.1);
+            let image = Item::Image {
+                w_pt: xfrm.w_pt,
+                h_pt: xfrm.h_pt,
+                image_id,
+            };
+            let frame = picture_frame(&props, xfrm)?;
+            match &frame {
+                // A preset frame clips the picture to its outline.
+                Some(outline) => page.items.push(Positioned {
+                    x_pt: x,
+                    y_pt: y,
+                    item: Item::Clip {
+                        commands: outline
+                            .contours()
+                            .flat_map(|contour| contour.commands.iter().copied())
+                            .collect(),
+                        fill_rule: FillRule::NonZero,
+                        items: vec![Positioned {
+                            x_pt: 0.0,
+                            y_pt: 0.0,
+                            item: image,
+                        }],
+                    },
+                }),
+                None => page.items.push(Positioned {
+                    x_pt: x,
+                    y_pt: y,
+                    item: image,
+                }),
             }
+            push_warnings(warnings, effect_warnings(&props));
+            if let Some(line) = &props.line {
+                let outline = match frame {
+                    Some(outline) => outline,
+                    None => evaluate_shape(&ShapeProps::default(), xfrm)?,
+                };
+                let color = resolve_colorspec(&rs.theme, &line.color);
+                for path in outline.paths.iter().filter(|path| path.stroke) {
+                    let subpaths: Vec<(Vec<PathCommand>, Ends)> = path
+                        .contours
+                        .iter()
+                        .map(|contour| (contour.commands.clone(), Ends::default()))
+                        .collect();
+                    lines::stroke_subpaths(&subpaths, line, color, x, y, &mut page.items);
+                }
+            }
+            if let Some(target) = props
+                .hlink
+                .as_deref()
+                .and_then(|rel_id| doc.link_target(rels, rel_id))
+            {
+                page.items.push(Positioned {
+                    x_pt: x,
+                    y_pt: y,
+                    item: Item::Link {
+                        w_pt: xfrm.w_pt,
+                        h_pt: xfrm.h_pt,
+                        target,
+                    },
+                });
+            }
+            transform_new_items(page, item_start, shape_matrix(x, y, xfrm));
         }
         ShapeElem::Table { xfrm, table } => {
             let x = xfrm.map(|x| x.x_pt).unwrap_or(60.0) + offset.0;
@@ -370,6 +464,31 @@ fn render_fill(
     h: f64,
     page: &mut Page,
 ) -> Result<()> {
+    render_fill_shaded(doc, rs, rels, fill, PathFill::Norm, x, y, w, h, page)
+}
+
+/// Paints `fill` over a box with every color darkened or lightened by `shade`
+/// (a preset path's fill mode).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fill rendering needs document resources, relationship scope, and target bounds"
+)]
+fn render_fill_shaded(
+    doc: &PptxDoc,
+    rs: &ResolvedSlide,
+    rels: &HashMap<String, String>,
+    fill: &Fill,
+    shade: PathFill,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    page: &mut Page,
+) -> Result<()> {
+    let resolve_colorspec = |theme: &crate::oxml::theme::Theme,
+                             spec: &crate::oxml::pml::ColorSpec| {
+        shade_color(resolve_colorspec(theme, spec), shade)
+    };
     if let Fill::Unsupported(error) = fill {
         return Err(OfficeError::unsupported(error.code, error.detail.clone()));
     }
@@ -458,6 +577,12 @@ fn render_fill(
         });
         render_pattern(preset, foreground, x, y, w, h, page);
     } else if let Fill::Picture(picture) = fill {
+        if !matches!(shade, PathFill::Norm | PathFill::None) {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::ShapeGeometry,
+                "picture fill on a darkened or lightened path",
+            ));
+        }
         if let Some((code, detail)) = doc.image_error(rels, &picture.rel_id, picture.crop) {
             return Err(OfficeError::unsupported(code, detail));
         }
@@ -511,7 +636,7 @@ fn render_fill(
             item: Item::Rect {
                 w_pt: w,
                 h_pt: h,
-                fill: Some(color),
+                fill: Some(shade_color(color, shade)),
                 stroke: None,
             },
         });
@@ -519,189 +644,161 @@ fn render_fill(
     Ok(())
 }
 
+/// Whether the shape warps its text (WordArt), which is refused.
+fn word_art(props: &ShapeProps) -> Option<&str> {
+    props
+        .text_warp
+        .as_deref()
+        .filter(|warp| *warp != "textNoShape" && *warp != "none")
+}
+
+fn push_warnings(warnings: &mut Vec<Warning>, new: Vec<Warning>) {
+    for warning in new {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
+}
+
+/// Paints a shape's paths in order, each filled (with its fill mode's shade)
+/// and then stroked. Line ends go on the first and last open stroked
+/// subpaths.
 #[allow(clippy::too_many_arguments)]
-fn render_shape_geometry(
+fn render_shape_paint(
     doc: &PptxDoc,
     rs: &ResolvedSlide,
     rels: &HashMap<String, String>,
     props: &ShapeProps,
-    contours: &[Contour],
+    outline: &ShapeOutline,
     x: f64,
     y: f64,
     xfrm: Xfrm,
     page: &mut Page,
 ) -> Result<()> {
-    let commands = contour_commands(contours);
-    let stroke = outline_stroke(rs, props);
-    match props.fill.as_ref() {
-        Some(Fill::Solid(color)) => {
-            if let Some(slot) = props
-                .fill
-                .as_ref()
-                .and_then(|fill| fill.unresolved_scheme(&rs.theme))
-            {
-                return Err(OfficeError::unsupported(
-                    UnsupportedCode::InvalidFill,
-                    format!("shape fill references unresolved theme color {slot}"),
-                ));
+    let fill = props
+        .fill
+        .as_ref()
+        .filter(|fill| !matches!(fill, Fill::None));
+    if let Some(fill) = fill {
+        if let Fill::Unsupported(error) = fill {
+            return Err(OfficeError::unsupported(error.code, error.detail.clone()));
+        }
+        if let Some(slot) = fill.unresolved_scheme(&rs.theme) {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::InvalidFill,
+                format!("shape fill references unresolved theme color {slot}"),
+            ));
+        }
+    }
+    let line = props.line.as_ref();
+    let line_color = line.map(|line| resolve_colorspec(&rs.theme, &line.color));
+    let mut head_at = None;
+    let mut tail_at = None;
+    if line.is_some_and(|line| line.head.is_some() || line.tail.is_some()) {
+        for (path_index, path) in outline.paths.iter().enumerate() {
+            if !path.stroke {
+                continue;
             }
+            for (contour_index, contour) in path.contours.iter().enumerate() {
+                if !contour.closed {
+                    head_at.get_or_insert((path_index, contour_index));
+                    tail_at = Some((path_index, contour_index));
+                }
+            }
+        }
+    }
+    for (path_index, path) in outline.paths.iter().enumerate() {
+        let commands: Vec<PathCommand> = path
+            .contours
+            .iter()
+            .flat_map(|contour| contour.commands.iter().copied())
+            .collect();
+        if commands.is_empty() {
+            continue;
+        }
+        let path_fill = fill.filter(|_| path.fill != PathFill::None);
+        let path_line = line.zip(line_color).filter(|_| path.stroke);
+        let has_ends = [head_at, tail_at]
+            .iter()
+            .any(|at| at.is_some_and(|(index, _)| index == path_index));
+        // A solid fill and a plain stroke paint as one path.
+        if let (Some(Fill::Solid(color)), Some((line, line_color))) = (path_fill, path_line)
+            && !has_ends
+            && !lines::needs_group(line)
+        {
             page.items.push(Positioned {
                 x_pt: x,
                 y_pt: y,
                 item: Item::Path {
                     commands,
                     paint: PathPaint {
-                        fill: Some(resolve_colorspec(&rs.theme, color)),
-                        stroke: stroke.clone(),
+                        fill: Some(shade_color(resolve_colorspec(&rs.theme, color), path.fill)),
+                        stroke: Some(lines::line_stroke(line, line_color)),
                         fill_rule: FillRule::NonZero,
                     },
                 },
             });
+            continue;
         }
-        Some(fill) if !matches!(fill, Fill::None) => {
-            let mut clipped = Page::default();
-            render_fill(
-                doc,
-                rs,
-                rels,
-                fill,
-                0.0,
-                0.0,
-                xfrm.w_pt,
-                xfrm.h_pt,
-                &mut clipped,
-            )?;
-            page.items.push(Positioned {
+        match path_fill {
+            Some(Fill::Solid(color)) => page.items.push(Positioned {
                 x_pt: x,
                 y_pt: y,
-                item: Item::Clip {
+                item: Item::Path {
                     commands: commands.clone(),
-                    fill_rule: FillRule::NonZero,
-                    items: clipped.items,
+                    paint: PathPaint {
+                        fill: Some(shade_color(resolve_colorspec(&rs.theme, color), path.fill)),
+                        stroke: None,
+                        fill_rule: FillRule::NonZero,
+                    },
                 },
-            });
-            if let Some(stroke) = stroke {
-                push_path(page, commands, x, y, None, Some(stroke));
+            }),
+            Some(fill) => {
+                let mut clipped = Page::default();
+                render_fill_shaded(
+                    doc,
+                    rs,
+                    rels,
+                    fill,
+                    path.fill,
+                    0.0,
+                    0.0,
+                    xfrm.w_pt,
+                    xfrm.h_pt,
+                    &mut clipped,
+                )?;
+                page.items.push(Positioned {
+                    x_pt: x,
+                    y_pt: y,
+                    item: Item::Clip {
+                        commands: commands.clone(),
+                        fill_rule: FillRule::NonZero,
+                        items: clipped.items,
+                    },
+                });
             }
+            None => {}
         }
-        _ => {
-            if let Some(stroke) = stroke {
-                push_path(page, commands, x, y, None, Some(stroke));
-            }
+        if let Some((line, line_color)) = path_line {
+            let subpaths: Vec<(Vec<PathCommand>, Ends)> = path
+                .contours
+                .iter()
+                .enumerate()
+                .map(|(contour_index, contour)| {
+                    let at = Some((path_index, contour_index));
+                    (
+                        contour.commands.clone(),
+                        Ends {
+                            head: head_at == at,
+                            tail: tail_at == at,
+                        },
+                    )
+                })
+                .collect();
+            lines::stroke_subpaths(&subpaths, line, line_color, x, y, &mut page.items);
         }
     }
     Ok(())
-}
-
-fn render_contours(
-    contours: &[Contour],
-    x: f64,
-    y: f64,
-    stroke: &Stroke,
-    line: Option<&LineSpec>,
-    page: &mut Page,
-) {
-    for contour in contours {
-        push_path(
-            page,
-            contour.commands.clone(),
-            x,
-            y,
-            None,
-            Some(stroke.clone()),
-        );
-        if let Some(line) = line {
-            if line.head_end.is_some() && contour.points.len() >= 2 {
-                render_arrowhead(contour.points[1], contour.points[0], x, y, stroke, page);
-            }
-            if line.tail_end.is_some() && contour.points.len() >= 2 {
-                let count = contour.points.len();
-                render_arrowhead(
-                    contour.points[count - 2],
-                    contour.points[count - 1],
-                    x,
-                    y,
-                    stroke,
-                    page,
-                );
-            }
-        }
-    }
-}
-
-fn contour_commands(contours: &[Contour]) -> Vec<crate::layout::PathCommand> {
-    contours
-        .iter()
-        .flat_map(|contour| contour.commands.iter().copied())
-        .collect()
-}
-
-fn push_path(
-    page: &mut Page,
-    commands: Vec<crate::layout::PathCommand>,
-    x: f64,
-    y: f64,
-    fill: Option<Rgba>,
-    stroke: Option<Stroke>,
-) {
-    page.items.push(Positioned {
-        x_pt: x,
-        y_pt: y,
-        item: Item::Path {
-            commands,
-            paint: PathPaint {
-                fill,
-                stroke,
-                fill_rule: FillRule::NonZero,
-            },
-        },
-    });
-}
-
-fn render_arrowhead(
-    from: super::geometry::Point,
-    tip: super::geometry::Point,
-    x: f64,
-    y: f64,
-    stroke: &Stroke,
-    page: &mut Page,
-) {
-    let angle = (tip.y - from.y).atan2(tip.x - from.x);
-    let length = (stroke.width_pt * 4.0).clamp(4.0, 12.0);
-    for delta in [-0.55_f64, 0.55] {
-        let endpoint = super::geometry::Point {
-            x: tip.x - length * (angle + delta).cos(),
-            y: tip.y - length * (angle + delta).sin(),
-        };
-        page.items.push(Positioned {
-            x_pt: x + tip.x,
-            y_pt: y + tip.y,
-            item: Item::Line {
-                dx_pt: endpoint.x - tip.x,
-                dy_pt: endpoint.y - tip.y,
-                stroke: stroke.clone(),
-            },
-        });
-    }
-}
-
-fn rect_contour(w: f64, h: f64) -> Contour {
-    Contour {
-        commands: vec![
-            crate::layout::PathCommand::MoveTo { x: 0.0, y: 0.0 },
-            crate::layout::PathCommand::LineTo { x: w, y: 0.0 },
-            crate::layout::PathCommand::LineTo { x: w, y: h },
-            crate::layout::PathCommand::LineTo { x: 0.0, y: h },
-            crate::layout::PathCommand::Close,
-        ],
-        points: vec![
-            super::geometry::Point { x: 0.0, y: 0.0 },
-            super::geometry::Point { x: w, y: 0.0 },
-            super::geometry::Point { x: w, y: h },
-            super::geometry::Point { x: 0.0, y: h },
-        ],
-        closed: true,
-    }
 }
 
 fn render_pattern(preset: &str, color: Rgba, x: f64, y: f64, w: f64, h: f64, page: &mut Page) {
@@ -971,6 +1068,39 @@ fn transform_new_items(page: &mut Page, start: usize, matrix: [f64; 6]) {
         return;
     }
     for positioned in &mut page.items[start..] {
+        // Link annotations are page rectangles: a transformed link stays on
+        // the page's top level and covers the transformed rectangle's bounds.
+        if let Item::Link { w_pt, h_pt, target } = &positioned.item {
+            let [a, b, c, d, e, f] = matrix;
+            let (x0, y0) = (positioned.x_pt, positioned.y_pt);
+            let corners = [
+                (x0, y0),
+                (x0 + w_pt, y0),
+                (x0, y0 + h_pt),
+                (x0 + w_pt, y0 + h_pt),
+            ]
+            .map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+            let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            *positioned = Positioned {
+                x_pt: left,
+                y_pt: top,
+                item: Item::Link {
+                    w_pt: right - left,
+                    h_pt: bottom - top,
+                    target: target.clone(),
+                },
+            };
+            continue;
+        }
         positioned.item = Item::Transform {
             matrix,
             item: Box::new(positioned.item.clone()),
@@ -1063,14 +1193,7 @@ fn is_identity(matrix: [f64; 6]) -> bool {
         .all(|(value, expected)| (value - expected).abs() < 1e-9)
 }
 
-fn outline_stroke(rs: &ResolvedSlide, props: &ShapeProps) -> Option<Stroke> {
-    props.line.as_ref().map(|line| Stroke {
-        width_pt: line.width_pt.max(0.25),
-        color: resolve_colorspec(&rs.theme, &line.color),
-        dash: None,
-    })
-}
-
+/// Lays out a text body inside `area` (page coordinates), less its insets.
 #[allow(clippy::too_many_arguments)]
 fn place_text(
     doc: &PptxDoc,
@@ -1078,13 +1201,12 @@ fn place_text(
     rels: &HashMap<String, String>,
     body: &TextBody,
     category: Category,
-    x: f64,
-    y: f64,
-    xfrm: Xfrm,
+    area: TextBox,
     warnings: &mut Vec<Warning>,
     page: &mut Page,
 ) -> Result<()> {
-    let content_w = (xfrm.w_pt - body.inset_lr.0 - body.inset_lr.1).max(1.0);
+    let (x, y) = (area.x_pt, area.y_pt);
+    let content_w = (area.w_pt - body.inset_lr.0 - body.inset_lr.1).max(1.0);
     let layout = layout_textbody(
         &doc.fonts,
         &rs.theme,
@@ -1095,7 +1217,7 @@ fn place_text(
         content_w,
         |rel_id| doc.link_target(rels, rel_id),
     )?;
-    let free = (xfrm.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt).max(0.0);
+    let free = (area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt).max(0.0);
     let dy = match body.anchor.as_deref() {
         Some("ctr") => free / 2.0,
         Some("b") => free,

@@ -143,7 +143,7 @@ with the built engine.
 | `images/img-pptx-pic-tif-lzw.pptx` | PowerPoint TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31 |
 | `images/img-xlsx-pic-gif.xlsx` | Excel GIF picture | `refuses:unsupported_image_encoding` | DK-31 |
 | `images/img-xlsx-pic-tif-lzw.xlsx` | Excel TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31 |
-| `shapes/shp-style-inserted-arrow.pptx` | A right arrow as Insert > Shape writes it (theme style) | `refuses:unknown_element` | DK-31 |
+| `shapes/shp-style-inserted-arrow.pptx` | A right arrow as Insert > Shape writes it (theme style) | `refuses:unknown_element` | DK-31; converts since DK-20 |
 | `smartart/sa-docx-list-office-hostrel.docx` | Word SmartArt block list as Office writes it | `refuses:smart_art` | DK-31 |
 | `smartart/sa-pptx-list-office-hostrel.pptx` | PowerPoint SmartArt block list, drawing linked from the slide | `refuses:smart_art` | DK-31 |
 | `smartart/sa-xlsx-list-minimal.xlsx` | SmartArt on an Excel sheet | `refuses:anchored_drawing` | out of scope |

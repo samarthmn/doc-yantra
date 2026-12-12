@@ -56,7 +56,9 @@ fn nested_glyph_baselines(items: &[Positioned]) -> Vec<f64> {
     for positioned in items {
         match &positioned.item {
             Item::Glyphs(_) => baselines.push(positioned.y_pt),
-            Item::Clip { items, .. } => baselines.extend(nested_glyph_baselines(items)),
+            Item::Clip { items, .. } | Item::Styled { items, .. } => {
+                baselines.extend(nested_glyph_baselines(items))
+            }
             Item::Transform { .. }
             | Item::SemanticText(_)
             | Item::Rect { .. }
@@ -79,11 +81,13 @@ fn glyph_positions(items: &[Positioned], origin_x: f64, origin_y: f64) -> Vec<(S
                 origin_x + positioned.x_pt,
                 origin_y + positioned.y_pt,
             )),
-            Item::Clip { items, .. } => glyphs.extend(glyph_positions(
-                items,
-                origin_x + positioned.x_pt,
-                origin_y + positioned.y_pt,
-            )),
+            Item::Clip { items, .. } | Item::Styled { items, .. } => {
+                glyphs.extend(glyph_positions(
+                    items,
+                    origin_x + positioned.x_pt,
+                    origin_y + positioned.y_pt,
+                ))
+            }
             Item::Transform { .. }
             | Item::SemanticText(_)
             | Item::Rect { .. }

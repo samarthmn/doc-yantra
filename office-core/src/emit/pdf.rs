@@ -5,13 +5,16 @@
 use crate::fonts::subset::{SubsetFont, subset_for_pdf};
 use crate::fonts::{FaceId, FaceMetrics, FontDb};
 use crate::layout::{
-    EncodedImage, FillRule, Item, LaidOutDocument, LinkTarget, Page, PathCommand, PathPaint,
-    Positioned, ResolvedInternalLink, Stroke,
+    EncodedImage, FillRule, GraphicsStyle, Item, LaidOutDocument, LinkTarget, Page, PathCommand,
+    PathPaint, Positioned, ResolvedInternalLink, Stroke, StrokeCap, StrokeJoin,
 };
 use crate::oxml::Rgba;
 use crate::profile::Warning;
 use crate::{OfficeError, Result};
-use pdf_writer::types::{ActionType, AnnotationType, CidFontType, SystemInfo, TextRenderingMode};
+use pdf_writer::types::{
+    ActionType, AnnotationType, CidFontType, LineCapStyle, LineJoinStyle, MaskType, SystemInfo,
+    TextRenderingMode,
+};
 use pdf_writer::writers::WMode;
 use pdf_writer::{Content, Date, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,8 +186,10 @@ pub(crate) fn emit_with_internal_links(
 
     // 5. Pages + content.
     for (i, page) in laid.pages.iter().enumerate() {
-        let content = render_page(page, &subsets, &face_order)?;
+        let (content, masks) = render_page_with_masks(page, &subsets, &face_order)?;
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&content, 6);
+        // Each soft mask is an ExtGState naming a transparency-group form.
+        let mask_refs: Vec<(Ref, Ref)> = masks.iter().map(|_| (alloc(), alloc())).collect();
 
         let mut p = pdf.page(page_ids[i]);
         p.media_box(Rect::new(
@@ -213,6 +218,13 @@ pub(crate) fn emit_with_internal_links(
                 }
                 xo.finish();
             }
+            if !mask_refs.is_empty() {
+                let mut states = res.ext_g_states();
+                for (idx, (state, _)) in mask_refs.iter().enumerate() {
+                    states.pair(Name(mask_res_name(idx).as_bytes()), *state);
+                }
+                states.finish();
+            }
         }
         if !page_annots[i].is_empty() {
             p.annotations(page_annots[i].iter().map(|(r, _, _)| *r));
@@ -221,6 +233,19 @@ pub(crate) fn emit_with_internal_links(
 
         pdf.stream(content_ids[i], &compressed)
             .filter(Filter::FlateDecode);
+
+        for (mask, (state, form)) in masks.iter().zip(&mask_refs) {
+            let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&mask.content, 6);
+            let mut group = pdf.form_xobject(*form, &compressed);
+            group.filter(Filter::FlateDecode);
+            group.bbox(mask.bbox);
+            group.group().transparency().color_space().device_rgb();
+            group.finish();
+            pdf.ext_graphics(*state)
+                .soft_mask()
+                .subtype(MaskType::Luminosity)
+                .group(*form);
+        }
     }
 
     // 6. Link annotation objects.
@@ -522,6 +547,11 @@ fn collect_item_glyphs(
         Item::Transform { item, .. } => collect_item_glyphs(item, used, glyph_count, limit)?,
         Item::Clip { items, .. } => {
             for positioned in items {
+                collect_item_glyphs(&positioned.item, used, glyph_count, limit)?;
+            }
+        }
+        Item::Styled { style, items } => {
+            for positioned in items.iter().chain(style.soft_mask.iter().flatten()) {
                 collect_item_glyphs(&positioned.item, used, glyph_count, limit)?;
             }
         }
@@ -880,18 +910,180 @@ fn write_image(pdf: &mut Pdf, img: &EncodedImage, main: Ref, smask: Option<Ref>)
     }
 }
 
+/// A soft mask met while drawing a page: its (uncompressed) transparency
+/// group content and bounding box, in the user space of the `gs` operator
+/// that installs it.
+#[derive(Debug)]
+struct PendingMask {
+    content: Vec<u8>,
+    bbox: Rect,
+}
+
 /// Renders a page's items into an (uncompressed) content stream.
+#[cfg(test)]
 fn render_page(
     page: &Page,
     subsets: &BTreeMap<FaceId, EmbeddedFont>,
     face_order: &[FaceId],
 ) -> Result<Vec<u8>> {
+    render_page_with_masks(page, subsets, face_order).map(|(content, _)| content)
+}
+
+/// Renders a page's items into an (uncompressed) content stream, plus the
+/// soft masks it installs (resource names `SM0`, `SM1`, … in order).
+fn render_page_with_masks(
+    page: &Page,
+    subsets: &BTreeMap<FaceId, EmbeddedFont>,
+    face_order: &[FaceId],
+) -> Result<(Vec<u8>, Vec<PendingMask>)> {
     let mut content = Content::new();
+    let mut masks = Vec::new();
     let h = page.height_pt;
     for pos in &page.items {
-        draw_item(&mut content, pos, h, &pos.item, subsets, face_order)?;
+        draw_item(
+            &mut content,
+            pos,
+            h,
+            &pos.item,
+            subsets,
+            face_order,
+            &mut masks,
+        )?;
     }
-    Ok(content.finish().to_vec())
+    Ok((content.finish().to_vec(), masks))
+}
+
+/// Sets a group's line cap, join and miter limit.
+fn apply_graphics_style(content: &mut Content, style: &GraphicsStyle) {
+    if let Some(cap) = style.line_cap {
+        content.set_line_cap(match cap {
+            StrokeCap::Butt => LineCapStyle::ButtCap,
+            StrokeCap::Round => LineCapStyle::RoundCap,
+            StrokeCap::Square => LineCapStyle::ProjectingSquareCap,
+        });
+    }
+    if let Some(join) = style.line_join {
+        content.set_line_join(match join {
+            StrokeJoin::Miter => LineJoinStyle::MiterJoin,
+            StrokeJoin::Round => LineJoinStyle::RoundJoin,
+            StrokeJoin::Bevel => LineJoinStyle::BevelJoin,
+        });
+    }
+    if let Some(limit) = style.miter_limit
+        && limit.is_finite()
+    {
+        content.set_miter_limit(limit.max(1.0) as f32);
+    }
+}
+
+/// Widens `bounds` (PDF user space) by everything `item` can paint at `pos`.
+/// Returns `false` for an item whose extent is not tracked here.
+fn extend_mask_bounds(bounds: &mut Option<[f64; 4]>, pos: &Positioned, page_h: f64) -> bool {
+    let mut add = |x: f64, y: f64, pad: f64| {
+        let (px, py) = (pos.x_pt + x, page_h - pos.y_pt - y);
+        let next = [px - pad, py - pad, px + pad, py + pad];
+        *bounds = Some(match *bounds {
+            None => next,
+            Some([x0, y0, x1, y1]) => [
+                x0.min(next[0]),
+                y0.min(next[1]),
+                x1.max(next[2]),
+                y1.max(next[3]),
+            ],
+        });
+    };
+    match &pos.item {
+        Item::Path { commands, paint } => {
+            let pad = paint.stroke.as_ref().map_or(0.0, |stroke| stroke.width_pt) + 1.0;
+            for command in commands {
+                match *command {
+                    PathCommand::MoveTo { x, y } | PathCommand::LineTo { x, y } => add(x, y, pad),
+                    PathCommand::CubicTo {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        x,
+                        y,
+                    } => {
+                        add(x1, y1, pad);
+                        add(x2, y2, pad);
+                        add(x, y, pad);
+                    }
+                    PathCommand::Close => {}
+                }
+            }
+            true
+        }
+        Item::Rect {
+            w_pt, h_pt, stroke, ..
+        } => {
+            let pad = stroke.as_ref().map_or(0.0, |stroke| stroke.width_pt) + 1.0;
+            add(0.0, 0.0, pad);
+            add(*w_pt, *h_pt, pad);
+            true
+        }
+        Item::Line {
+            dx_pt,
+            dy_pt,
+            stroke,
+        } => {
+            let pad = stroke.width_pt + 1.0;
+            add(0.0, 0.0, pad);
+            add(*dx_pt, *dy_pt, pad);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Draws a soft mask's children into its own content stream.
+fn draw_soft_mask(
+    style: &GraphicsStyle,
+    mask_items: &[Positioned],
+    pos: &Positioned,
+    page_h: f64,
+    subsets: &BTreeMap<FaceId, EmbeddedFont>,
+    face_order: &[FaceId],
+) -> Result<PendingMask> {
+    // A transparency group starts from the default graphics state, so the
+    // mask strokes repeat the group's line settings.
+    let mut content = Content::new();
+    apply_graphics_style(&mut content, style);
+    let mut nested = Vec::new();
+    let mut bounds = None;
+    let mut tracked = true;
+    for child in mask_items {
+        let child_pos = Positioned {
+            x_pt: pos.x_pt + child.x_pt,
+            y_pt: pos.y_pt + child.y_pt,
+            item: child.item.clone(),
+        };
+        tracked &= extend_mask_bounds(&mut bounds, &child_pos, page_h);
+        draw_item(
+            &mut content,
+            &child_pos,
+            page_h,
+            &child_pos.item,
+            subsets,
+            face_order,
+            &mut nested,
+        )?;
+    }
+    if !nested.is_empty() {
+        return Err(OfficeError::Internal(
+            "a soft mask cannot contain another soft mask".to_string(),
+        ));
+    }
+    const FAR: f64 = 100_000.0;
+    let [x0, y0, x1, y1] = match bounds {
+        Some(bounds) if tracked => bounds,
+        _ => [-FAR, -FAR, FAR, FAR],
+    };
+    Ok(PendingMask {
+        content: content.finish().to_vec(),
+        bbox: Rect::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32),
+    })
 }
 
 fn draw_item(
@@ -901,8 +1093,36 @@ fn draw_item(
     item: &Item,
     subsets: &BTreeMap<FaceId, EmbeddedFont>,
     face_order: &[FaceId],
+    masks: &mut Vec<PendingMask>,
 ) -> Result<()> {
     match item {
+        Item::Styled { style, items } => {
+            content.save_state();
+            apply_graphics_style(content, style);
+            if let Some(mask_items) = &style.soft_mask {
+                let mask = draw_soft_mask(style, mask_items, pos, page_h, subsets, face_order)?;
+                let name = mask_res_name(masks.len());
+                masks.push(mask);
+                content.set_parameters(Name(name.as_bytes()));
+            }
+            for child in items {
+                let child_pos = Positioned {
+                    x_pt: pos.x_pt + child.x_pt,
+                    y_pt: pos.y_pt + child.y_pt,
+                    item: child.item.clone(),
+                };
+                draw_item(
+                    content,
+                    &child_pos,
+                    page_h,
+                    &child_pos.item,
+                    subsets,
+                    face_order,
+                    masks,
+                )?;
+            }
+            content.restore_state();
+        }
         Item::Transform { matrix, item } => {
             let [a, b, c, d, e, f] = *matrix;
             content.save_state();
@@ -914,7 +1134,7 @@ fn draw_item(
                 (e + c * page_h) as f32,
                 (page_h - d * page_h - f) as f32,
             ]);
-            draw_item(content, pos, page_h, item, subsets, face_order)?;
+            draw_item(content, pos, page_h, item, subsets, face_order, masks)?;
             content.restore_state();
         }
         Item::Rect {
@@ -956,6 +1176,7 @@ fn draw_item(
                     &child_pos.item,
                     subsets,
                     face_order,
+                    masks,
                 )?;
             }
             content.restore_state();
@@ -2095,6 +2316,9 @@ fn parse_pdf_date(s: &str) -> Option<Date> {
 
 fn font_res_name(idx: usize) -> String {
     format!("F{idx}")
+}
+fn mask_res_name(idx: usize) -> String {
+    format!("SM{idx}")
 }
 fn image_res_name(idx: usize) -> String {
     format!("Im{idx}")

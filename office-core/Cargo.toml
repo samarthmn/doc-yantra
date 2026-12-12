@@ -129,6 +129,10 @@ name = "pptx_test"
 path = "../tests/office-core/pptx_test.rs"
 
 [[test]]
+name = "pptx_presets_test"
+path = "../tests/office-core/pptx_presets_test.rs"
+
+[[test]]
 name = "public_compat_test"
 path = "../tests/office-core/public_compat_test.rs"
 

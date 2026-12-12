@@ -228,7 +228,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "A right arrow as Insert > Shape writes it (p:style theme refs)",
-    "expected": "refuses:unknown_element"
+    "expected": "converts"
   },
   {
     "id": "sa-docx-list-office-hostrel",
