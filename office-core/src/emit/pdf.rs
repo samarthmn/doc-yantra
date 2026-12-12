@@ -1098,6 +1098,21 @@ fn draw_item(
     match item {
         Item::Styled { style, items } => {
             content.save_state();
+            if let Some([a, b, c, d, e, f]) = style.transform {
+                // The transform is relative to the group's position; in page
+                // space (top-left, y down) it is T(pos) · M · T(-pos).
+                let (x0, y0) = (pos.x_pt, pos.y_pt);
+                let e = e + x0 - a * x0 - c * y0;
+                let f = f + y0 - b * x0 - d * y0;
+                content.transform([
+                    a as f32,
+                    -b as f32,
+                    -c as f32,
+                    d as f32,
+                    (e + c * page_h) as f32,
+                    (page_h - d * page_h - f) as f32,
+                ]);
+            }
             apply_graphics_style(content, style);
             if let Some(mask_items) = &style.soft_mask {
                 let mask = draw_soft_mask(style, mask_items, pos, page_h, subsets, face_order)?;

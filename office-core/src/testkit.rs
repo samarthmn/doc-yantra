@@ -760,8 +760,20 @@ pub fn one_shape_pptx_with(
     slide_relationships: Option<&str>,
     extra_parts: &[(&str, &[u8])],
 ) -> Vec<u8> {
-    const CONTENT_TYPES: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/></Types>"#;
+    pptx_package(shapes, slide_relationships, extra_parts, "")
+}
+
+/// [`one_shape_pptx_with`] plus content-type `Override` elements.
+fn pptx_package(
+    shapes: &str,
+    slide_relationships: Option<&str>,
+    extra_parts: &[(&str, &[u8])],
+    extra_overrides: &str,
+) -> Vec<u8> {
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/><Override PartName="/ppt/slides/slide1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/><Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>{extra_overrides}</Types>"#
+    );
     const ROOT_RELS: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="ppt/presentation.xml"/></Relationships>"#;
     const PRESENTATION: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
@@ -778,7 +790,7 @@ pub fn one_shape_pptx_with(
         slide_relationships.unwrap_or("")
     );
     let mut parts: Vec<(&str, &[u8])> = vec![
-        ("[Content_Types].xml", CONTENT_TYPES.as_bytes()),
+        ("[Content_Types].xml", content_types.as_bytes()),
         ("_rels/.rels", ROOT_RELS.as_bytes()),
         ("ppt/presentation.xml", PRESENTATION.as_bytes()),
         (
@@ -792,6 +804,110 @@ pub fn one_shape_pptx_with(
     ];
     parts.extend_from_slice(extra_parts);
     zip_package(&parts)
+}
+
+/// The width and height, in EMU, of the chart that [`chart_package`] places
+/// (432 × 252 pt).
+pub const CHART_EXTENT_EMU: (i64, i64) = (5_486_400, 3_200_400);
+
+const CHART_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.drawingml.chart+xml";
+const CHART_RELATIONSHIP: &str =
+    "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart";
+
+/// A file of `format` holding one chart whose part is `chart_xml`, sized
+/// [`CHART_EXTENT_EMU`], with the Office theme of [`PPTX_THEME`]: a Word
+/// document with the paragraph "Chart:" and the chart inline in the next
+/// paragraph, a one-slide deck with a chart frame, or a workbook whose sheet
+/// holds 1 in A1 and anchors the chart at A3 (clear of that cell's text).
+pub fn chart_package(format: crate::OfficeFormat, chart_xml: &str) -> Vec<u8> {
+    let (cx, cy) = CHART_EXTENT_EMU;
+    let chart_ref = r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:id="rIdChart"/></a:graphicData></a:graphic>"#;
+    match format {
+        crate::OfficeFormat::Pptx => {
+            let frame = format!(
+                r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="2" name="Chart 1"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="914400" y="914400"/><a:ext cx="{cx}" cy="{cy}"/></p:xfrm>{chart_ref}</p:graphicFrame>"#
+            );
+            let relationship = format!(
+                r#"<Relationship Id="rIdChart" Type="{CHART_RELATIONSHIP}" Target="../charts/chart1.xml"/>"#
+            );
+            pptx_package(
+                &frame,
+                Some(&relationship),
+                &[("ppt/charts/chart1.xml", chart_xml.as_bytes())],
+                &format!(
+                    r#"<Override PartName="/ppt/charts/chart1.xml" ContentType="{CHART_CONTENT_TYPE}"/>"#
+                ),
+            )
+        }
+        crate::OfficeFormat::Docx => {
+            let document = wrap_document(&format!(
+                r#"<w:p><w:r><w:t>Chart:</w:t></w:r></w:p><w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:docPr id="1" name="Chart 1"/>{chart_ref}</wp:inline></w:drawing></w:r></w:p>"#
+            ));
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/word/charts/chart1.xml" ContentType="{CHART_CONTENT_TYPE}"/></Types>"#
+            );
+            let document_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTheme" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/><Relationship Id="rIdChart" Type="{CHART_RELATIONSHIP}" Target="charts/chart1.xml"/></Relationships>"#
+            );
+            zip_package(&[
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", ROOT_RELS.as_bytes()),
+                ("word/document.xml", document.as_bytes()),
+                ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+                ("word/theme/theme1.xml", PPTX_THEME.as_bytes()),
+                ("word/charts/chart1.xml", chart_xml.as_bytes()),
+            ])
+        }
+        crate::OfficeFormat::Xlsx => {
+            const SHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+            const REL_NS: &str =
+                "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/><Override PartName="/xl/charts/chart1.xml" ContentType="{CHART_CONTENT_TYPE}"/></Types>"#
+            );
+            let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+            let workbook = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="{SHEET_NS}" xmlns:r="{REL_NS}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let workbook_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/theme" Target="theme/theme1.xml"/></Relationships>"#;
+            let sheet = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="{SHEET_NS}" xmlns:r="{REL_NS}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDrawing"/></worksheet>"#
+            );
+            let sheet_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDrawing" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
+            let drawing = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="{cx}" cy="{cy}"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Chart 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>{chart_ref}</xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>"#
+            );
+            let drawing_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdChart" Type="{CHART_RELATIONSHIP}" Target="../charts/chart1.xml"/></Relationships>"#
+            );
+            zip_package(&[
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("xl/workbook.xml", workbook.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+                ("xl/theme/theme1.xml", PPTX_THEME.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+                ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+                ("xl/drawings/drawing1.xml", drawing.as_bytes()),
+                (
+                    "xl/drawings/_rels/drawing1.xml.rels",
+                    drawing_rels.as_bytes(),
+                ),
+                ("xl/charts/chart1.xml", chart_xml.as_bytes()),
+            ])
+        }
+    }
 }
 
 /// A `p:sp` with an id, name, preset geometry and box (in EMU), plus extra

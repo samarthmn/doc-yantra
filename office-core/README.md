@@ -20,9 +20,9 @@ predictive `DocProfile` router contract.
 
 | Format | Status | Notes |
 |---|---|---|
-| DOCX | validated v1 envelope | paragraphs/runs (including paragraph-mark `rPr`), style cascade, lists, tables (nested/merges), headers/footers, sequential footnotes/endnotes, cross-paragraph field results, PAGE/NUMPAGES fields, tab leaders, internal link destinations, inline images, bounded page/paragraph anchors (including multiple anchors), floating-table side wrap, continuously balanced multi-column section bands, decimal measurements, sections, breaks, tracked-changes final view |
-| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, all 187 ECMA-376 preset shapes and custom geometry, line dashes/caps/joins/compound lines/arrowheads, `p:style` theme styles, pictures (preset frames clip them), shape and text links, tables; 3D and warped text fail closed |
-| XLSX | print v1 | number-format engine, MDW column widths, gridlines, cell fills, multi-sheet pagination |
+| DOCX | validated v1 envelope | paragraphs/runs (including paragraph-mark `rPr`), style cascade, lists, tables (nested/merges), headers/footers, sequential footnotes/endnotes, cross-paragraph field results, PAGE/NUMPAGES fields, tab leaders, internal link destinations, inline images, [charts](#charts), bounded page/paragraph anchors (including multiple anchors), floating-table side wrap, continuously balanced multi-column section bands, decimal measurements, sections, breaks, tracked-changes final view |
+| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, all 187 ECMA-376 preset shapes and custom geometry, line dashes/caps/joins/compound lines/arrowheads, `p:style` theme styles, pictures (preset frames clip them), shape and text links, tables, [charts](#charts); 3D and warped text fail closed |
+| XLSX | print v1 | number-format engine, MDW column widths, gridlines, cell fills, multi-sheet pagination, sheet pictures, notes, shapes and [charts](#charts) |
 
 ## Envelope (summary)
 
@@ -58,7 +58,9 @@ profile/convert verdict: `bullet_substituted` for a deterministic fallback
 bullet, `floating_table_block_fallback` when a side-wrapped table leaves less
 than the 36 pt text window and is laid out as a block instead, and
 `effect_omitted` when a PowerPoint shadow, glow, soft edge or reflection is left
-out (see [PowerPoint shapes](#powerpoint-shapes)). Bundled faces
+out (see [PowerPoint shapes](#powerpoint-shapes)), and `chart_style_omitted`
+when chart styling the engine cannot match is left out (see
+[Charts](#charts)). Bundled faces
 cover the supported superscript code points in the U+207x block as actual
 glyphs; an uncovered superscript fails closed with `missing_glyph` rather than
 being synthesized.
@@ -67,7 +69,8 @@ Other representative envelope misses include:
 
 - legacy binary (`.doc`/`.ppt`/`.xls`) → `legacy_format`; encrypted → `encrypted`
 - feature forms outside their documented bounded subsets
-- charts, SmartArt, OLE, WordArt, equations
+- chart types and parts outside the [chart envelope](#charts) → `chart`
+- SmartArt, OLE, WordArt, equations
 - PPTX 3D shapes and scenes (`a:scene3d`, `a:sp3d`) → `unknown_element`,
   warped text (`a:prstTxWarp`) → `word_art`, and a shape link to a target
   text links also refuse → `hyperlink`
@@ -77,7 +80,8 @@ Other representative envelope misses include:
   render with synthetic stroke emboldening, and `w:autoSpaceDE`/`DN` East
   Asian auto-spacing is applied — see CONSUMING.md)
 - image crops and unsupported image containers (GIF/EMF/WMF/TIFF)
-- xlsx: uncached formulas, sheet drawings/charts, conditional formatting
+- xlsx: uncached formulas, sheet drawings other than pictures, notes, simple
+  shapes and charts, conditional formatting
 - packages past the decompression budgets (entry count, 64 MiB per part,
   proportional total) → `decompression_limit` — an envelope miss, not corruption
 - anything genuinely unknown → `unknown_element`
@@ -115,6 +119,50 @@ or white, and text sits in the preset's text rectangle.
 
 A path the engine cannot draw faithfully fails closed with `shape_geometry`
 naming the shape (for example a picture fill on a darkened path).
+
+## Charts
+
+Charts in Word, PowerPoint and Excel files are drawn from the values cached in
+the chart part (`c:strCache`, `c:numCache` and literals); the embedded workbook
+is never opened. The code is in `src/drawing/chart.rs` (model and drawing),
+`chart_axis.rs` (axes and scales) and `chart_style.rs` (styling, text and
+the legend).
+
+- **Types.** Column and bar (clustered, stacked, 100%), line (markers,
+  smoothed), area (standard, stacked, 100%), pie, doughnut and scatter
+  (markers, straight or smoothed lines). A column or bar chart with a line
+  chart is drawn as a combo, on one value axis or with the line on a secondary
+  axis.
+- **Options.** Negative values, axis minimum, maximum and major unit, reversed
+  axes, axis titles and number formats, gridlines and tick marks, every legend
+  position (`r`, `l`, `t`, `b`, `tr`, overlay, manual layout), data labels
+  (value, category, percentage, series name, legend key, position) and colours
+  varied by point, first-slice angle and doughnut hole size. Bars follow
+  Office: a bar is `categoryWidth / (n − (n − 1)·overlap/100 + gapWidth/100)`
+  wide for `n` series. Automatic axis scales keep the earlier rule: from zero
+  (or the lowest negative value) to the highest value, in four steps.
+- **Styling.** Chart-part `c:spPr` (solid or no fill; line width, colour and
+  dash) and `c:txPr` or rich text (size, bold, italic, colour, typeface and
+  rotation) are honoured. A part the file leaves unstyled takes Office's
+  automatic look, with automatic colours from the theme's accents. Chart text
+  joins the profile's font requests under its own typefaces.
+- **Left out with a warning.** Gradient, pattern and picture fills on the chart
+  area, plot area, legend, titles, axes or labels, shadows, glows, soft edges
+  and other effects, label shapes other than a rectangle, manual data-label
+  positions, rounded chart corners, stacked or East Asian vertical text and
+  inverted fills for negative bars are left out. `profile()` and `convert()`
+  both report the warning `chart_style_omitted`, whose detail names what was
+  left out and where (for example `gradient fill left out of the plot area`).
+  This happens only when the chart's type and data are still drawn right.
+- **Fail closed.** Bubble, radar, stock, surface and 3D charts, pie-of-pie and
+  bar-of-pie charts, any other mix of chart types, stacked line charts,
+  trendlines, error bars, up/down bars, drop, high-low and series lines,
+  logarithmic scales, display units, pie explosion, data tables, picture
+  markers, multi-level categories, data-label fields and labels from cells,
+  gradient, pattern or picture fills and gradient or pattern lines on a series
+  or data point, and automatic colours of a chart style other than Office's
+  default fail with `chart`. The detail names the part, for example
+  `trendline on series 2` or `combo of area and line charts`.
 
 ## Quick start
 

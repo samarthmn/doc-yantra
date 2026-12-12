@@ -323,6 +323,7 @@ fn render_elem(
             });
             let item_start = page.items.len();
             if let Some(chart) = doc.chart(rels, rel_id) {
+                push_warnings(warnings, chart.warnings().to_vec());
                 for child in chart.render(&doc.fonts, &rs.theme, xfrm.w_pt, xfrm.h_pt)? {
                     page.items.push(Positioned {
                         x_pt: xfrm.x_pt + offset.0 + child.x_pt,

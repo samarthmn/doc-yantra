@@ -49,6 +49,9 @@ package, or the files could not be made).
 At engine `0.0.28` the list gives 432 files, 155 convert and 277 refused:
 `shape_geometry` 138, `chart` 80, `unsupported_image_encoding` 26,
 `unknown_element` 18, `smart_art` 13, `word_art` 1, `anchored_drawing` 1.
+After DK-20 (shapes) and DK-19 (charts) it gives 366 convert and 66 refused:
+`unsupported_image_encoding` 26, `chart` 21, `smart_art` 13,
+`unknown_element` 3, `anchored_drawing` 1, `hyperlink` 1, `word_art` 1.
 
 ## What `--check` fails on
 
@@ -123,9 +126,9 @@ with the built engine.
 
 | File (under `tests/fixtures/office-probes/`) | What it tests | At 0.0.28 | Note |
 | --- | --- | --- | --- |
-| `charts/chart-docx-office-col.docx` | Word column chart with Office's default chart XML | `refuses:chart` | DK-31 |
-| `charts/chart-pptx-office-col.pptx` | PowerPoint column chart with Office's default chart XML | `refuses:chart` | DK-31 |
-| `charts/chart-xlsx-office-col.xlsx` | Excel column chart with Office's default chart XML | `refuses:chart` | DK-31 |
+| `charts/chart-docx-office-col.docx` | Word column chart with Office's default chart XML | `refuses:chart` | DK-31; converts since DK-19 |
+| `charts/chart-pptx-office-col.pptx` | PowerPoint column chart with Office's default chart XML | `refuses:chart` | DK-31; converts since DK-19 |
+| `charts/chart-xlsx-office-col.xlsx` | Excel column chart with Office's default chart XML | `refuses:chart` | DK-31; converts since DK-19 |
 | `controls/ctl-docx-anchor-png.docx` | Word floating PNG picture | `converts` | control |
 | `controls/ctl-docx-inline-png.docx` | Word inline PNG picture | `converts` | control |
 | `controls/ctl-docx-text.docx` | Two plain paragraphs | `converts` | control |
@@ -165,9 +168,8 @@ Sans CJK faces only when a file asks for CJK (all eight CJK faces would exceed
 the engine's 128 MiB font budget). `convert-one.cjs` makes `fetch()` throw, so
 nothing can be downloaded. The app loads its fonts through providers and a
 fallback set, so font results can differ in the app; the refusals here come
-from feature checks, not fonts. The engine's font requests skip chart text: a
-slide whose only text is in a chart converts here only because fonts are
-registered up front.
+from feature checks, not fonts. Since DK-19 the engine's font requests include
+chart text, under the chart's own typefaces.
 
 ## Files
 

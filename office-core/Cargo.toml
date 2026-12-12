@@ -65,6 +65,10 @@ name = "cff_pdfjs_compat_test"
 path = "../tests/office-core/cff_pdfjs_compat_test.rs"
 
 [[test]]
+name = "chart_test"
+path = "../tests/office-core/chart_test.rs"
+
+[[test]]
 name = "cjk_autospace_bold_test"
 path = "../tests/office-core/cjk_autospace_bold_test.rs"
 

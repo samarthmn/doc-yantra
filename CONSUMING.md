@@ -93,6 +93,22 @@ detail names the effect and the shape. 3D shapes still refuse with
 `unknown_element` and warped text with `word_art`. See
 [`office-core/README.md`](office-core/README.md#powerpoint-shapes).
 
+Charts in Word, PowerPoint and Excel files are drawn from the values cached in
+the file: column and bar (clustered, stacked, 100%), line (markers, smoothed),
+area (stacked too), pie, doughnut and scatter, and a column or bar chart with a
+line on one or two value axes. Negative values, axis minimum, maximum and step,
+reversed axes, every legend position, data labels (value, category,
+percentage, series name) and colours varied by point are drawn, the chart's
+own fills, lines and text styles are honoured, and chart typefaces join
+`office_font_requests()`. Styling the engine cannot match (gradient, pattern or
+picture fills on chart parts, shadows and other effects) is left out and both
+the profile and the conversion carry the warning `chart_style_omitted`, whose
+detail names what was left out and where. Bubble, radar, stock, surface and 3D
+charts, trendlines, error bars, up/down bars, drop and high-low lines,
+logarithmic scales, pie explosion and any other mix of chart types refuse with
+`chart`, naming the part (for example `trendline on series 2`). See
+[`office-core/README.md`](office-core/README.md#charts).
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.

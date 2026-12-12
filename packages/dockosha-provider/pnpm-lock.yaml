@@ -28,7 +28,7 @@ importers:
 packages:
 
   '@samarthmn/doc-yantra-office@0.0.28':
-    resolution: {integrity: sha512-aYSsTTGM3YUJOF9LOu71fDQRf8fODaGcVbYSsgIuvHPTYZAC4c5rDzQQOlrCPpRfkkGF40y7UDNC1/o3OM8dqw==}
+    resolution: {integrity: sha512-8BlI36b62OrkFAkhdoA9Mf6HqGIG2Ntt37+z9zhAVmoGWOzBj7cAtxRG6z29cjHQk2la57cFYVQNn3wFdYbn1g==}
 
   '@samarthmn/doc-yantra@0.0.28':
     resolution: {integrity: sha512-4r1/zwS437oUyz8NHKldR79qmrvRfC3G9Sx34dm05qcoPnb9MnXx7IfWno4MDeol7igcyYGlcl7XaSBoWnhbfg==}

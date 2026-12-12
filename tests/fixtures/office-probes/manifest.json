@@ -8,7 +8,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "docx clustered column chart with the XML Office writes for a default chart (text and line styling, data-label block, embedded workbook)",
-    "expected": "refuses:chart"
+    "expected": "converts"
   },
   {
     "id": "chart-pptx-office-col",
@@ -19,7 +19,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "pptx clustered column chart with the XML Office writes for a default chart (text and line styling, data-label block, embedded workbook)",
-    "expected": "refuses:chart"
+    "expected": "converts"
   },
   {
     "id": "chart-xlsx-office-col",
@@ -30,7 +30,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "xlsx clustered column chart with the XML Office writes for a default chart (text and line styling, data-label block, embedded workbook)",
-    "expected": "refuses:chart"
+    "expected": "converts"
   },
   {
     "id": "ctl-docx-anchor-png",

@@ -2285,6 +2285,11 @@ fn flatten_run(
                     && let Some(rel_id) = &d.drawing.graphic_rel_id
                     && let Some(chart) = doc.chart(rels, rel_id)
                 {
+                    for warning in chart.warnings() {
+                        if !warnings.contains(warning) {
+                            warnings.push(warning.clone());
+                        }
+                    }
                     atoms.push(Atom::Composite {
                         w_pt: w,
                         h_pt: h,

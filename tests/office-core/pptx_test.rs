@@ -1637,7 +1637,10 @@ fn pptx_chart_completions_render_stacks_area_doughnut_and_value_labels() {
             "area" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_some()))),
             "line" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_none() && paint.stroke.is_some()))),
             "doughnut" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { commands, paint } if paint.fill_rule == office_core::layout::FillRule::EvenOdd && commands.iter().filter(|command| matches!(command, office_core::layout::PathCommand::MoveTo { .. })).count() == 1 && commands.iter().filter(|command| matches!(command, office_core::layout::PathCommand::Close)).count() == 1))),
-            "horizontal" | "scatter-labels" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 2),
+            "horizontal" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 2),
+            // Office's automatic marker for the first scatter series is a
+            // filled diamond (DK-19).
+            "scatter-labels" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_some())).count() >= 2),
             _ => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 4),
         }
         assert!(

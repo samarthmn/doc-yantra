@@ -65,7 +65,7 @@ pub(crate) enum XlsxDrawing {
     },
     Chart {
         anchor: DrawingAnchor,
-        chart: Chart,
+        chart: Box<Chart>,
     },
 }
 
@@ -291,7 +291,10 @@ fn resolve_drawings(
                 continue;
             };
             match Chart::parse(xml) {
-                Ok(chart) => drawings.push(XlsxDrawing::Chart { anchor, chart }),
+                Ok(chart) => drawings.push(XlsxDrawing::Chart {
+                    anchor,
+                    chart: Box::new(chart),
+                }),
                 Err(OfficeError::Unsupported { code, detail }) => {
                     reasons.push(DrawingReason { code, detail });
                 }

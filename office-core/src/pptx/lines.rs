@@ -60,6 +60,7 @@ pub(crate) fn line_graphics_style(line: &LineSpec) -> GraphicsStyle {
             _ => None,
         },
         soft_mask: None,
+        transform: None,
     }
 }
 

@@ -177,6 +177,11 @@ pub struct GraphicsStyle {
     /// group shows where the mask paints white and is hidden where it paints
     /// black or nothing.
     pub soft_mask: Option<Vec<Positioned>>,
+    /// An affine transform `[a, b, c, d, e, f]` in the group's own
+    /// coordinates (points from the group's position, y down): a child point
+    /// `(x, y)` paints at `(a·x + c·y + e, b·x + d·y + f)`. It applies to the
+    /// children and the soft mask alike. Charts use it for rotated text.
+    pub transform: Option<[f64; 6]>,
 }
 
 /// How a stroke ends.

@@ -254,6 +254,15 @@ fn profile_xlsx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
             profile.add_reason_deduped(reason.code, reason.detail.clone());
         }
         for drawing in &sheet.drawings {
+            if let crate::xlsx::paginate::XlsxDrawing::Chart { chart, .. } = drawing {
+                record_chart(
+                    &mut profile,
+                    chart,
+                    &doc.theme,
+                    &mut coverage,
+                    &mut fonts_used,
+                );
+            }
             if let crate::xlsx::paginate::XlsxDrawing::Note { text, .. } = drawing {
                 scripts.merge(scan_scripts(text));
                 record_coverage(&mut coverage, "Tahoma", 400, false, text);
@@ -739,9 +748,13 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                                 ),
                             }
                         }
-                        if !inventory.fonts.iter().any(|font| font == "Calibri") {
-                            inventory.fonts.push("Calibri".to_string());
-                        }
+                        record_chart(
+                            profile,
+                            chart,
+                            theme,
+                            &mut inventory.coverage,
+                            &mut inventory.fonts,
+                        );
                     }
                 }
                 ShapeElem::SmartArt { data_rel_id, .. } => {
@@ -1350,6 +1363,36 @@ fn record_coverage(
 ) {
     let slots = inferred_slots(text);
     record_coverage_with_slots(requests, family, weight, italic, 5, text, &slots);
+}
+
+/// Adds a chart's `chart_style_omitted` warnings to the profile, and the
+/// text it draws to the font requests under the chart's own typefaces
+/// (DK-19).
+fn record_chart(
+    profile: &mut DocProfile,
+    chart: &crate::drawing::chart::Chart,
+    theme: &crate::oxml::theme::Theme,
+    coverage: &mut Vec<CoverageRequest>,
+    fonts_used: &mut Vec<String>,
+) {
+    for warning in chart.warnings() {
+        profile.add_warning_deduped(warning.clone());
+    }
+    for run in chart.text_runs(theme) {
+        record_coverage(
+            coverage,
+            &run.family,
+            if run.bold { 700 } else { 400 },
+            run.italic,
+            &run.text,
+        );
+        if !fonts_used
+            .iter()
+            .any(|font| font.eq_ignore_ascii_case(&run.family))
+        {
+            fonts_used.push(run.family);
+        }
+    }
 }
 
 fn record_coverage_with_slots(
@@ -2131,25 +2174,12 @@ impl<'a> Collector<'a> {
                                         ),
                                     }
                                 }
-                                let mut chart_text = chart.title.clone().unwrap_or_default();
-                                chart_text.push_str(
-                                    chart.category_axis_title.as_deref().unwrap_or_default(),
-                                );
-                                chart_text.push_str(
-                                    chart.value_axis_title.as_deref().unwrap_or_default(),
-                                );
-                                for series in &chart.series {
-                                    chart_text.push_str(&series.name);
-                                    for category in &series.categories {
-                                        chart_text.push_str(category);
-                                    }
-                                }
-                                record_coverage(
+                                record_chart(
+                                    profile,
+                                    &chart,
+                                    self.theme,
                                     &mut self.coverage,
-                                    "Calibri",
-                                    400,
-                                    false,
-                                    &chart_text,
+                                    &mut self.fonts_used,
                                 );
                             }
                             Some(Err(OfficeError::Unsupported { code, detail })) => {

@@ -189,6 +189,15 @@ fn render_xlsx_with_page_budget(
                 format!("sheet {}: {}", sheet.name, reason.detail),
             ));
         }
+        for drawing in &sheet.drawings {
+            if let XlsxDrawing::Chart { chart, .. } = drawing {
+                for warning in chart.warnings() {
+                    if !warnings.contains(warning) {
+                        warnings.push(warning.clone());
+                    }
+                }
+            }
+        }
         render_sheet(
             doc,
             &sheet.name,
