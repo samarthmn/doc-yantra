@@ -1,4 +1,11 @@
 #!/usr/bin/env node
+// Stages the four lockstep DocYantra packages on npmjs.com from the release
+// workflow (.github/workflows/publish-npm.yml), which authenticates with
+// trusted publishing (GitHub OIDC); no npm token is stored anywhere. Nothing
+// goes live here: the owner approves each staged package with
+// `npm stage approve <stage-id>` and a second factor.
+//
+// Usage: node scripts/publish-npm.mjs [--dry-run]
 
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import { spawnSync } from "node:child_process";
@@ -7,7 +14,10 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const REGISTRY = "https://npm.pkg.github.com";
+const REGISTRY = "https://registry.npmjs.org";
+const NODE_FLOOR = "22.14.0";
+// npm stage first shipped in npm 11.15.0 (trusted publishing alone needs 11.5.1).
+const NPM_FLOOR = "11.15.0";
 const PACKAGE_ORDER = [
   ["packages/doc-yantra-fonts", "@samarthmn/doc-yantra-fonts"],
   ["pdf-core/wasm/pkg", "@samarthmn/doc-yantra"],
@@ -25,11 +35,11 @@ function versionAtLeast(actual, minimum) {
 }
 
 export function assertRuntimeFloors({ nodeVersion = process.versions.node, npmVersion }) {
-  if (!versionAtLeast(nodeVersion, "22.14.0")) {
-    throw new Error(`Node.js >= 22.14.0 is required; found ${nodeVersion}`);
+  if (!versionAtLeast(nodeVersion, NODE_FLOOR)) {
+    throw new Error(`Node.js >= ${NODE_FLOOR} is required; found ${nodeVersion}`);
   }
-  if (!npmVersion || !versionAtLeast(npmVersion, "11.5.1")) {
-    throw new Error(`npm >= 11.5.1 is required; found ${npmVersion ?? "unknown"}`);
+  if (!npmVersion || !versionAtLeast(npmVersion, NPM_FLOOR)) {
+    throw new Error(`npm >= ${NPM_FLOOR} is required for npm stage; found ${npmVersion ?? "unknown"}`);
   }
 }
 
@@ -93,11 +103,19 @@ function pack(run, spec, packDir) {
     throw new Error(`npm pack did not return one integrity-addressed tarball for ${spec.name}`);
   }
   const tarball = join(packDir, packed[0].filename);
-  const integrity = `sha512-${createHash("sha512").update(readFileSync(tarball)).digest("base64")}`;
+  const bytes = readFileSync(tarball);
+  const integrity = `sha512-${createHash("sha512").update(bytes).digest("base64")}`;
   if (packed[0].integrity !== integrity) {
     throw new Error(`pack integrity mismatch for ${spec.name}: npm=${packed[0].integrity}, bytes=${integrity}`);
   }
-  return { ...spec, filename: packed[0].filename, integrity, tarball };
+  // npm stage view shows a staged tarball's SHA-1 shasum, so report it too.
+  const shasum = createHash("sha1").update(bytes).digest("hex");
+  return { ...spec, filename: packed[0].filename, integrity, shasum, tarball };
+}
+
+// npm prints "+ <name>@<version> (staged with id <stage-id>)" on success.
+function stageIdFrom(stdout) {
+  return stdout.match(/\(staged with id ([^\s)]+)\)/u)?.[1];
 }
 
 function assertPackDestination(root, packDir) {
@@ -117,7 +135,7 @@ export async function publishPackages({ root = ROOT, dryRun = false, run = defau
   try {
     const tarballs = packageSpecs(root).map((spec) => pack(run, spec, packDir));
     audit({ root, packDir, tarballs, run });
-    // Validate every immutable registry slot before publishing the first
+    // Validate every immutable registry slot before staging the first
     // package, so a later conflict cannot leave a partial lockstep release.
     const registryState = tarballs.map((tarball) => ({
       tarball,
@@ -128,40 +146,67 @@ export async function publishPackages({ root = ROOT, dryRun = false, run = defau
         throw new Error(`immutable integrity mismatch for ${tarball.name}@${tarball.version}: registry=${existing}, local=${tarball.integrity}`);
       }
     }
-    const published = [];
+    const staged = [];
     const skipped = [];
-    const wouldPublish = [];
+    const wouldStage = [];
     for (const { tarball, existing } of registryState) {
       if (existing !== undefined) {
         skipped.push(tarball);
         continue;
       }
       if (dryRun) {
-        wouldPublish.push(tarball);
+        wouldStage.push(tarball);
         continue;
       }
-      const result = invoke(run, "npm", ["publish", tarball.tarball, "--registry", REGISTRY]);
+      const result = invoke(run, "npm", [
+        "stage", "publish", tarball.tarball, "--registry", REGISTRY, "--access", "public",
+      ]);
       if (result.status !== 0) {
+        // Say which packages are already staged, so the owner can approve or
+        // reject them (npm stage reject <stage-id>) before a rerun.
+        const alreadyStaged = staged.length === 0
+          ? ""
+          : `; already staged: ${staged.map((item) => `${item.name}@${item.version} (stage id ${item.stageId ?? "not reported"})`).join(", ")}`;
         if (!/\b(?:E409|409)\b/u.test(`${result.stdout}\n${result.stderr}`)) {
-          throw new Error(`npm publish failed for ${tarball.name}@${tarball.version}: ${result.stderr || result.stdout}`);
+          throw new Error(`npm stage publish failed for ${tarball.name}@${tarball.version}: ${result.stderr || result.stdout}${alreadyStaged}`);
         }
         const raced = readIntegrity(run, tarball);
+        if (raced === undefined) {
+          throw new Error(`npm stage publish reported a conflict for ${tarball.name}@${tarball.version}, which is not live: a stage for it may already exist (npm stage list ${tarball.name}@${tarball.version}); approve or reject that stage before rerunning${alreadyStaged}`);
+        }
         if (raced !== tarball.integrity) {
-          throw new Error(`publish race integrity mismatch for ${tarball.name}@${tarball.version}`);
+          throw new Error(`immutable integrity mismatch for ${tarball.name}@${tarball.version}: registry=${raced}, local=${tarball.integrity}${alreadyStaged}`);
         }
         skipped.push(tarball);
         continue;
       }
-      const verified = readIntegrity(run, tarball);
-      if (verified !== tarball.integrity) {
-        throw new Error(`post-publication integrity verification failed for ${tarball.name}@${tarball.version}`);
-      }
-      published.push(tarball);
+      // A staged version is not live, so the registry cannot confirm it yet;
+      // the owner checks the stage id and integrity before approving.
+      staged.push({ ...tarball, stageId: stageIdFrom(result.stdout) });
     }
-    return Object.freeze({ published, skipped, wouldPublish });
+    return Object.freeze({ staged, skipped, wouldStage });
   } finally {
     rmSync(packDir, { recursive: true, force: true });
   }
+}
+
+export function formatReport({ staged = [], skipped = [], wouldStage = [] }) {
+  const id = (tarball) => `${tarball.name}@${tarball.version}`;
+  const lines = [
+    ...skipped.map((tarball) => `already live with this integrity: ${id(tarball)} (${tarball.integrity})`),
+    ...wouldStage.map((tarball) => `would stage: ${id(tarball)} (${tarball.integrity})`),
+    ...staged.map((tarball) => `staged: ${id(tarball)} (stage id ${tarball.stageId ?? "not reported"}, shasum ${tarball.shasum}, integrity ${tarball.integrity})`),
+  ];
+  if (staged.length > 0) {
+    lines.push(
+      "Nothing is live yet. Check each stage first: npm stage view <stage-id> must show the shasum below.",
+      "Then approve each one with a second factor:",
+      ...staged.map((tarball) => tarball.stageId
+        ? `  npm stage approve ${tarball.stageId}   # ${id(tarball)} shasum ${tarball.shasum}`
+        : `  npm stage list ${id(tarball)}   # stage id not reported; find it, then npm stage approve <stage-id>`),
+    );
+  }
+  return lines;
 }
 
 function cli(argv) {
@@ -174,9 +219,7 @@ function cli(argv) {
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   try {
     const result = await publishPackages(cli(process.argv.slice(2)));
-    for (const tarball of result.skipped) process.stdout.write(`already verified: ${tarball.name}@${tarball.version}\n`);
-    for (const tarball of result.wouldPublish) process.stdout.write(`would publish: ${tarball.name}@${tarball.version}\n`);
-    for (const tarball of result.published) process.stdout.write(`published and verified: ${tarball.name}@${tarball.version}\n`);
+    for (const line of formatReport(result)) process.stdout.write(`${line}\n`);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     process.exitCode = 1;

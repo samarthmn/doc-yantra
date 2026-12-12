@@ -28,10 +28,10 @@ importers:
 packages:
 
   '@samarthmn/doc-yantra-office@0.0.28':
-    resolution: {integrity: sha512-O/e/3xzrpGLPtKEUTk3EnYYqxmli8nqKzNpC1/TeEFVyIWbvk0HXf7Cv4Py7pACIrlrRS10Y5N/GRl2Im7+Xjg==}
+    resolution: {integrity: sha512-sXTJE5w/6lV97fcnsdNPk92y/M6oIhA6iVe21HR8PHEHK0YuwwFnt+Ziov+JvVfQ7Ymh9KtfIXFdjaonhGXmOQ==}
 
   '@samarthmn/doc-yantra@0.0.28':
-    resolution: {integrity: sha512-BK4Cc2PEMbiQuWC5IRgeBthCXdO5HlpHhB0ETBucx9TYpU8XIFFR8trLToc+iks/70YjHZtlzEZIh/NA7zYMVw==}
+    resolution: {integrity: sha512-c/p5yJFD5jww8wkC7BqoHF1Qg/YX/kRORXgLDcNpJELwUVWXNYmpJsbWyni/S4QxEZGw/Ime/5nrRvvemJahYQ==}
 
   '@types/node@20.19.43':
     resolution: {integrity: sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==}

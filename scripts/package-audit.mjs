@@ -20,7 +20,12 @@ const CORE_UNPACKED_LIMIT = 15 * 1024 * 1024;
 const FONT_PACKED_LIMIT = 145 * 1024 * 1024;
 const FONT_EXTENSION = /\.(?:otc|otf|ttc|ttf|woff2?)$/iu;
 const FORBIDDEN_CORE_PATH = /(^|\/)(?:corpora|corpus|fidelity-corpus|fixtures|fonts|mock-files|src|target|tests?)(?:\/|$)/iu;
-const PACKAGE_REGISTRY = "https://npm.pkg.github.com";
+// Every package is public on npmjs.com, staged by trusted publishing from the
+// one repository named in each manifest.
+const PACKAGE_REGISTRY = "https://registry.npmjs.org/";
+const PACKAGE_REGISTRY_HOST = "registry.npmjs.org";
+const PACKAGE_ACCESS = "public";
+const REPOSITORY_URL = "git+https://github.com/samarthmn/doc-yantra.git";
 const ROOT_LICENSE = readFileSync(join(ROOT, "LICENSE"));
 const ROOT_COMMERCIAL_NOTICE = readFileSync(join(ROOT, "COMMERCIAL-LICENSING.md"));
 const ADOBE_NOTICE = readFileSync(join(ROOT, "pdf-core/assets/cmaps/LICENSE-adobe-cmap-resources.md"));
@@ -51,6 +56,17 @@ const FONT_PACKAGE = Object.freeze({
 
 function invariant(condition, message) {
   if (!condition) throw new Error(message);
+}
+
+function auditPublishMetadata(name, manifest) {
+  invariant(
+    manifest.publishConfig?.registry === PACKAGE_REGISTRY && manifest.publishConfig?.access === PACKAGE_ACCESS,
+    `${name}: must publish publicly to npmjs.com (publishConfig access "${PACKAGE_ACCESS}", registry "${PACKAGE_REGISTRY}")`,
+  );
+  invariant(
+    manifest.repository?.type === "git" && manifest.repository?.url === REPOSITORY_URL,
+    `${name}: repository.url must be ${REPOSITORY_URL} so trusted publishing can verify the source`,
+  );
 }
 
 export function tarballSri(archivePath) {
@@ -170,7 +186,7 @@ function auditRegistryUrls(text) {
     }
     invariant(
       parsed.protocol === "https:" &&
-        ["npm.pkg.github.com", "registry.npmjs.org"].includes(parsed.hostname) &&
+        parsed.hostname === PACKAGE_REGISTRY_HOST &&
         !parsed.username && !parsed.password && !parsed.port,
       `adapter lockfile contains an unapproved registry URL: ${candidate}`,
     );
@@ -218,9 +234,9 @@ export function auditAdapterLockfile(
     if (tarball !== undefined) {
       const parsedTarball = new URL(tarball);
       invariant(
-        parsedTarball.protocol === "https:" && parsedTarball.hostname === "npm.pkg.github.com" &&
+        parsedTarball.protocol === "https:" && parsedTarball.hostname === PACKAGE_REGISTRY_HOST &&
           !parsedTarball.username && !parsedTarball.password && !parsedTarball.port,
-        `adapter lockfile ${name} must resolve from GitHub Packages`,
+        `adapter lockfile ${name} must resolve from npmjs.com`,
       );
     }
     const integrity = resolution.match(/(?:^|,)\s*integrity:\s*(sha512-[A-Za-z0-9+/]{86}==)(?:,|$)/u)?.[1];
@@ -240,9 +256,10 @@ function auditCorePackage(config, pack, version) {
   invariant(pack.name === config.name, `${config.path}: expected ${config.name}, found ${pack.name}`);
   invariant(pack.version === version, `${config.name}: version ${pack.version} does not match ${version}`);
   const manifest = readJson(join(ROOT, config.path, "package.json"));
-  invariant(manifest.publishConfig?.registry === PACKAGE_REGISTRY, `${config.name}: must publish to GitHub Packages`);
+  auditPublishMetadata(config.name, manifest);
   invariant(manifest.license === "AGPL-3.0-or-later", `${config.name}: license metadata must be AGPL-3.0-or-later`);
   const packedPaths = new Set(pack.files.map(({ path }) => path));
+  invariant(packedPaths.has("README.md"), `${config.name}: README.md is missing from tarball`);
   invariant(packedPaths.has("LICENSE"), `${config.name}: LICENSE is missing from tarball`);
   invariant(packedPaths.has("COMMERCIAL-LICENSING.md"), `${config.name}: COMMERCIAL-LICENSING.md is missing from tarball`);
   invariant(packedPaths.has("THIRD_PARTY_NOTICES.md"), `${config.name}: THIRD_PARTY_NOTICES.md is missing from tarball`);
@@ -296,13 +313,14 @@ function auditFontPackage(pack, version) {
   invariant(pack.name === FONT_PACKAGE.name, `font package name is ${pack.name}`);
   invariant(pack.version === version, `font package version ${pack.version} does not match ${version}`);
   const fontPackage = readJson(join(ROOT, FONT_PACKAGE.path, "package.json"));
-  invariant(fontPackage.publishConfig?.registry === PACKAGE_REGISTRY, `${FONT_PACKAGE.name}: must publish to GitHub Packages`);
+  auditPublishMetadata(FONT_PACKAGE.name, fontPackage);
   invariant(fontPackage.license === "AGPL-3.0-or-later AND OFL-1.1", `${FONT_PACKAGE.name}: license metadata must disclose AGPL-3.0-or-later and OFL-1.1`);
   invariant(pack.size <= FONT_PACKED_LIMIT, `offline font pack is ${pack.size} bytes; limit is ${FONT_PACKED_LIMIT}`);
   const packageRoot = join(ROOT, FONT_PACKAGE.path);
   const manifest = readJson(join(packageRoot, "fonts", "manifest.json"));
   invariant(Array.isArray(manifest.fonts) && manifest.fonts.length === 17, "font manifest must contain 17 faces");
   const packedPaths = new Set(pack.files.map(({ path }) => path));
+  invariant(packedPaths.has("README.md"), `${FONT_PACKAGE.name}: README.md is missing from tarball`);
   invariant(packedPaths.has("LICENSE"), `${FONT_PACKAGE.name}: LICENSE is missing from tarball`);
   invariant(packedPaths.has("COMMERCIAL-LICENSING.md"), `${FONT_PACKAGE.name}: COMMERCIAL-LICENSING.md is missing from tarball`);
   invariant(packedPaths.has("THIRD_PARTY_NOTICES.md"), `${FONT_PACKAGE.name}: THIRD_PARTY_NOTICES.md is missing from tarball`);

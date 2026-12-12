@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 #
 # Builds the pdf-core WebAssembly package (both targets) and stamps the npm
-# metadata needed to publish it to GitHub Packages. The output (pkg/) is
-# committed to the repo so consumers and CI can install without a Rust
-# toolchain.
+# metadata needed to publish it as a public package on npmjs.com. The output
+# (pkg/) is committed to the repo so consumers and CI can install without a
+# Rust toolchain.
 #
 #   pkg/       Node/server build (CJS) — Zone 1
 #   pkg/web/   browser build (ESM, wasm-pack --target web) — Zone 1
@@ -95,6 +95,8 @@ cp ../../packages/doc-yantra-fonts/fonts/manifest.json pkg/font-manifest.json
 cp ../../LICENSE ../../COMMERCIAL-LICENSING.md ../../THIRD_PARTY_NOTICES.md pkg/
 cp THIRD_PARTY_RUST_LICENSES.txt pkg/
 cp ../assets/cmaps/LICENSE-adobe-cmap-resources.md pkg/NOTICE-ADOBE-CMAP.md
+# The package page on npmjs.com shows this README.
+cp README.md pkg/README.md
 
 # wasm-pack derives the name from the crate and does not emit repository,
 # license, publishConfig, or exports; set the final metadata.
@@ -105,8 +107,8 @@ node -e '
   j.name = process.env.PKG_NAME;
   j.repository = { type: "git", url: process.env.REPO_URL };
   j.license = "AGPL-3.0-or-later";
-  j.publishConfig = { registry: "https://npm.pkg.github.com" };
-  j.files = Array.from(new Set([...(j.files || []), "web", "worker.js", "worker.d.ts", "worker-client.cjs", "worker-entry.cjs", "worker-ops.cjs", "font-provider.cjs", "font-provider.d.ts", "font-manifest.json", "build-fingerprint.json", "LICENSE", "COMMERCIAL-LICENSING.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_RUST_LICENSES.txt", "NOTICE-ADOBE-CMAP.md"]));
+  j.publishConfig = { access: "public", registry: "https://registry.npmjs.org/" };
+  j.files = Array.from(new Set([...(j.files || []), "README.md", "web", "worker.js", "worker.d.ts", "worker-client.cjs", "worker-entry.cjs", "worker-ops.cjs", "font-provider.cjs", "font-provider.d.ts", "font-manifest.json", "build-fingerprint.json", "LICENSE", "COMMERCIAL-LICENSING.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_RUST_LICENSES.txt", "NOTICE-ADOBE-CMAP.md"]));
   j.peerDependencies = { ...(j.peerDependencies || {}), "@samarthmn/doc-yantra-fonts": j.version };
   j.peerDependenciesMeta = { ...(j.peerDependenciesMeta || {}), "@samarthmn/doc-yantra-fonts": { optional: true } };
   j.exports = {

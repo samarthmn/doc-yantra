@@ -1,16 +1,20 @@
-name: Publish DocYantra GitHub packages
+name: Publish DocYantra npm packages
 
 on:
   push:
     tags:
       - "0.0.*"
 
+# Trusted publishing: npm exchanges this job's GitHub OIDC token for a
+# short-lived publish credential, so no npm token is stored anywhere. The owner
+# registers this exact workflow file name (publish-npm.yml) as the trusted
+# publisher of each package. contents: write is for the GitHub release.
 permissions:
   contents: write
-  packages: write
+  id-token: write
 
 concurrency:
-  group: docyantra-github-packages-${{ github.ref }}
+  group: docyantra-npm-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -26,11 +30,11 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
         with:
           node-version: 22.14.0
-          registry-url: https://npm.pkg.github.com
-          scope: "@samarthmn"
+          registry-url: https://registry.npmjs.org
           package-manager-cache: false
+      # npm stage first shipped in npm 11.15.0; trusted publishing needs 11.5.1.
       - name: Install pinned npm
-        run: npm install --global npm@11.5.1
+        run: npm install --global npm@11.15.0
       - name: Set up pinned Rust toolchain
         run: rustup toolchain install 1.89.0 --profile minimal --target wasm32-unknown-unknown
       - name: Install pinned Rust license inventory tool
@@ -78,17 +82,7 @@ jobs:
       # above; publish those exact bytes instead of replacing them in CI.
       - name: Regenerate adapter from the exact committed engine packages
         run: |
-          mkdir -p tmp/local-packages
-          (cd pdf-core/wasm/pkg && npm pack --ignore-scripts --pack-destination ../../../tmp/local-packages)
-          (cd office-core/wasm/pkg && npm pack --ignore-scripts --pack-destination ../../../tmp/local-packages)
-          VERSION="${GITHUB_REF#refs/tags/}"
-          cd packages/dockosha-provider
-          npm install --ignore-scripts --no-save --package-lock=false --registry=https://registry.npmjs.org \
-            "../../tmp/local-packages/samarthmn-doc-yantra-${VERSION}.tgz" \
-            "../../tmp/local-packages/samarthmn-doc-yantra-office-${VERSION}.tgz"
-          npm run build
-          cd ../..
-          node scripts/source-fingerprint.mjs adapter --out packages/dockosha-provider/build-fingerprint.json
+          scripts/build-adapter.sh
           git diff --exit-code -- packages/dockosha-provider/dist packages/dockosha-provider/build-fingerprint.json
 
       - name: Audit the exact release payload
@@ -105,10 +99,10 @@ jobs:
             --core "$ASSET_DIR/doc-yantra-wasm-core-${VERSION}.zip" \
             --fonts "$ASSET_DIR/doc-yantra-fonts-offline-${VERSION}.tgz"
 
-      - name: Publish integrity-addressed packages to GitHub Packages
+      # The script stages each package and prints its stage id; nothing is live
+      # until the owner runs npm stage approve <stage-id> with a second factor.
+      - name: Stage integrity-addressed packages on npmjs.com
         run: node scripts/publish-npm.mjs
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Create or update GitHub release
         run: |
@@ -131,4 +125,4 @@ jobs:
               --verify-tag --title "DocYantra ${VERSION}" --notes-file "$NOTES"
           fi
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}

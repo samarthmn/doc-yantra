@@ -9,6 +9,8 @@ import { test } from "node:test";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const node = process.execPath;
 const licenseHash = createHash("sha256").update(readFileSync(join(root, "LICENSE"))).digest("hex");
+// Joined from parts so this file never contains the registry host it rejects.
+const GITHUB_PACKAGES_HOST = ["npm", "pkg", "github", "com"].join(".");
 
 function runFingerprint(...args) {
   return spawnSync(node, [join(root, "scripts", "source-fingerprint.mjs"), ...args], {
@@ -80,7 +82,9 @@ test("generated artifact fingerprints reject modified WASM and metadata bytes", 
 test("generated fingerprints include copied legal and adapter README sources", () => {
   for (const [target, relative, stamp] of [
     ["pdf", "THIRD_PARTY_NOTICES.md", "pdf-core/wasm/pkg/build-fingerprint.json"],
+    ["pdf", "pdf-core/wasm/README.md", "pdf-core/wasm/pkg/build-fingerprint.json"],
     ["office", "office-core/README.md", "office-core/wasm/pkg/build-fingerprint.json"],
+    ["office", "office-core/wasm/README.md", "office-core/wasm/pkg/build-fingerprint.json"],
     ["adapter", "packages/dockosha-provider/README.md", "packages/dockosha-provider/build-fingerprint.json"],
   ]) {
     const path = join(root, relative);
@@ -138,7 +142,7 @@ test("package audit rejects changed third-party notice bytes", () => {
   }
 });
 
-test("package audit rejects a public-registry source for a private engine", () => {
+test("package audit rejects a GitHub Packages source for an engine", () => {
   const lockfile = join(root, "packages/dockosha-provider/pnpm-lock.yaml");
   const stamp = join(root, "packages/dockosha-provider/build-fingerprint.json");
   const original = readFileSync(lockfile, "utf8");
@@ -146,12 +150,13 @@ test("package audit rejects a public-registry source for a private engine", () =
   try {
     writeFileSync(lockfile, original.replace(
       "resolution: {integrity:",
-      "resolution: {tarball: https://registry.npmjs.org/private-engine.tgz, integrity:",
+      `resolution: {tarball: https://${GITHUB_PACKAGES_HOST}/download/@samarthmn/doc-yantra/0.0.0/engine.tgz, integrity:`,
     ));
     const restamped = runFingerprint("adapter", "--out", stamp);
     assert.equal(restamped.status, 0, restamped.stderr);
     const result = runScript("package-audit.mjs");
-    assert.notEqual(result.status, 0, "public-registry engine source must fail package audit");
+    assert.notEqual(result.status, 0, "an engine resolved from GitHub Packages must fail package audit");
+    assert.match(result.stderr, /unapproved registry URL/u);
   } finally {
     writeFileSync(lockfile, original);
     writeFileSync(stamp, originalStamp);

@@ -1,9 +1,9 @@
 {
   "target": "pdf",
-  "sourceHash": "ed588ee9a43f54a2f246b58c16ea9cd2d22aac65f36d5282df6f6f400169420d",
-  "fileCount": 43,
-  "artifactHash": "df712fd076f09064e7f1378f5f648c0f7d048b31766e9b79914c16cc02fd165f",
-  "artifactFileCount": 22,
+  "sourceHash": "c589aed7a943db205db83640384cceb230700c6f375feee98425ffd800b8fb95",
+  "fileCount": 44,
+  "artifactHash": "91687b4c5339e13db2f47965cc694ab34d5cfe8614dea5217d014f6e5ae6dfab",
+  "artifactFileCount": 23,
   "artifacts": [
     {
       "path": "COMMERCIAL-LICENSING.md",
@@ -19,6 +19,11 @@
       "path": "NOTICE-ADOBE-CMAP.md",
       "sha256": "742665db9c8e1bc72603c6d319ca3e90b83bd6d95202f0cd4ef11068a07a9c29",
       "byteLength": 1453
+    },
+    {
+      "path": "README.md",
+      "sha256": "248a53eec69c3c76418bd7a040523cf2926332bf471ce79f4c77e8af9e9466c9",
+      "byteLength": 4605
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -47,8 +52,8 @@
     },
     {
       "path": "package.json",
-      "sha256": "03977d8c04359db464e9a21ddc834f483bb97931eac8360f6a5586701b42eaff",
-      "byteLength": 1858
+      "sha256": "f5dffa437887d2386fc1a457a063647c071bed5904fc64885f78c61de008a339",
+      "byteLength": 1900
     },
     {
       "path": "pdf_core_wasm.d.ts",

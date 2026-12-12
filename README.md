@@ -12,7 +12,7 @@ This repo is DocKosha's **PDF engine** and its distributable
 | `packages/dockosha-provider/`        | The **`@samarthmn/dockosha-provider-docyantra`** TypeScript adapter. Its committed `dist/` and exact engine pins release in lockstep with both wasm engines.                                                                                                                                   |
 | `packages/doc-yantra-fonts/`         | The optional **`@samarthmn/doc-yantra-fonts`** offline pack. It owns the one canonical copy of all 17 hash-pinned distribution fonts and their licences; neither engine package contains font binaries.                                                                                        |
 | `.github/workflows/publish-wasm.yml` | PR/manual readiness checks: rebuilds and audits the four lockstep packages without publishing.                                                                                                                                                                                                 |
-| `.github/workflows/publish-npm.yml`  | Tag-triggered GitHub Packages publication and GitHub release creation after immutable version and tarball checks.                                                                                                                                                                               |
+| `.github/workflows/publish-npm.yml`  | Tag-triggered staging of the four packages on npmjs.com (trusted publishing) and GitHub release creation after immutable version and tarball checks; the owner approves each staged package.                                                                                                  |
 | `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/` and `fidelity/` (Rust integration tests), and `fixtures/` (shared documents and the fidelity corpus). See [`tests/README.md`](tests/README.md). |
 
 The first-party source and wrapper code is licensed under the AGPL-3.0-or-later
@@ -29,15 +29,12 @@ See
 ## Quick start (consume the package)
 
 Deployment and offline use: **[SELF-HOSTING.md](SELF-HOSTING.md)**.
-Full API and install guide: **[CONSUMING.md](CONSUMING.md)**. Configure the scoped GitHub
-Packages registry, then consume the exact release:
-
-```ini
-@samarthmn:registry=https://npm.pkg.github.com
-```
+Full API and install guide: **[CONSUMING.md](CONSUMING.md)**. The packages are
+public on npmjs.com, so no token or registry setting is needed; consume the
+exact release:
 
 ```jsonc
-// app package.json — @samarthmn resolves from GitHub Packages
+// app package.json
 "@samarthmn/doc-yantra": "0.0.28",
 "@samarthmn/doc-yantra-office": "0.0.28"
 ```
@@ -46,9 +43,11 @@ Packages registry, then consume the exact release:
 > (`^0.0.7` resolves only `0.0.7`), so pin the exact version and bump it in the
 > consumer each time a new patch is published.
 
-For local engine iteration, build and pack the workspace packages into a
-disposable consumer project; keep application manifests on GitHub Packages
-versions.
+For local engine iteration, `scripts/pack-local.sh <out-dir>` builds and packs
+all four packages from the current source; install the tarballs in the
+consumer without saving them (see
+[Local development](CONSUMING.md#local-development)). Keep application
+manifests on released versions.
 
 The default install is fontless. Unicode text operations resolve only the
 required exact faces, in this order: memory cache, persistent cache, installed
@@ -141,12 +140,15 @@ checks without changing repository or registry state:
 
 ```bash
 scripts/release.sh            # validate the 0.0.28 candidate
-scripts/release.sh --publish  # push its tag and start GitHub Packages release
+scripts/release.sh --publish  # push its tag; the workflow stages the packages on npmjs.com
 ```
 
-Published versions are immutable. The owner-only workflow performs the GitHub
-Packages reuse check and publishes only after all four audited tarballs are
-prepared.
+Published versions are immutable. The owner-only workflow authenticates with
+npm trusted publishing (no stored npm token), checks each version against
+npmjs.com, and stages all four audited tarballs with `npm stage publish`.
+Nothing is live until the owner approves each one with
+`npm stage approve <stage-id>` and a second factor; the workflow prints every
+stage id with its tarball integrity.
 
 The release script runs package-integrity and smoke checks before publishing
 the release tag. Full test suites run in the PR/manual readiness workflow.

@@ -1,6 +1,6 @@
 # Consuming DocYantra
 
-DocYantra publishes four packages to GitHub Packages. The first-party
+DocYantra publishes four public packages on npmjs.com. The first-party
 source and wrapper code is licensed under AGPL-3.0-or-later in [`LICENSE`](LICENSE).
 Enterprise licensing is available only through a separate signed agreement;
 see [`COMMERCIAL-LICENSING.md`](COMMERCIAL-LICENSING.md).
@@ -10,6 +10,9 @@ For deployment, offline fonts, source builds, and operational verification, see
 application, follow [DocKosha self-hosting](https://github.com/samarthmn/doc-kosha/blob/HEAD/docs/self-hosting.md).
 
 ## Install
+
+The packages are public on npmjs.com. Install them like any other npm package:
+no token, `.npmrc` entry or registry setting is needed.
 
 Pin all required packages to the same release candidate (currently `0.0.28`):
 
@@ -23,32 +26,16 @@ Pin all required packages to the same release candidate (currently `0.0.28`):
 }
 ```
 
-Configure the `@samarthmn` scope in the consuming repository and authenticate
-with a GitHub token that can read packages:
+DocKosha explicitly installs the matching font package even though the engine
+packages declare it as an optional peer.
 
-```ini
-@samarthmn:registry=https://npm.pkg.github.com
-```
-
-For pnpm 11 consumers, also declare the scoped registry in
-`pnpm-workspace.yaml` (merge this into an existing file):
-
-```yaml
-registries:
-  default: https://registry.npmjs.org/
-  "@samarthmn": https://npm.pkg.github.com/
-```
-
-Keep authentication in user-level npm configuration or the CI environment,
-never in either committed configuration file. GitHub Actions consumers need
-`packages: read`, registry authentication, and repository read access to all
-four packages. DocKosha explicitly installs the matching font package even
-though the engine packages declare it as an optional peer.
-
-When migrating an older lockfile, replace stale DocYantra entries containing
-npmjs tarball URLs with registry-resolved entries; do not hand-edit their
-integrity values or disable supply-chain checks. Validate the result with a
-fresh `pnpm install --frozen-lockfile`.
+Earlier releases were served from GitHub Packages; `0.0.28` is also on
+npmjs.com, byte-identical to its GitHub Packages copy. To move a consumer,
+delete the `@samarthmn` scope mapping from `.npmrc` and from `registries` in
+`pnpm-workspace.yaml`, remove the GitHub token kept for it, and let the package
+manager re-resolve the four DocYantra lockfile entries from npmjs.com. Their
+integrity values do not change; never hand-edit them or disable supply-chain
+checks. Validate the result with a fresh `pnpm install --frozen-lockfile`.
 
 Fonts are optional and are never installed by default. For an offline
 deployment, add the separate font pack at the same version:
@@ -63,10 +50,29 @@ font provider.
 
 ## Local development
 
-Build and pack the four candidates locally, then install the resulting sibling
-tarballs in a disposable consumer project. Do not add sibling, `file:`, or
-`link:` dependencies to a committed application manifest. Package audits and
-smoke checks should pass before a candidate is shared.
+To try engine changes in a consumer before they are released, build and pack
+all four packages from your doc-yantra checkout into an empty folder:
+
+```bash
+scripts/pack-local.sh tmp/local-engine
+```
+
+The script copies the current source, including uncommitted changes, into
+`tmp/pack-local/` and builds there: both wasm engines with their `build.sh`,
+then the adapter with `scripts/build-adapter.sh`. The committed `pkg/` and
+`dist/` folders are never touched. The folder you name receives the four
+tarballs and `local-engine.json`, which records the version, the commit,
+whether the checkout had local changes (`dirty`), and each tarball's package
+name, file name and integrity. A run takes a few minutes, mostly spent in
+`wasm-opt`; the first run also compiles every Rust dependency, which later
+runs reuse from `tmp/pack-local/`.
+
+Install the tarballs in the consumer without saving them, for example
+`npm install --no-save <folder>/*.tgz`, or in a disposable copy of the
+consumer. Never commit a `file:` or `link:` dependency, or a manifest or
+lockfile that points at local tarballs. Local packs are for testing only: the
+wasm bytes depend on the build machine and checkout path, so a local pack is
+never a release candidate.
 
 ## API overview
 
@@ -99,8 +105,12 @@ Worker APIs isolate the engine and expose structured failures.
 
 Versions remain lockstep on the `0.0.x` line and published versions are
 immutable. The default release preparation is side-effect-free. Once the exact
-candidate commit is reviewed, `--publish` pushes its version tag; the tag starts
-the GitHub Packages and GitHub release workflow.
+candidate commit is reviewed, `--publish` pushes its version tag. The tag starts
+the release workflow, which uses npm trusted publishing (no stored npm token) to
+stage the four packages on npmjs.com and creates the GitHub release. Nothing is
+live until the owner approves each staged package with
+`npm stage approve <stage-id>` and a second factor; the workflow log prints each
+stage id with its tarball integrity.
 
 ```bash
 node scripts/package-audit.mjs

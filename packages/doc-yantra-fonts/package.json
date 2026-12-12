@@ -6,6 +6,7 @@
     "fonts",
     "index.cjs",
     "index.d.ts",
+    "README.md",
     "LICENSES.md",
     "LICENSE",
     "COMMERCIAL-LICENSING.md",
@@ -20,7 +21,8 @@
   },
   "license": "AGPL-3.0-or-later AND OFL-1.1",
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "exports": {
     ".": {

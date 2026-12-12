@@ -27,18 +27,10 @@ All four package versions must match; the current release is `0.0.28`:
 | `@samarthmn/dockosha-provider-docyantra` | Adapter used by DocKosha                             |
 | `@samarthmn/doc-yantra-fonts`            | Optional offline font catalog; installed by DocKosha |
 
-Configure the `@samarthmn` registry as `https://npm.pkg.github.com`. For pnpm
-11, configure `registries` in `pnpm-workspace.yaml` as shown in
-[CONSUMING.md](CONSUMING.md#install). GitHub Packages requires authentication
-for public npm packages: use an expiring personal access token (classic) with
-`read:packages` and access to the packages. Fine-grained tokens are not supported
-for npm package authentication.
-
-Run `npm config edit --location=user` and store
-`//npm.pkg.github.com/:_authToken=<your-token>` in the user configuration, or use
-protected CI secrets. Never put credentials in source, logs, or an example
-command that records a real token in shell history. Authentication is a package
-download requirement, not a license fee or a processing-network requirement.
+The packages are public on npmjs.com, so installing them needs no token,
+`.npmrc` entry or registry setting. If an older setup mapped the `@samarthmn`
+scope to GitHub Packages, remove that mapping and its token first; see
+[CONSUMING.md](CONSUMING.md#install).
 
 Add only the packages your host needs, pinned to `0.0.28`, then install them
 with your package manager. DocKosha users should keep its existing manifests
@@ -103,9 +95,12 @@ threads. They regenerate committed `pkg/` output; review that output with the
 source change. Adapter changes also require rebuilding its committed `dist/`
 using the package's build command. All four packages release in lockstep.
 
-For isolated consumer experiments, build and pack the packages into your own
-repository-local `tmp/` project. Do not change DocKosha's committed dependency
-pins to sibling, `file:`, or `link:` dependencies. A full native PDF-engine
+For isolated consumer experiments, `scripts/pack-local.sh <out-dir>` builds all
+four packages from the current source in a scratch copy under `tmp/` and packs
+them, without touching the committed `pkg/` and `dist/` folders; see
+[CONSUMING.md](CONSUMING.md#local-development). Install those tarballs without
+saving them. Do not change DocKosha's committed dependency pins to sibling,
+`file:`, or `link:` dependencies. A full native PDF-engine
 build uses a different path: Zone 2 requires a platform-specific pdfium library
 and serialized access. See [pdf-core/README.md](pdf-core/README.md); pdfium is
 not required for the wasm deployment described here.

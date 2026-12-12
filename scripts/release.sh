@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Validate a lockstep DocYantra release candidate. With --publish, push the
-# already-prepared version tag so GitHub Actions publishes the exact commit to
-# GitHub Packages and creates the matching GitHub release.
+# already-prepared version tag so GitHub Actions stages the exact commit's four
+# packages on npmjs.com (trusted publishing) and creates the matching GitHub
+# release. Nothing is live until the owner approves each staged package with
+# npm stage approve <stage-id> and a second factor.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -66,7 +68,8 @@ publish_tag() {
     echo "error: release push failed; removed local tag ${VERSION}" >&2
     exit 1
   fi
-  echo "pushed ${VERSION}; GitHub Actions will publish the four packages to GitHub Packages"
+  echo "pushed ${VERSION}; GitHub Actions will stage the four packages on npmjs.com"
+  echo "approve each one with npm stage approve <stage-id> using the stage ids the workflow prints"
 }
 
 main() {

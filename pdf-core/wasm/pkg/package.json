@@ -7,6 +7,7 @@
     "pdf_core_wasm_bg.wasm",
     "pdf_core_wasm.js",
     "pdf_core_wasm.d.ts",
+    "README.md",
     "web",
     "worker.js",
     "worker.d.ts",
@@ -30,7 +31,8 @@
     "url": "git+https://github.com/samarthmn/doc-yantra.git"
   },
   "publishConfig": {
-    "registry": "https://npm.pkg.github.com"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "peerDependencies": {
     "@samarthmn/doc-yantra-fonts": "0.0.28"
