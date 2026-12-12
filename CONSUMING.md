@@ -119,6 +119,14 @@ PowerPoint give the same picture. SmartArt text joins
 `smart_art`, and SmartArt on an Excel sheet with `anchored_drawing`. See
 [`office-core/README.md`](office-core/README.md#smartart).
 
+A see-through DrawingML colour (`a:alpha`) keeps its opacity in the PDF: on
+slide shapes, lines, text, tables and backgrounds, SmartArt, chart parts and
+Excel drawing shapes, fills and text paint with the PDF fill opacity (`/ca`)
+and lines with the stroke opacity (`/CA`), through an ExtGState set for that
+part alone. Opaque content carries no transparency state, and gradient stops
+are still painted opaque. See
+[`office-core/README.md`](office-core/README.md#powerpoint-shapes).
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.

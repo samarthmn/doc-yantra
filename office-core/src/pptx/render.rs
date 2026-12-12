@@ -1120,13 +1120,22 @@ fn pattern_parallel(
     }
 }
 
+/// The colour of a gradient band at `t`. Bands are always opaque: a
+/// gradient is painted as solid bands that overlap a little, so see-through
+/// bands would show seams where they meet, and a stop's opacity is not kept.
 fn gradient_color(stops: &[(f64, Rgba)], t: f64) -> Rgba {
     let right = stops.partition_point(|(position, _)| *position < t);
     if right == 0 {
-        return stops[0].1;
+        return Rgba {
+            a: 1.0,
+            ..stops[0].1
+        };
     }
     if right == stops.len() {
-        return stops[stops.len() - 1].1;
+        return Rgba {
+            a: 1.0,
+            ..stops[stops.len() - 1].1
+        };
     }
     let (p0, c0) = stops[right - 1];
     let (p1, c1) = stops[right];

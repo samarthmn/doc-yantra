@@ -121,6 +121,10 @@ name = "numbering_style_override_test"
 path = "../tests/office-core/numbering_style_override_test.rs"
 
 [[test]]
+name = "opacity_test"
+path = "../tests/office-core/opacity_test.rs"
+
+[[test]]
 name = "opc_test"
 path = "../tests/office-core/opc_test.rs"
 

@@ -11,7 +11,9 @@ use super::widths::{default_width_pt, width_chars_to_pt};
 use crate::fonts::db::{Face, FaceId};
 use crate::fonts::matching;
 use crate::fonts::metrics::FaceMetrics;
-use crate::layout::{GlyphRun, Item, LaidOutDocument, Page, Positioned, Stroke};
+use crate::layout::{
+    FillRule, GlyphRun, Item, LaidOutDocument, Page, PathCommand, PathPaint, Positioned, Stroke,
+};
 use crate::oxml::pml::{PresetGeometry, ShapeProps, Xfrm};
 use crate::oxml::sml::{
     BorderEdge, Cell, CellStyle, CellValue, ConditionalKind, ConditionalValue, MergeRange,
@@ -567,28 +569,34 @@ fn render_drawings(
                     },
                 )?;
                 // Each preset path is filled (in its fill mode's shade) and
-                // stroked only as its own flags say, in drawing order.
+                // stroked only as its own flags say, in drawing order. A
+                // see-through fill or line is painted once, as one path
+                // through the same points: strips and segments overlap, and
+                // the overlaps would show as seams.
                 for path in &outline.paths {
                     if let Some(fill) = fill
                         && path.fill != PathFill::None
                     {
                         let color = shade_color(resolve_colorspec(&doc.theme, fill), path.fill);
-                        fill_shape_contours(&path.contours, x, y, color, page);
+                        if color.a < 1.0 {
+                            paint_contour_path(&path.contours, x, y, Some(color), None, page);
+                        } else {
+                            fill_shape_contours(&path.contours, x, y, color, page);
+                        }
                     }
                     if let Some((line, width_pt)) = line
                         && path.stroke
                     {
-                        stroke_shape_contours(
-                            &path.contours,
-                            x,
-                            y,
-                            Stroke {
-                                width_pt: *width_pt,
-                                color: resolve_colorspec(&doc.theme, line),
-                                dash: None,
-                            },
-                            page,
-                        );
+                        let stroke = Stroke {
+                            width_pt: *width_pt,
+                            color: resolve_colorspec(&doc.theme, line),
+                            dash: None,
+                        };
+                        if stroke.color.a < 1.0 {
+                            paint_contour_path(&path.contours, x, y, None, Some(stroke), page);
+                        } else {
+                            stroke_shape_contours(&path.contours, x, y, stroke, page);
+                        }
                     }
                 }
             }
@@ -770,6 +778,55 @@ fn fill_shape_contours(contours: &[Contour], x: f64, y: f64, color: Rgba, page: 
             scan_y += 1.0;
         }
     }
+}
+
+/// Paints `contours` as one path through the points the strips of
+/// [`fill_shape_contours`] and the segments of [`stroke_shape_contours`]
+/// follow: filled (closed contours only) or stroked (every contour), so a
+/// see-through colour is applied once.
+fn paint_contour_path(
+    contours: &[Contour],
+    x: f64,
+    y: f64,
+    fill: Option<Rgba>,
+    stroke: Option<Stroke>,
+    page: &mut Page,
+) {
+    let mut commands = Vec::new();
+    for contour in contours {
+        if fill.is_some() && !(contour.closed && contour.points.len() >= 3) {
+            continue;
+        }
+        let Some((first, rest)) = contour.points.split_first() else {
+            continue;
+        };
+        commands.push(PathCommand::MoveTo {
+            x: first.x,
+            y: first.y,
+        });
+        commands.extend(rest.iter().map(|point| PathCommand::LineTo {
+            x: point.x,
+            y: point.y,
+        }));
+        if contour.closed {
+            commands.push(PathCommand::Close);
+        }
+    }
+    if commands.is_empty() {
+        return;
+    }
+    page.items.push(Positioned {
+        x_pt: x,
+        y_pt: y,
+        item: Item::Path {
+            commands,
+            paint: PathPaint {
+                fill,
+                stroke,
+                fill_rule: FillRule::NonZero,
+            },
+        },
+    });
 }
 
 fn stroke_shape_contours(contours: &[Contour], x: f64, y: f64, stroke: Stroke, page: &mut Page) {

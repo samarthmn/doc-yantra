@@ -109,6 +109,16 @@ or white, and text sits in the preset's text rectangle.
   against the theme's `a:fmtScheme`; `phClr` takes the reference colour and an
   explicit `p:spPr` setting wins. A reference with no theme style fails closed
   with `unknown_element`.
+- **Opacity.** A colour's opacity (`a:alpha`, `a:alphaOff`) is kept on slides
+  (shapes, lines, text, tables and backgrounds), on SmartArt in Word and
+  PowerPoint, on chart parts in all three formats and on Excel drawing shapes.
+  Fills and text paint with the PDF fill opacity (`/ca`) and lines with the
+  stroke opacity (`/CA`), set for that part alone, so a see-through shape
+  leaves what lies under it visible; opaque content carries no transparency
+  state. A pattern's background and marks each keep their own opacity.
+  Gradient stops are painted opaque, as before: gradients are drawn as bands
+  that overlap a little, and see-through bands would show seams. Word text
+  boxes read only an opaque `a:srgbClr` colour.
 - **Soft effects.** Shadows (`a:outerShdw`, `a:innerShdw`, `a:prstShdw`),
   `a:glow`, `a:softEdge` and `a:reflection`, set on the shape or through its
   theme effect style, are left out. `profile()` and `convert()` both report
@@ -150,10 +160,11 @@ the legend).
   100% axis runs 0% to 100% in steps of 10%. The file's minimum, maximum and
   major unit win; with only an end fixed, the unit is still a round one.
 - **Styling.** Chart-part `c:spPr` (solid or no fill; line width, colour and
-  dash) and `c:txPr` or rich text (size, bold, italic, colour, typeface and
-  rotation) are honoured. A part the file leaves unstyled takes Office's
-  automatic look, with automatic colours from the theme's accents. Chart text
-  joins the profile's font requests under its own typefaces.
+  dash; the opacity of both) and `c:txPr` or rich text (size, bold, italic,
+  colour, typeface and rotation) are honoured. A part the file leaves
+  unstyled takes Office's automatic look, with automatic colours from the
+  theme's accents. Chart text joins the profile's font requests under its own
+  typefaces.
 - **Left out with a warning.** Gradient, pattern and picture fills on the chart
   area, plot area, legend, titles, axes or labels, shadows, glows, soft edges
   and other effects, label shapes other than a rectangle, manual data-label
@@ -203,7 +214,9 @@ out. It draws that saved drawing, in Word and in PowerPoint with one renderer
   text still refuses them. Text without a size is 18 pt.
 - **Colours.** `a:scrgbClr` and the `a:hueOff`, `a:satOff` and `a:alphaOff`
   transforms (and negative offsets) that Office writes on SmartArt colours
-  resolve exactly, wherever DrawingML colours are read.
+  resolve exactly, wherever DrawingML colours are read. See-through fills,
+  such as the circles of a Venn layout, keep their
+  [opacity](#powerpoint-shapes), so text under them stays visible.
 - **Fail closed.** SmartArt with no saved drawing (as non-Office tools write
   it), a drawing relationship that leads nowhere, or a drawing element other
   than `dsp:sp` and `dsp:grpSp` refuses with `smart_art`, as does a flipped
