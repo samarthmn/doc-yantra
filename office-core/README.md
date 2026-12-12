@@ -20,8 +20,8 @@ predictive `DocProfile` router contract.
 
 | Format | Status | Notes |
 |---|---|---|
-| DOCX | validated v1 envelope | paragraphs/runs (including paragraph-mark `rPr`), style cascade, lists, tables (nested/merges), headers/footers, sequential footnotes/endnotes, cross-paragraph field results, PAGE/NUMPAGES fields, tab leaders, internal link destinations, inline images, [charts](#charts), bounded page/paragraph anchors (including multiple anchors), floating-table side wrap, continuously balanced multi-column section bands, decimal measurements, sections, breaks, tracked-changes final view |
-| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, all 187 ECMA-376 preset shapes and custom geometry, line dashes/caps/joins/compound lines/arrowheads, `p:style` theme styles, pictures (preset frames clip them), shape and text links, tables, [charts](#charts); 3D and warped text fail closed |
+| DOCX | validated v1 envelope | paragraphs/runs (including paragraph-mark `rPr`), style cascade, lists, tables (nested/merges), headers/footers, sequential footnotes/endnotes, cross-paragraph field results, PAGE/NUMPAGES fields, tab leaders, internal link destinations, inline images, [charts](#charts), [SmartArt](#smartart), bounded page/paragraph anchors (including multiple anchors), floating-table side wrap, continuously balanced multi-column section bands, decimal measurements, sections, breaks, tracked-changes final view |
+| PPTX | common-deck v1 | master/layout/slide inheritance, placeholder text, all 187 ECMA-376 preset shapes and custom geometry, line dashes/caps/joins/compound lines/arrowheads, `p:style` theme styles, pictures (preset frames clip them), shape and text links, tables, [charts](#charts), [SmartArt](#smartart); 3D and warped text fail closed |
 | XLSX | print v1 | number-format engine, MDW column widths, gridlines, cell fills, multi-sheet pagination, sheet pictures, notes, shapes and [charts](#charts) |
 
 ## Envelope (summary)
@@ -58,7 +58,7 @@ profile/convert verdict: `bullet_substituted` for a deterministic fallback
 bullet, `floating_table_block_fallback` when a side-wrapped table leaves less
 than the 36 pt text window and is laid out as a block instead, and
 `effect_omitted` when a PowerPoint shadow, glow, soft edge or reflection is left
-out (see [PowerPoint shapes](#powerpoint-shapes)), and `chart_style_omitted`
+out (see [PowerPoint shapes](#powerpoint-shapes); SmartArt shapes too), and `chart_style_omitted`
 when chart styling the engine cannot match is left out (see
 [Charts](#charts)). Bundled faces
 cover the supported superscript code points in the U+207x block as actual
@@ -70,7 +70,9 @@ Other representative envelope misses include:
 - legacy binary (`.doc`/`.ppt`/`.xls`) → `legacy_format`; encrypted → `encrypted`
 - feature forms outside their documented bounded subsets
 - chart types and parts outside the [chart envelope](#charts) → `chart`
-- SmartArt, OLE, WordArt, equations
+- SmartArt without Office's saved drawing → `smart_art` and SmartArt on Excel
+  sheets → `anchored_drawing` (see [SmartArt](#smartart)); OLE, WordArt,
+  equations
 - PPTX 3D shapes and scenes (`a:scene3d`, `a:sp3d`) → `unknown_element`,
   warped text (`a:prstTxWarp`) → `word_art`, and a shape link to a target
   text links also refuse → `hyperlink`
@@ -169,6 +171,45 @@ the legend).
   or data point, and automatic colours of a chart style other than Office's
   default fail with `chart`. The detail names the part, for example
   `trendline on series 2` or `combo of area and line charts`.
+
+## SmartArt
+
+Office saves every SmartArt diagram twice: as diagram data with its layout
+definitions, and as the drawing it laid the diagram out as
+(`diagrams/drawingN.xml`, a `dsp:drawing`). The engine does not lay SmartArt
+out. It draws that saved drawing, in Word and in PowerPoint with one renderer
+(`src/drawing/diagram.rs`), so both give the same picture.
+
+- **Finding the drawing.** The drawing relationship named by the data part's
+  `dsp:dataModelExt/@relId` is looked up in the relationships of the part that
+  holds the SmartArt (the slide, or the Word document, header, footer or notes
+  part) first, then in the data part's own. A relationship with that id that
+  does not lead to a saved drawing is passed over.
+- **Shapes.** Each saved `dsp:sp` is drawn by the
+  [PowerPoint shape](#powerpoint-shapes) code: preset and custom geometry,
+  `dsp:style` fill, line, effect and font references against the theme, solid,
+  gradient, pattern and picture fills, lines, rotation and flips, groups, and
+  shape links (web and `mailto:` targets; slide links too in PowerPoint). Soft
+  effects are left out with `effect_omitted`, as on slides.
+- **Text.** Text is laid out in its saved text box (`dsp:txXfrm`), which turns
+  by its own rotation only; a shape without one keeps its text in the
+  geometry's text rectangle, turning with the shape. Lines, size, bold,
+  italic, colour, alignment and anchoring are kept, and the text joins the
+  font requests. The markup Office writes on SmartArt text is read there:
+  line spacing (`a:lnSpc`: a percentage scales the line, points set its
+  pitch), the smallest kerned size (`a:rPr/@kern`), a default tab size on text
+  without tabs, end-of-paragraph run properties (`a:endParaRPr`, whose size
+  sets an empty paragraph's line) and column spacing with one column. Slide
+  text still refuses them. Text without a size is 18 pt.
+- **Colours.** `a:scrgbClr` and the `a:hueOff`, `a:satOff` and `a:alphaOff`
+  transforms (and negative offsets) that Office writes on SmartArt colours
+  resolve exactly, wherever DrawingML colours are read.
+- **Fail closed.** SmartArt with no saved drawing (as non-Office tools write
+  it), a drawing relationship that leads nowhere, or a drawing element other
+  than `dsp:sp` and `dsp:grpSp` refuses with `smart_art`, as does a flipped
+  text box. A cropped picture fill refuses with `image_crop`, and a style
+  reference the theme does not have with `unknown_element`, naming
+  `dsp:style`. SmartArt on an Excel sheet refuses with `anchored_drawing`.
 
 ## Quick start
 

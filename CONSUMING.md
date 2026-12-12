@@ -109,6 +109,16 @@ logarithmic scales, pie explosion and any other mix of chart types refuse with
 `chart`, naming the part (for example `trendline on series 2`). See
 [`office-core/README.md`](office-core/README.md#charts).
 
+SmartArt in Word and PowerPoint files is drawn from the drawing Office saves
+next to the diagram (`diagrams/drawingN.xml`), found through the relationships
+of the slide or Word part that holds it first, then the diagram data part's.
+Its shapes are drawn like PowerPoint shapes, theme styles included, and its
+text keeps Office's lines, size, bold, colour, alignment and text box; Word and
+PowerPoint give the same picture. SmartArt text joins
+`office_font_requests()`. SmartArt with no saved drawing refuses with
+`smart_art`, and SmartArt on an Excel sheet with `anchored_drawing`. See
+[`office-core/README.md`](office-core/README.md#smartart).
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.

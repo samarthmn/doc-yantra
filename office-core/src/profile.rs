@@ -7,7 +7,7 @@
 //! (invalid/encrypted/legacy), which the wasm boundary maps to JSON via
 //! [`DocProfile::from_error`].
 
-use crate::drawing::diagram::DiagramStore;
+use crate::drawing::diagram::{DiagramFallback, DiagramHost, DiagramStore, external_link};
 use crate::drawing::image::{
     ImageBudget, ImageEncodingKey, ImageSummary, decode_required_with_budget,
 };
@@ -757,26 +757,31 @@ fn profile_pptx(bytes: &[u8], opts: &crate::ConvertOptions) -> Result<DocProfile
                         );
                     }
                 }
-                ShapeElem::SmartArt { data_rel_id, .. } => {
-                    if let Some((code, detail)) = doc.diagram_error(rels, data_rel_id) {
+                ShapeElem::SmartArt { xfrm, data_rel_id } => match doc.diagram(rels, data_rel_id) {
+                    Err((code, detail)) => {
                         *shape_count += 1;
                         profile.add_reason_deduped(code, detail);
-                    } else if let Some(diagram) = doc.diagram(rels, data_rel_id) {
-                        walk(
-                            &diagram.shapes,
+                    }
+                    Ok(diagram) => {
+                        *shape_count += diagram.shape_count();
+                        let frame = xfrm.unwrap_or(crate::oxml::pml::Xfrm {
+                            w_pt: 360.0,
+                            h_pt: 216.0,
+                            present: true,
+                            ..Default::default()
+                        });
+                        record_diagram(
                             profile,
-                            inventory,
-                            major,
-                            minor,
-                            theme,
-                            None,
-                            shape_count,
-                            doc,
-                            &diagram.rels,
-                            false,
+                            diagram,
+                            &crate::pptx::render::SlideDiagramHost { doc, theme },
+                            frame.w_pt,
+                            frame.h_pt,
+                            &mut inventory.coverage,
+                            &mut inventory.fonts,
+                            &mut inventory.scripts,
                         );
                     }
-                }
+                },
                 ShapeElem::OlePreview { preview_rel_id, .. } => {
                     *shape_count += 1;
                     if let Some((code, detail)) = doc.ole_preview_error(rels, preview_rel_id) {
@@ -1392,6 +1397,110 @@ fn record_chart(
         {
             fonts_used.push(run.family);
         }
+    }
+}
+
+/// Draws a SmartArt saved drawing the way `convert` does, without keeping
+/// the result, so the profile refuses exactly what drawing it refuses; adds
+/// its warnings (soft effects left out), and the text it draws to the font
+/// requests and script scan (DK-21). Font warnings come from the font
+/// requests, as for the rest of the document.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a SmartArt dry run reports into the profile and the document's text inventory"
+)]
+fn record_diagram(
+    profile: &mut DocProfile,
+    diagram: &DiagramFallback,
+    host: &dyn DiagramHost,
+    width: f64,
+    height: f64,
+    coverage: &mut Vec<CoverageRequest>,
+    fonts_used: &mut Vec<String>,
+    scripts: &mut ScriptScan,
+) {
+    let mut warnings = Vec::new();
+    match diagram.render(host, width, height, &mut warnings) {
+        Ok(_) => {}
+        Err(OfficeError::Unsupported { code, detail }) => profile.add_reason_deduped(code, detail),
+        Err(OfficeError::Font(detail)) => {
+            profile.add_reason_deduped(UnsupportedCode::MissingGlyph, detail)
+        }
+        Err(other) => profile.add_reason_deduped(
+            UnsupportedCode::SmartArt,
+            format!("SmartArt drawing: {other}"),
+        ),
+    }
+    // Font matching's warnings come from the font requests below.
+    for warning in warnings {
+        if !warning.code.starts_with("font_") && warning.code != "synthetic_style_unavailable" {
+            profile.add_warning_deduped(warning);
+        }
+    }
+    for run in diagram.text_runs(host.theme()) {
+        record_coverage(
+            coverage,
+            &run.family,
+            if run.bold { 700 } else { 400 },
+            run.italic,
+            &run.text,
+        );
+        scripts.merge(scan_scripts(&run.text));
+        if !fonts_used
+            .iter()
+            .any(|font| font.eq_ignore_ascii_case(&run.family))
+        {
+            fonts_used.push(run.family);
+        }
+    }
+}
+
+/// The DOCX profile's stand-in for a Word document holding a SmartArt saved
+/// drawing: the same fonts, theme and link policy, and the verdict on each
+/// picture the drawing draws (by part).
+struct ProfileDiagramHost<'a> {
+    fonts: &'a FontDb,
+    theme: &'a Theme,
+    pictures: &'a HashMap<String, std::result::Result<(), (UnsupportedCode, String)>>,
+}
+
+impl DiagramHost for ProfileDiagramHost<'_> {
+    fn fonts(&self) -> &FontDb {
+        self.fonts
+    }
+
+    fn theme(&self) -> &Theme {
+        self.theme
+    }
+
+    fn picture(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> std::result::Result<crate::layout::ImageId, (UnsupportedCode, String)> {
+        let target = rels.get(rel_id).ok_or_else(|| {
+            (
+                UnsupportedCode::MissingRelationshipTarget,
+                format!("image relationship {rel_id} is missing"),
+            )
+        })?;
+        match self.pictures.get(target) {
+            // A dry run draws a checked picture as any image.
+            Some(Ok(())) => Ok(crate::layout::ImageId(0)),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err((
+                UnsupportedCode::MissingRelationshipTarget,
+                format!("image relationship target {target} is missing"),
+            )),
+        }
+    }
+
+    fn link(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> Option<crate::layout::LinkTarget> {
+        external_link(rels, rel_id)
     }
 }
 
@@ -2206,29 +2315,40 @@ impl<'a> Collector<'a> {
                             );
                             continue;
                         };
-                        if let Some((code, detail)) = self.diagrams.error(rels, rel_id) {
-                            profile.add_reason_deduped(code, detail);
-                            continue;
-                        }
-                        let Some(diagram) = self.diagrams.drawing(rels, rel_id) else {
-                            profile.add_reason_deduped(
-                                UnsupportedCode::SmartArt,
-                                "SmartArt drawing fallback is unavailable",
-                            );
-                            continue;
+                        let diagrams = self.diagrams;
+                        let diagram = match diagrams.resolve(rels, rel_id) {
+                            Ok(diagram) => diagram,
+                            Err((code, detail)) => {
+                                profile.add_reason_deduped(code, detail);
+                                continue;
+                            }
                         };
-                        if let Err(error) = diagram.render(self.font_db, self.theme, width, height)
-                        {
-                            match error {
-                                OfficeError::Unsupported { code, detail } => {
-                                    profile.add_reason_deduped(code, detail)
-                                }
-                                other => profile.add_reason_deduped(
-                                    UnsupportedCode::SmartArt,
-                                    format!("SmartArt drawing fallback: {other}"),
-                                ),
+                        // The pictures the drawing draws, checked as Word
+                        // decodes them.
+                        let mut pictures = HashMap::new();
+                        for picture_rel in diagram.picture_rel_ids() {
+                            if let Some(target) = diagram.rels.get(&picture_rel)
+                                && !pictures.contains_key(target)
+                            {
+                                let checked = self.validate_image(target, pkg).map(|_| ());
+                                pictures.insert(target.clone(), checked);
                             }
                         }
+                        let host = ProfileDiagramHost {
+                            fonts: self.font_db,
+                            theme: self.theme,
+                            pictures: &pictures,
+                        };
+                        record_diagram(
+                            profile,
+                            diagram,
+                            &host,
+                            width,
+                            height,
+                            &mut self.coverage,
+                            &mut self.fonts_used,
+                            &mut self.scripts,
+                        );
                     }
                 }
                 RunContent::VmlShape(shape) => {
@@ -2388,40 +2508,11 @@ impl<'a> Collector<'a> {
             );
             return;
         };
-        let summary = if let Some(summary) = self.validated_images.get(target).copied() {
-            summary
-        } else {
-            let Some(bytes) = pkg.part(target) else {
-                profile.add_reason_deduped(
-                    UnsupportedCode::MissingRelationshipTarget,
-                    format!("image relationship target {target} is missing"),
-                );
+        let summary = match self.validate_image(target, pkg) {
+            Ok(summary) => summary,
+            Err((code, detail)) => {
+                profile.add_reason_deduped(code, detail);
                 return;
-            };
-            let Some(content_type) = pkg.content_type(target) else {
-                profile.add_reason_deduped(
-                    UnsupportedCode::ImageContentTypeMissing,
-                    format!("image relationship target {target} has no content type"),
-                );
-                return;
-            };
-            match decode_required_with_budget(content_type, bytes, &mut self.image_budget) {
-                Ok((image, _)) => {
-                    let summary = ImageSummary::from_image(&image);
-                    self.validated_images.insert(target.clone(), summary);
-                    summary
-                }
-                Err(OfficeError::Unsupported { code, detail }) => {
-                    profile.add_reason_deduped(code, format!("image {target}: {detail}"));
-                    return;
-                }
-                Err(error) => {
-                    profile.add_reason_deduped(
-                        UnsupportedCode::ImageDecodeFailure,
-                        format!("image {target}: {error}"),
-                    );
-                    return;
-                }
             }
         };
 
@@ -2437,6 +2528,46 @@ impl<'a> Collector<'a> {
             .and_then(|reservation| self.image_budget.admit_variant_estimate(reservation));
         if let Err(OfficeError::Unsupported { code, detail }) = result {
             profile.add_reason_deduped(code, detail);
+        }
+    }
+
+    /// Decodes the image part `target` once, inside the document's image
+    /// budget, or gives the reason a missing or undecodable image refuses
+    /// with (the wording Word's SmartArt pictures share,
+    /// `layout::assemble::decode_diagram_image`).
+    fn validate_image(
+        &mut self,
+        target: &str,
+        pkg: &Package,
+    ) -> std::result::Result<ImageSummary, (UnsupportedCode, String)> {
+        if let Some(summary) = self.validated_images.get(target).copied() {
+            return Ok(summary);
+        }
+        let Some(bytes) = pkg.part(target) else {
+            return Err((
+                UnsupportedCode::MissingRelationshipTarget,
+                format!("image relationship target {target} is missing"),
+            ));
+        };
+        let Some(content_type) = pkg.content_type(target) else {
+            return Err((
+                UnsupportedCode::ImageContentTypeMissing,
+                format!("image relationship target {target} has no content type"),
+            ));
+        };
+        match decode_required_with_budget(content_type, bytes, &mut self.image_budget) {
+            Ok((image, _)) => {
+                let summary = ImageSummary::from_image(&image);
+                self.validated_images.insert(target.to_string(), summary);
+                Ok(summary)
+            }
+            Err(OfficeError::Unsupported { code, detail }) => {
+                Err((code, format!("image {target}: {detail}")))
+            }
+            Err(error) => Err((
+                UnsupportedCode::ImageDecodeFailure,
+                format!("image {target}: {error}"),
+            )),
         }
     }
 }

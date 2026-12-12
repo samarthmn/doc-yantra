@@ -910,6 +910,295 @@ pub fn chart_package(format: crate::OfficeFormat, chart_xml: &str) -> Vec<u8> {
     }
 }
 
+/// Where a SmartArt file made by [`smartart_package`] keeps the relationship
+/// that `dsp:dataModelExt/@relId` names (the link to the saved drawing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartArtLink {
+    /// In the host part's relationships: the slide, or the Word document or
+    /// header part that holds the SmartArt frame.
+    Host,
+    /// In the data part's own relationships (`diagrams/_rels/data1.xml.rels`).
+    Data,
+    /// Nowhere: the data part names no saved drawing and none is stored.
+    None,
+}
+
+/// The width and height, in EMU, of the SmartArt frame that
+/// [`smartart_package`] places (432 × 252 pt). In a deck the frame's top-left
+/// corner is at 72 pt, 72 pt.
+pub const SMARTART_EXTENT_EMU: (i64, i64) = (5_486_400, 3_200_400);
+
+/// The relationship id `dsp:dataModelExt/@relId` names in
+/// [`smartart_package`] files.
+pub const SMARTART_DRAWING_REL_ID: &str = "rId6";
+
+const DGM_NS: &str = "http://schemas.openxmlformats.org/drawingml/2006/diagram";
+const DSP_NS: &str = "http://schemas.microsoft.com/office/drawing/2008/diagram";
+const DIAGRAM_REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const DIAGRAM_DRAWING_REL: &str =
+    "http://schemas.microsoft.com/office/2007/relationships/diagramDrawing";
+
+/// A saved SmartArt drawing part (`diagrams/drawing1.xml`) whose `dsp:spTree`
+/// holds `shapes` (`dsp:sp` and `dsp:grpSp` elements), with the namespaces
+/// Office declares (`dgm`, `dsp`, `a`, `r`).
+pub fn smartart_drawing(shapes: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dsp:drawing xmlns:dgm="{DGM_NS}" xmlns:dsp="{DSP_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dsp:spTree><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr/>{shapes}</dsp:spTree></dsp:drawing>"#
+    )
+}
+
+/// The four SmartArt definition parts and the saved drawing, under `folder`
+/// (`ppt`, `word` or `xl`), with their content-type overrides.
+fn smartart_parts(
+    folder: &str,
+    drawing_xml: &str,
+    link: SmartArtLink,
+) -> (Vec<(String, Vec<u8>)>, String) {
+    let extension = if link == SmartArtLink::None {
+        String::new()
+    } else {
+        format!(
+            r#"<dgm:extLst><a:ext uri="http://schemas.microsoft.com/office/drawing/2008/diagram"><dsp:dataModelExt xmlns:dsp="{DSP_NS}" relId="{SMARTART_DRAWING_REL_ID}" minVer="http://schemas.openxmlformats.org/drawingml/2006/diagram"/></a:ext></dgm:extLst>"#
+        )
+    };
+    let data = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:dataModel xmlns:dgm="{DGM_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><dgm:ptLst><dgm:pt modelId="{{5A2D6B31-0D6E-4C55-9C40-000000000000}}" type="doc"><dgm:prSet loTypeId="urn:microsoft.com/office/officeart/2005/8/layout/default" loCatId="list" qsTypeId="urn:microsoft.com/office/officeart/2005/8/quickstyle/simple1" qsCatId="simple" csTypeId="urn:microsoft.com/office/officeart/2005/8/colors/accent1_2" csCatId="accent1"/><dgm:spPr/><dgm:t><a:bodyPr/><a:lstStyle/><a:p><a:endParaRPr lang="en-US"/></a:p></dgm:t></dgm:pt></dgm:ptLst><dgm:cxnLst/><dgm:bg/><dgm:whole/>{extension}</dgm:dataModel>"#
+    );
+    let layout = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:layoutDef xmlns:dgm="{DGM_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="urn:microsoft.com/office/officeart/2005/8/layout/default"><dgm:title val=""/><dgm:desc val=""/><dgm:layoutNode name="diagram"/></dgm:layoutDef>"#
+    );
+    let style = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:styleDef xmlns:dgm="{DGM_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="urn:microsoft.com/office/officeart/2005/8/quickstyle/simple1"><dgm:title val=""/><dgm:desc val=""/></dgm:styleDef>"#
+    );
+    let colors = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<dgm:colorsDef xmlns:dgm="{DGM_NS}" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" uniqueId="urn:microsoft.com/office/officeart/2005/8/colors/accent1_2"><dgm:title val=""/><dgm:desc val=""/></dgm:colorsDef>"#
+    );
+    let mut parts = vec![
+        (format!("{folder}/diagrams/data1.xml"), data.into_bytes()),
+        (
+            format!("{folder}/diagrams/layout1.xml"),
+            layout.into_bytes(),
+        ),
+        (
+            format!("{folder}/diagrams/quickStyle1.xml"),
+            style.into_bytes(),
+        ),
+        (
+            format!("{folder}/diagrams/colors1.xml"),
+            colors.into_bytes(),
+        ),
+    ];
+    let mut overrides = format!(
+        r#"<Override PartName="/{folder}/diagrams/data1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml"/><Override PartName="/{folder}/diagrams/layout1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramLayout+xml"/><Override PartName="/{folder}/diagrams/quickStyle1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramStyle+xml"/><Override PartName="/{folder}/diagrams/colors1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.diagramColors+xml"/>"#
+    );
+    if link != SmartArtLink::None {
+        parts.push((
+            format!("{folder}/diagrams/drawing1.xml"),
+            drawing_xml.as_bytes().to_vec(),
+        ));
+        overrides.push_str(&format!(
+            r#"<Override PartName="/{folder}/diagrams/drawing1.xml" ContentType="application/vnd.ms-office.drawingml.diagramDrawing+xml"/>"#
+        ));
+    }
+    if link == SmartArtLink::Data {
+        parts.push((
+            format!("{folder}/diagrams/_rels/data1.xml.rels"),
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="{SMARTART_DRAWING_REL_ID}" Type="{DIAGRAM_DRAWING_REL}" Target="drawing1.xml"/></Relationships>"#
+            )
+            .into_bytes(),
+        ));
+    }
+    (parts, overrides)
+}
+
+/// The relationships from a host part to the SmartArt parts (`rId2` to
+/// `rId5`, as Office numbers them, and `rId6` to the drawing when `link` is
+/// [`SmartArtLink::Host`]), with targets under `prefix` (`../diagrams/` or
+/// `diagrams/`).
+fn smartart_host_relationships(prefix: &str, link: SmartArtLink) -> String {
+    let mut relationships = format!(
+        r#"<Relationship Id="rId2" Type="{DIAGRAM_REL}/diagramData" Target="{prefix}data1.xml"/><Relationship Id="rId3" Type="{DIAGRAM_REL}/diagramLayout" Target="{prefix}layout1.xml"/><Relationship Id="rId4" Type="{DIAGRAM_REL}/diagramQuickStyle" Target="{prefix}quickStyle1.xml"/><Relationship Id="rId5" Type="{DIAGRAM_REL}/diagramColors" Target="{prefix}colors1.xml"/>"#
+    );
+    if link == SmartArtLink::Host {
+        relationships.push_str(&format!(
+            r#"<Relationship Id="{SMARTART_DRAWING_REL_ID}" Type="{DIAGRAM_DRAWING_REL}" Target="{prefix}drawing1.xml"/>"#
+        ));
+    }
+    relationships
+}
+
+/// The `a:graphic` of a SmartArt frame, naming the four definition parts.
+const SMARTART_GRAPHIC: &str = r#"<a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/diagram"><dgm:relIds xmlns:dgm="http://schemas.openxmlformats.org/drawingml/2006/diagram" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:dm="rId2" r:lo="rId3" r:qs="rId4" r:cs="rId5"/></a:graphicData></a:graphic>"#;
+
+/// A Word paragraph holding the SmartArt frame inline, sized
+/// [`SMARTART_EXTENT_EMU`], as Word writes it.
+fn smartart_word_paragraph() -> String {
+    let (cx, cy) = SMARTART_EXTENT_EMU;
+    format!(
+        r#"<w:p><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="{cx}" cy="{cy}"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="1" name="Diagram 1"/><wp:cNvGraphicFramePr/>{SMARTART_GRAPHIC}</wp:inline></w:drawing></w:r></w:p>"#
+    )
+}
+
+/// A file of `format` holding one SmartArt frame whose saved drawing part is
+/// `drawing_xml` (see [`smartart_drawing`]), sized [`SMARTART_EXTENT_EMU`],
+/// with the Office theme of [`PPTX_THEME`] and the drawing relationship
+/// where `link` says: a one-slide deck with the frame at 72 pt, 72 pt; a
+/// Word document whose only paragraph holds the frame inline; or a workbook
+/// whose sheet anchors the frame at A1.
+pub fn smartart_package(
+    format: crate::OfficeFormat,
+    drawing_xml: &str,
+    link: SmartArtLink,
+) -> Vec<u8> {
+    let (cx, cy) = SMARTART_EXTENT_EMU;
+    match format {
+        crate::OfficeFormat::Pptx => {
+            let (parts, overrides) = smartart_parts("ppt", drawing_xml, link);
+            let frame = format!(
+                r#"<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="Diagram 3"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="914400" y="914400"/><a:ext cx="{cx}" cy="{cy}"/></p:xfrm>{SMARTART_GRAPHIC}</p:graphicFrame>"#
+            );
+            let relationships = smartart_host_relationships("../diagrams/", link);
+            let refs: Vec<(&str, &[u8])> = parts
+                .iter()
+                .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+                .collect();
+            pptx_package(&frame, Some(&relationships), &refs, &overrides)
+        }
+        crate::OfficeFormat::Docx => {
+            let (parts, overrides) = smartart_parts("word", drawing_xml, link);
+            let document = wrap_document(&smartart_word_paragraph());
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>{overrides}</Types>"#
+            );
+            let document_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTheme" Type="{DIAGRAM_REL}/theme" Target="theme/theme1.xml"/>{}</Relationships>"#,
+                smartart_host_relationships("diagrams/", link)
+            );
+            let mut entries: Vec<(&str, &[u8])> = vec![
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", ROOT_RELS.as_bytes()),
+                ("word/document.xml", document.as_bytes()),
+                ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+                ("word/theme/theme1.xml", PPTX_THEME.as_bytes()),
+            ];
+            entries.extend(
+                parts
+                    .iter()
+                    .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+            );
+            zip_package(&entries)
+        }
+        crate::OfficeFormat::Xlsx => {
+            const SHEET_NS: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+            let (parts, overrides) = smartart_parts("xl", drawing_xml, link);
+            let content_types = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/>{overrides}</Types>"#
+            );
+            let root_rels = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
+            let workbook = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="{SHEET_NS}" xmlns:r="{DIAGRAM_REL}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#
+            );
+            let workbook_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="{DIAGRAM_REL}/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="{DIAGRAM_REL}/theme" Target="theme/theme1.xml"/></Relationships>"#
+            );
+            let sheet = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="{SHEET_NS}" xmlns:r="{DIAGRAM_REL}"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDrawing"/></worksheet>"#
+            );
+            let sheet_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDrawing" Type="{DIAGRAM_REL}/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#
+            );
+            let drawing = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><xdr:oneCellAnchor><xdr:from><xdr:col>0</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>2</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:ext cx="{cx}" cy="{cy}"/><xdr:graphicFrame macro=""><xdr:nvGraphicFramePr><xdr:cNvPr id="2" name="Diagram 1"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr><xdr:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/></xdr:xfrm>{SMARTART_GRAPHIC}</xdr:graphicFrame><xdr:clientData/></xdr:oneCellAnchor></xdr:wsDr>"#
+            );
+            let drawing_rels = format!(
+                r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+                smartart_host_relationships("../diagrams/", link)
+            );
+            let mut entries: Vec<(&str, &[u8])> = vec![
+                ("[Content_Types].xml", content_types.as_bytes()),
+                ("_rels/.rels", root_rels.as_bytes()),
+                ("xl/workbook.xml", workbook.as_bytes()),
+                ("xl/_rels/workbook.xml.rels", workbook_rels.as_bytes()),
+                ("xl/theme/theme1.xml", PPTX_THEME.as_bytes()),
+                ("xl/worksheets/sheet1.xml", sheet.as_bytes()),
+                ("xl/worksheets/_rels/sheet1.xml.rels", sheet_rels.as_bytes()),
+                ("xl/drawings/drawing1.xml", drawing.as_bytes()),
+                (
+                    "xl/drawings/_rels/drawing1.xml.rels",
+                    drawing_rels.as_bytes(),
+                ),
+            ];
+            entries.extend(
+                parts
+                    .iter()
+                    .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+            );
+            zip_package(&entries)
+        }
+    }
+}
+
+/// A Word document whose default header holds the SmartArt frame of
+/// [`smartart_package`] inline (the drawing relationship, for
+/// [`SmartArtLink::Host`], in the header part's relationships), and whose
+/// body is the one paragraph "Body".
+pub fn smartart_header_docx(drawing_xml: &str, link: SmartArtLink) -> Vec<u8> {
+    let (parts, overrides) = smartart_parts("word", drawing_xml, link);
+    let document = wrap_document(
+        r#"<w:p><w:r><w:t>Body</w:t></w:r></w:p><w:sectPr><w:headerReference w:type="default" r:id="rIdHeader"/><w:pgSz w:w="12240" w:h="15840"/><w:pgMar w:top="1440" w:right="1440" w:bottom="1440" w:left="1440" w:header="720" w:footer="720" w:gutter="0"/></w:sectPr>"#,
+    );
+    let header = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:hdr{DOC_NAMESPACES}>{}</w:hdr>"#,
+        smartart_word_paragraph()
+    );
+    let content_types = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/header1.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.header+xml"/><Override PartName="/word/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>{overrides}</Types>"#
+    );
+    let document_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdTheme" Type="{DIAGRAM_REL}/theme" Target="theme/theme1.xml"/><Relationship Id="rIdHeader" Type="{DIAGRAM_REL}/header" Target="header1.xml"/></Relationships>"#
+    );
+    let header_rels = format!(
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{}</Relationships>"#,
+        smartart_host_relationships("diagrams/", link)
+    );
+    let mut entries: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("word/document.xml", document.as_bytes()),
+        ("word/_rels/document.xml.rels", document_rels.as_bytes()),
+        ("word/header1.xml", header.as_bytes()),
+        ("word/_rels/header1.xml.rels", header_rels.as_bytes()),
+        ("word/theme/theme1.xml", PPTX_THEME.as_bytes()),
+    ];
+    entries.extend(
+        parts
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice())),
+    );
+    zip_package(&entries)
+}
+
 /// A `p:sp` with an id, name, preset geometry and box (in EMU), plus extra
 /// `p:spPr` children after the geometry, an optional `p:style` and an
 /// optional text body.

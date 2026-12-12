@@ -80,14 +80,17 @@ pub fn layout_textbody(
         let paragraph_line_height = if shaped_line_height > 0.0 {
             shaped_line_height
         } else {
-            normalized_line_height(defaults.size(category, para.level) * scale)
+            let size = para
+                .end_size_pt
+                .unwrap_or_else(|| defaults.size(category, para.level));
+            normalized_line_height(size * scale)
         };
         if paragraph_index > 0 {
             y += resolve_spacing(space_before, paragraph_line_height);
         }
         if atoms.is_empty() {
             // Empty paragraph still advances by a default line.
-            y += paragraph_line_height;
+            y += LineRule::of(para).height(paragraph_line_height);
             if has_following_paragraph {
                 y += resolve_spacing(space_after, paragraph_line_height);
             }
@@ -123,7 +126,15 @@ pub fn layout_textbody(
                 segments.push((bullet_x, &bullet_indices));
             }
             segments.push((base_x, line));
-            let (line_items, line_h) = place(&atoms, &segments, line_avail, align, y, para.rtl);
+            let (line_items, line_h) = place(
+                &atoms,
+                &segments,
+                line_avail,
+                align,
+                y,
+                para.rtl,
+                LineRule::of(para),
+            );
             items.extend(line_items);
             y += line_h;
         }
@@ -139,6 +150,44 @@ pub fn layout_textbody(
 
 fn normalized_line_height(size_pt: f64) -> f64 {
     size_pt * NORMALIZED_LINE_HEIGHT_EM
+}
+
+/// How a paragraph's line spacing (`a:lnSpc`, read in SmartArt drawings)
+/// sizes its line boxes: a percentage scales the natural line box, ascent
+/// included, so the first baseline moves too; an exact pitch scales it to
+/// that height.
+#[derive(Clone, Copy)]
+enum LineRule {
+    /// The natural line box (no `a:lnSpc`).
+    Natural,
+    /// The natural line box times a factor (`a:spcPct`).
+    Scaled(f64),
+    /// An exact line pitch in points (`a:spcPts`).
+    Exact(f64),
+}
+
+impl LineRule {
+    fn of(para: &TextParagraph) -> LineRule {
+        match para.line_spacing {
+            None => LineRule::Natural,
+            Some(TextSpacing::Percent(factor)) => LineRule::Scaled(factor),
+            Some(TextSpacing::Points(points)) => LineRule::Exact(points),
+        }
+    }
+
+    /// The factor a natural line box of `height` is scaled by.
+    fn factor(self, height: f64) -> f64 {
+        match self {
+            LineRule::Natural => 1.0,
+            LineRule::Scaled(factor) => factor,
+            LineRule::Exact(points) if height > 0.0 => points / height,
+            LineRule::Exact(_) => 1.0,
+        }
+    }
+
+    fn height(self, natural: f64) -> f64 {
+        natural * self.factor(natural)
+    }
 }
 
 fn resolve_spacing(spacing: Option<TextSpacing>, line_height_pt: f64) -> f64 {
@@ -331,15 +380,17 @@ fn shape_run(
         .unwrap_or(Rgba::opaque(Rgb::new(0, 0, 0)));
     let link = run.hlink.as_deref().and_then(link_resolver);
 
+    // PowerPoint kerns text by default (DrawingML `kern` defaults to on); a
+    // run's `kern` names the smallest size it is kerned at.
+    let kerned = run.kern_min_pt.is_none_or(|smallest| size >= smallest);
     for piece in run.text.split_inclusive('\n') {
         let text = piece.trim_end_matches('\n');
-        // PowerPoint kerns text by default (DrawingML `kern` defaults to on).
         let shaped = shape::require_glyphs(shape::shape_with_fallback(
             text,
             &font_faces,
             size,
             0.0,
-            true,
+            kerned,
         ))?;
         let base_direction = if para.rtl {
             text_core::Direction::Rtl
@@ -522,6 +573,7 @@ fn place(
     align: &str,
     y_top: f64,
     rtl: bool,
+    rule: LineRule,
 ) -> (Vec<LineItem>, f64) {
     let all_indices = || segments.iter().flat_map(|(_, indices)| indices.iter());
     let natural: f64 = segments
@@ -535,6 +587,8 @@ fn place(
         .map(|&k| atoms[k].line_height_pt)
         .fold(0.0, f64::max);
     let height = if height <= 0.0 { 14.0 } else { height };
+    let factor = rule.factor(height);
+    let (ascent, height) = (ascent * factor, height * factor);
     let align_offset = match align {
         "ctr" => (avail - natural).max(0.0) / 2.0,
         "r" => (avail - natural).max(0.0),

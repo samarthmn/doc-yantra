@@ -52,6 +52,9 @@ At engine `0.0.28` the list gives 432 files, 155 convert and 277 refused:
 After DK-20 (shapes) and DK-19 (charts) it gives 366 convert and 66 refused:
 `unsupported_image_encoding` 26, `chart` 21, `smart_art` 13,
 `unknown_element` 3, `anchored_drawing` 1, `hyperlink` 1, `word_art` 1.
+After DK-21 (SmartArt) it gives 378 convert and 54 refused:
+`unsupported_image_encoding` 26, `chart` 21, `smart_art` 2,
+`unknown_element` 2, `anchored_drawing` 1, `hyperlink` 1, `word_art` 1.
 
 ## What `--check` fails on
 

@@ -1,399 +1,766 @@
-//! Resolution of pre-rendered SmartArt diagram drawing parts.
+//! SmartArt from Office's saved drawing (DK-21).
+//!
+//! Next to a SmartArt diagram's data, Office keeps the drawing it laid the
+//! diagram out as (`diagrams/drawingN.xml`): `dsp:sp` shapes with `dsp:style`
+//! theme references, their text, and the `dsp:txXfrm` boxes the text sits in.
+//! The engine does not lay SmartArt out itself. It draws that saved drawing,
+//! in Word and in PowerPoint, with one renderer: each shape is painted by the
+//! DK-20 shape code (geometry, theme styles, lines, fills) and its text is
+//! laid out by the PowerPoint text engine. SmartArt without a saved drawing
+//! refuses with `smart_art`; SmartArt on an Excel sheet stays
+//! `anchored_drawing`.
 
 use crate::fonts::{FontDb, matching};
-use crate::layout::{FillRule, GlyphRun, Item, PathPaint, Positioned};
+use crate::layout::{GraphicsStyle, ImageId, Item, LinkTarget, Page, Positioned};
 use crate::opc::Package;
-use crate::oxml::pml::{Fill, ShapeElem, Xfrm, parse_diagram_drawing};
+use crate::oxml::pml::{
+    CropRect, DiagramElem, Fill, PictureFill, ShapeProps, TextBody, TextRun, Xfrm,
+    parse_diagram_drawing,
+};
 use crate::oxml::theme::Theme;
-use crate::oxml::{Rgb, Rgba};
-use crate::pptx::geometry::{evaluate_shape, resolve_colorspec};
-use crate::text::shape;
+use crate::pptx::assemble::{Category, TextDefaults};
+use crate::pptx::geometry::{TextBox, evaluate_shape, shaded_picture_fill};
+use crate::pptx::render::{
+    PaintSource, around_center, compose, group_matrix, is_identity, render_shape_paint,
+};
+use crate::pptx::style::{apply_font_ref, apply_shape_style, effect_warnings};
+use crate::pptx::textbody::layout_textbody;
+use crate::profile::Warning;
 use crate::{OfficeError, Result, UnsupportedCode};
 use std::collections::HashMap;
 
-/// A resolved `dsp:drawing` plus relationships scoped to that drawing part.
+const DATA_CONTENT_TYPE: &str =
+    "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml";
+const DRAWING_CONTENT_TYPE: &str = "application/vnd.ms-office.drawingml.diagramDrawing+xml";
+const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// A SmartArt saved drawing: its shapes and the drawing part's
+/// relationships.
 #[derive(Debug, Clone)]
 pub struct DiagramFallback {
-    /// Parsed fallback shape tree.
-    pub shapes: Vec<ShapeElem>,
-    /// Relationship map of the `diagrams/drawing*.xml` part.
+    /// The drawing part (`ppt/diagrams/drawing1.xml`, …).
+    pub part: String,
+    /// The saved shapes, in paint order.
+    pub elems: Vec<DiagramElem>,
+    /// Relationship map of the drawing part (picture fills, links).
     pub rels: HashMap<String, String>,
 }
 
+/// One run of text a saved drawing draws, with the font it asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagramTextRun {
+    /// The family the run resolves to (theme fonts resolved; Calibri when the
+    /// theme names none).
+    pub family: String,
+    /// Bold.
+    pub bold: bool,
+    /// Italic.
+    pub italic: bool,
+    /// The text (a bullet's characters, or a run's text).
+    pub text: String,
+}
+
+/// What the SmartArt renderer needs from the document that holds the frame:
+/// its fonts and theme, the decoded pictures of the drawing's picture fills,
+/// and the format's link policy.
+pub trait DiagramHost {
+    /// The document's fonts.
+    fn fonts(&self) -> &FontDb;
+    /// The theme the drawing's colours, styles and fonts resolve against.
+    fn theme(&self) -> &Theme;
+    /// The decoded image of a picture fill whose relationship `rel_id` is in
+    /// the drawing part's `rels`, or the typed reason it cannot be drawn.
+    fn picture(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> std::result::Result<ImageId, (UnsupportedCode, String)>;
+    /// The target of a hyperlink relationship in the drawing part's `rels`,
+    /// when the host format's link policy allows it.
+    fn link(&self, rels: &HashMap<String, String>, rel_id: &str) -> Option<LinkTarget>;
+}
+
+/// The links a SmartArt drawing in Word may carry: `http`, `https` and
+/// `mailto` targets.
+pub(crate) fn external_link(rels: &HashMap<String, String>, rel_id: &str) -> Option<LinkTarget> {
+    let target = rels.get(rel_id)?;
+    (target.starts_with("https://")
+        || target.starts_with("http://")
+        || target.starts_with("mailto:"))
+    .then(|| LinkTarget::Url(target.clone()))
+}
+
 impl DiagramFallback {
-    /// Renders the resolved shape fallback into frame-relative primitives.
+    /// The number of `dsp:sp` shapes in the drawing (groups not counted).
+    pub fn shape_count(&self) -> u32 {
+        fn count(elems: &[DiagramElem]) -> u32 {
+            elems
+                .iter()
+                .map(|elem| match elem {
+                    DiagramElem::Shape { .. } => 1,
+                    DiagramElem::Group { children, .. } => count(children),
+                })
+                .sum()
+        }
+        count(&self.elems)
+    }
+
+    /// The relationship ids of the drawing's picture fills, in paint order.
+    pub fn picture_rel_ids(&self) -> Vec<String> {
+        fn collect(elems: &[DiagramElem], out: &mut Vec<String>) {
+            for elem in elems {
+                match elem {
+                    DiagramElem::Shape { props, .. } => {
+                        if let Some(Fill::Picture(picture)) = &props.fill
+                            && !out.contains(&picture.rel_id)
+                        {
+                            out.push(picture.rel_id.clone());
+                        }
+                    }
+                    DiagramElem::Group { children, .. } => collect(children, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.elems, &mut out);
+        out
+    }
+
+    /// The text the drawing draws, run by run, with the font each run asks
+    /// for once the shapes' `dsp:style` font references apply: what the
+    /// profile requests fonts for.
+    pub fn text_runs(&self, theme: &Theme) -> Vec<DiagramTextRun> {
+        fn collect(elems: &[DiagramElem], theme: &Theme, out: &mut Vec<DiagramTextRun>) {
+            for elem in elems {
+                match elem {
+                    DiagramElem::Shape {
+                        props,
+                        text: Some(body),
+                        ..
+                    } => {
+                        let mut body = body.clone();
+                        apply_font_ref(
+                            &mut body,
+                            props.style.as_ref().and_then(|style| style.font.as_ref()),
+                        );
+                        for paragraph in &body.paragraphs {
+                            if !paragraph.bullet_none
+                                && let Some(bullet) = &paragraph.bullet_char
+                            {
+                                let first = paragraph.runs.first().cloned().unwrap_or_default();
+                                out.push(DiagramTextRun {
+                                    text: bullet
+                                        .chars()
+                                        .map(|ch| {
+                                            matching::map_symbol_char("Wingdings", ch as u32)
+                                                .unwrap_or(ch)
+                                        })
+                                        .collect(),
+                                    ..text_run(theme, &first)
+                                });
+                            }
+                            for run in &paragraph.runs {
+                                out.push(DiagramTextRun {
+                                    text: run.text.clone(),
+                                    ..text_run(theme, run)
+                                });
+                            }
+                        }
+                    }
+                    DiagramElem::Shape { .. } => {}
+                    DiagramElem::Group { children, .. } => collect(children, theme, out),
+                }
+            }
+        }
+        let mut out = Vec::new();
+        collect(&self.elems, theme, &mut out);
+        out
+    }
+
+    /// Draws the saved drawing into a `width` × `height` SmartArt frame.
+    /// Items are relative to the frame's top-left corner and keep working
+    /// when the host moves them: a turned shape is an [`Item::Styled`] group
+    /// at the frame's corner whose transform is in frame coordinates, and
+    /// every link stays on the top level. Warnings (soft effects left out,
+    /// font substitutions) go to `warnings`.
     pub fn render(
         &self,
-        fonts: &FontDb,
-        theme: &Theme,
+        host: &dyn DiagramHost,
         width: f64,
         height: f64,
+        warnings: &mut Vec<Warning>,
     ) -> Result<Vec<Positioned>> {
-        render_shapes(&self.shapes, fonts, theme, width, height)
+        let frame = Xfrm {
+            w_pt: width,
+            h_pt: height,
+            present: true,
+            ..Xfrm::default()
+        };
+        let mut out = Vec::new();
+        self.render_elems(host, &self.elems, IDENTITY, frame, &mut out, warnings)?;
+        Ok(out)
+    }
+
+    fn render_elems(
+        &self,
+        host: &dyn DiagramHost,
+        elems: &[DiagramElem],
+        matrix: [f64; 6],
+        frame: Xfrm,
+        out: &mut Vec<Positioned>,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<()> {
+        for elem in elems {
+            match elem {
+                DiagramElem::Group {
+                    xfrm,
+                    child_space,
+                    children,
+                } => {
+                    let group = group_matrix(*xfrm, *child_space, (0.0, 0.0));
+                    self.render_elems(
+                        host,
+                        children,
+                        compose(matrix, group),
+                        frame,
+                        out,
+                        warnings,
+                    )?;
+                }
+                DiagramElem::Shape {
+                    props,
+                    text,
+                    text_xfrm,
+                } => self.render_shape(
+                    host,
+                    props,
+                    text.as_ref(),
+                    *text_xfrm,
+                    matrix,
+                    frame,
+                    out,
+                    warnings,
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a saved shape is drawn with its host, transform, frame and outputs"
+    )]
+    fn render_shape(
+        &self,
+        host: &dyn DiagramHost,
+        props: &ShapeProps,
+        text: Option<&TextBody>,
+        text_xfrm: Option<Xfrm>,
+        matrix: [f64; 6],
+        frame: Xfrm,
+        out: &mut Vec<Positioned>,
+        warnings: &mut Vec<Warning>,
+    ) -> Result<()> {
+        // The same checks, in the same order, as a slide's `p:sp`.
+        let props = apply_shape_style(props, host.theme());
+        if let Some(detail) = props.unsupported.first() {
+            // The theme references sit in `dsp:style` here, not `p:style`.
+            let detail = match detail.strip_prefix("p:style/") {
+                Some(rest) => format!("dsp:style/{rest}"),
+                None => detail.clone(),
+            };
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::UnknownElement,
+                detail,
+            ));
+        }
+        let xfrm = props.xfrm.unwrap_or(Xfrm {
+            w_pt: frame.w_pt,
+            h_pt: frame.h_pt,
+            present: true,
+            ..Xfrm::default()
+        });
+        let outline = evaluate_shape(&props, xfrm)?;
+        if let Some(detail) = shaded_picture_fill(&props, &outline) {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::ShapeGeometry,
+                detail,
+            ));
+        }
+        if let Some(warp) = props
+            .text_warp
+            .as_deref()
+            .filter(|warp| *warp != "textNoShape" && *warp != "none")
+        {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::WordArt,
+                format!("a:prstTxWarp:{warp}"),
+            ));
+        }
+        push_warnings(warnings, effect_warnings(&props));
+
+        // The shape, painted in its box and turned with its rotation and flips.
+        let shape_matrix = compose(
+            matrix,
+            around_center(
+                xfrm.x_pt + xfrm.w_pt / 2.0,
+                xfrm.y_pt + xfrm.h_pt / 2.0,
+                xfrm.rot_deg,
+                xfrm.flip_h,
+                xfrm.flip_v,
+            ),
+        );
+        let mut shape = Page::default();
+        render_shape_paint(
+            &HostPaint(host),
+            &self.rels,
+            &props,
+            &outline,
+            xfrm.x_pt,
+            xfrm.y_pt,
+            xfrm,
+            &mut shape,
+        )?;
+        // The shape's own link goes under its text, so text links win.
+        if let Some(rel_id) = &props.hlink {
+            let target = host.link(&self.rels, rel_id).ok_or_else(|| {
+                OfficeError::unsupported(
+                    UnsupportedCode::Hyperlink,
+                    format!("unsupported hyperlink relationship {rel_id}"),
+                )
+            })?;
+            shape.items.push(Positioned {
+                x_pt: xfrm.x_pt,
+                y_pt: xfrm.y_pt,
+                item: Item::Link {
+                    w_pt: xfrm.w_pt,
+                    h_pt: xfrm.h_pt,
+                    target,
+                },
+            });
+        }
+        place(out, shape.items, shape_matrix);
+
+        let Some(body) = text.filter(|body| !body.paragraphs.is_empty()) else {
+            return Ok(());
+        };
+        check_text(host, &self.rels, body)?;
+        let mut body = body.clone();
+        apply_font_ref(
+            &mut body,
+            props.style.as_ref().and_then(|style| style.font.as_ref()),
+        );
+        // The saved text box is placed in the drawing, not in the shape: it
+        // turns by its own rotation only. Without one, the text sits in the
+        // geometry's text rectangle and turns with the shape.
+        let (area, text_matrix) = match text_xfrm {
+            Some(text_box) => {
+                if text_box.flip_h || text_box.flip_v {
+                    return Err(OfficeError::unsupported(
+                        UnsupportedCode::SmartArt,
+                        "SmartArt text box is flipped (dsp:txXfrm@flipH/@flipV)",
+                    ));
+                }
+                (
+                    TextBox {
+                        x_pt: text_box.x_pt,
+                        y_pt: text_box.y_pt,
+                        w_pt: text_box.w_pt,
+                        h_pt: text_box.h_pt,
+                    },
+                    compose(
+                        matrix,
+                        around_center(
+                            text_box.x_pt + text_box.w_pt / 2.0,
+                            text_box.y_pt + text_box.h_pt / 2.0,
+                            text_box.rot_deg,
+                            false,
+                            false,
+                        ),
+                    ),
+                )
+            }
+            None => (
+                TextBox {
+                    x_pt: xfrm.x_pt + outline.text_rect.x_pt,
+                    y_pt: xfrm.y_pt + outline.text_rect.y_pt,
+                    ..outline.text_rect
+                },
+                shape_matrix,
+            ),
+        };
+        let mut lines = Vec::new();
+        place_text(host, &self.rels, &body, area, warnings, &mut lines)?;
+        place(out, lines, text_matrix);
+        Ok(())
     }
 }
 
-/// Package-wide SmartArt data-part to drawing-fallback index.
-#[derive(Debug, Default)]
-pub struct DiagramStore {
-    drawings: HashMap<String, DiagramFallback>,
-    errors: HashMap<String, String>,
+/// The family, weight and style a run of saved-drawing text asks for, as
+/// the PowerPoint text engine resolves them (`Category::Other`).
+fn text_run(theme: &Theme, run: &TextRun) -> DiagramTextRun {
+    let family = match run.typeface.as_deref() {
+        Some("+mj-lt") => theme.major_latin.clone(),
+        Some("+mn-lt") => theme.minor_latin.clone(),
+        Some(family) if !family.starts_with('+') => Some(family.to_string()),
+        _ => theme.minor_latin.clone(),
+    }
+    .unwrap_or_else(|| "Calibri".to_string());
+    DiagramTextRun {
+        family,
+        bold: run.bold == Some(true),
+        italic: run.italic == Some(true),
+        text: String::new(),
+    }
 }
 
-fn render_shapes(
-    shapes: &[ShapeElem],
-    fonts: &FontDb,
-    theme: &Theme,
-    width: f64,
-    height: f64,
-) -> Result<Vec<Positioned>> {
-    let mut items = Vec::new();
-    for shape in shapes {
-        match shape {
-            ShapeElem::Shape { props, text, .. } => {
-                if let Some(detail) = props.unsupported.first() {
-                    return Err(OfficeError::unsupported(
-                        UnsupportedCode::SmartArt,
-                        detail.clone(),
-                    ));
-                }
-                let xfrm = props.xfrm.unwrap_or(Xfrm {
-                    w_pt: width,
-                    h_pt: height,
-                    present: true,
-                    ..Xfrm::default()
-                });
-                let outline = evaluate_shape(props, xfrm).map_err(|error| match error {
-                    OfficeError::Unsupported { detail, .. } => {
-                        OfficeError::unsupported(UnsupportedCode::SmartArt, detail)
-                    }
-                    other => other,
-                })?;
-                // Filled paths and stroked paths, each merged into one path.
-                let fill_commands: Vec<_> = outline
-                    .paths
-                    .iter()
-                    .filter(|path| path.fill != crate::pptx::presets::PathFill::None)
-                    .flat_map(|path| path.contours.iter())
-                    .flat_map(|contour| contour.commands.iter().copied())
-                    .collect();
-                let stroke_commands: Vec<_> = outline
-                    .paths
-                    .iter()
-                    .filter(|path| path.stroke)
-                    .flat_map(|path| path.contours.iter())
-                    .flat_map(|contour| contour.commands.iter().copied())
-                    .collect();
-                let fill = match props.fill.as_ref() {
-                    Some(Fill::Solid(color)) => Some(resolve_colorspec(theme, color)),
-                    Some(Fill::None) | None => None,
-                    Some(Fill::Unsupported(error)) => {
-                        return Err(OfficeError::unsupported(error.code, error.detail.clone()));
-                    }
-                    Some(_) => {
-                        return Err(OfficeError::unsupported(
-                            UnsupportedCode::SmartArt,
-                            "SmartArt fallback uses unsupported non-solid fill",
-                        ));
-                    }
-                };
-                let stroke = props.line.as_ref().map(|line| crate::layout::Stroke {
-                    width_pt: line.width_pt,
-                    color: resolve_colorspec(theme, &line.color),
-                    dash: None,
-                });
-                let mut push_path = |commands: Vec<_>, fill, stroke| {
-                    if !commands.is_empty() {
-                        items.push(Positioned {
-                            x_pt: xfrm.x_pt,
-                            y_pt: xfrm.y_pt,
-                            item: Item::Path {
-                                commands,
-                                paint: PathPaint {
-                                    fill,
-                                    stroke,
-                                    fill_rule: FillRule::NonZero,
-                                },
-                            },
-                        });
-                    }
-                };
-                if fill_commands == stroke_commands {
-                    push_path(fill_commands, fill, stroke);
-                } else {
-                    push_path(fill_commands, fill, None);
-                    if stroke.is_some() {
-                        push_path(stroke_commands, None, stroke);
-                    }
-                }
-                if let Some(text) = text {
-                    let source = basic_text_source(text)?;
-                    if !source.is_empty() {
-                        items.extend(render_text(
-                            fonts,
-                            &source,
-                            12.0,
-                            xfrm.x_pt + xfrm.w_pt / 2.0,
-                            xfrm.y_pt + xfrm.h_pt / 2.0 + 4.0,
-                        )?);
-                    }
-                }
-            }
-            ShapeElem::Group {
-                children,
-                xfrm,
-                child_space,
-            } => {
-                let mut nested = render_shapes(children, fonts, theme, width, height)?;
-                let matrix = diagram_group_matrix(*xfrm, *child_space);
-                for positioned in &mut nested {
-                    positioned.item = Item::Transform {
-                        matrix,
-                        item: Box::new(positioned.item.clone()),
-                    };
-                }
-                items.extend(nested);
-            }
-            ShapeElem::Picture { .. }
-            | ShapeElem::Table { .. }
-            | ShapeElem::Chart { .. }
-            | ShapeElem::SmartArt { .. }
-            | ShapeElem::OlePreview { .. }
-            | ShapeElem::Unsupported(_) => {
+/// The text refusals a slide's text has, checked before the text is laid
+/// out: markup the text engine does not draw, numbering other than `1.`,
+/// and links the host's policy does not allow.
+fn check_text(
+    host: &dyn DiagramHost,
+    rels: &HashMap<String, String>,
+    body: &TextBody,
+) -> Result<()> {
+    if let Some(detail) = body.unsupported.first() {
+        return Err(OfficeError::unsupported(
+            UnsupportedCode::UnknownElement,
+            detail.clone(),
+        ));
+    }
+    for paragraph in &body.paragraphs {
+        if let Some(detail) = paragraph.unsupported.first() {
+            let code = if detail.contains("fld") {
+                UnsupportedCode::FieldUnsupported
+            } else {
+                UnsupportedCode::UnknownElement
+            };
+            return Err(OfficeError::unsupported(code, detail.clone()));
+        }
+        if let Some((format, _)) = &paragraph.bullet_auto_num
+            && format != "arabicPeriod"
+        {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::UnknownElement,
+                format!("buAutoNum:{format}"),
+            ));
+        }
+        for run in &paragraph.runs {
+            if let Some(detail) = run.unsupported.first() {
                 return Err(OfficeError::unsupported(
-                    UnsupportedCode::SmartArt,
-                    "SmartArt drawing fallback contains a non-shape object",
+                    UnsupportedCode::UnknownElement,
+                    detail.clone(),
+                ));
+            }
+            if let Some(rel_id) = &run.hlink
+                && host.link(rels, rel_id).is_none()
+            {
+                return Err(OfficeError::unsupported(
+                    UnsupportedCode::Hyperlink,
+                    format!("unsupported hyperlink relationship {rel_id}"),
                 ));
             }
         }
     }
-    Ok(items)
+    Ok(())
 }
 
-fn render_text(
-    fonts: &FontDb,
-    text: &str,
-    size: f64,
-    center_x: f64,
-    baseline: f64,
-) -> Result<Vec<Positioned>> {
-    let face = matching::resolve(fonts, "Calibri", 400, false)
-        .face
-        .ok_or_else(|| {
-            OfficeError::unsupported(UnsupportedCode::MissingGlyph, "SmartArt text has no font")
-        })?;
-    let fallback_ids = matching::coverage_fallbacks(fonts, face, 400, false);
-    let fallback_faces: Vec<_> = fallback_ids
-        .iter()
-        .filter_map(|id| fonts.face(*id))
-        .collect();
-    let shaped = shape::require_glyphs(shape::shape_with_fallback(
-        text,
-        &fallback_faces,
-        size,
-        0.0,
-        false,
-    ))?;
-    let mapped = crate::text::semantic::map_shaped_run(text, &shaped);
-    let mut semantics = Some(mapped.semantic);
-    let mut cursor = center_x - shaped.width_pt / 2.0;
-    let mut items = Vec::new();
-    for (index, (glyph, visible)) in shaped.glyphs.iter().zip(mapped.visible).enumerate() {
-        let face = *fallback_ids.get(glyph.face_index).ok_or_else(|| {
-            OfficeError::unsupported(
-                UnsupportedCode::MissingGlyph,
-                "SmartArt text fallback face is unavailable",
-            )
-        })?;
-        let mut glyphs = vec![visible];
-        if index == 0 {
-            glyphs.extend(semantics.take().unwrap_or_default());
+/// Lays `body` out inside `area` (frame coordinates) less its insets, with
+/// PowerPoint's text engine and its default sizes, in Word and PowerPoint
+/// alike.
+fn place_text(
+    host: &dyn DiagramHost,
+    rels: &HashMap<String, String>,
+    body: &TextBody,
+    area: TextBox,
+    warnings: &mut Vec<Warning>,
+    out: &mut Vec<Positioned>,
+) -> Result<()> {
+    let content_w = (area.w_pt - body.inset_lr.0 - body.inset_lr.1).max(1.0);
+    let layout = layout_textbody(
+        host.fonts(),
+        host.theme(),
+        &TextDefaults::default(),
+        warnings,
+        body,
+        Category::Other,
+        content_w,
+        |rel_id| host.link(rels, rel_id),
+    )?;
+    let free = (area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt).max(0.0);
+    let dy = match body.anchor.as_deref() {
+        Some("ctr") => free / 2.0,
+        Some("b") => free,
+        _ => 0.0,
+    };
+    let x = area.x_pt + body.inset_lr.0;
+    let y = area.y_pt + body.inset_tb.0 + dy;
+    out.extend(layout.items.into_iter().map(|line| Positioned {
+        x_pt: x + line.x_pt,
+        y_pt: y + line.y_pt,
+        item: line.item,
+    }));
+    Ok(())
+}
+
+/// Adds `items` (frame coordinates) to `out`, transformed by `matrix`
+/// (frame coordinates). Untransformed items stay as they are, so unturned
+/// shapes and text stay on the top level. Turned items go into one
+/// [`Item::Styled`] group at the frame's corner; links stay on the top level
+/// and cover their transformed rectangles.
+fn place(out: &mut Vec<Positioned>, items: Vec<Positioned>, matrix: [f64; 6]) {
+    if is_identity(matrix) {
+        out.extend(items);
+        return;
+    }
+    let mut drawn = Vec::new();
+    let mut links = Vec::new();
+    for positioned in items {
+        if let Item::Link { w_pt, h_pt, target } = &positioned.item {
+            let [a, b, c, d, e, f] = matrix;
+            let (x0, y0) = (positioned.x_pt, positioned.y_pt);
+            let corners = [
+                (x0, y0),
+                (x0 + w_pt, y0),
+                (x0, y0 + h_pt),
+                (x0 + w_pt, y0 + h_pt),
+            ]
+            .map(|(x, y)| (a * x + c * y + e, b * x + d * y + f));
+            let left = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+            let right = corners
+                .iter()
+                .map(|p| p.0)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let top = corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+            let bottom = corners
+                .iter()
+                .map(|p| p.1)
+                .fold(f64::NEG_INFINITY, f64::max);
+            links.push(Positioned {
+                x_pt: left,
+                y_pt: top,
+                item: Item::Link {
+                    w_pt: right - left,
+                    h_pt: bottom - top,
+                    target: target.clone(),
+                },
+            });
+        } else {
+            drawn.push(positioned);
         }
-        items.push(Positioned {
-            x_pt: cursor,
-            y_pt: baseline,
-            item: Item::Glyphs(GlyphRun {
-                face,
-                size_pt: size,
-                color: Rgba::opaque(Rgb::new(0, 0, 0)),
-                synthetic_bold: false,
-                base_direction: None,
-                glyphs,
-                underline: None,
-                strike: None,
-            }),
+    }
+    if !drawn.is_empty() {
+        out.push(Positioned {
+            x_pt: 0.0,
+            y_pt: 0.0,
+            item: Item::Styled {
+                style: GraphicsStyle {
+                    transform: Some(matrix),
+                    ..GraphicsStyle::default()
+                },
+                items: drawn,
+            },
         });
-        cursor += glyph.advance_pt;
     }
-    Ok(items)
+    out.extend(links);
 }
 
-fn basic_text_source(text: &crate::oxml::pml::TextBody) -> Result<String> {
-    if text.paragraphs.len() > 1
-        || text.anchor.is_some()
-        || text.font_scale.is_some()
-        || !text.unsupported.is_empty()
-    {
-        return Err(OfficeError::unsupported(
-            UnsupportedCode::SmartArt,
-            "DOCX SmartArt fallback uses styled or multi-paragraph text",
-        ));
+fn push_warnings(warnings: &mut Vec<Warning>, new: Vec<Warning>) {
+    for warning in new {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
     }
-    let Some(paragraph) = text.paragraphs.first() else {
-        return Ok(String::new());
-    };
-    if paragraph.level != 0
-        || paragraph.align.is_some()
-        || paragraph.rtl
-        || paragraph.bullet_char.is_some()
-        || paragraph.bullet_auto_num.is_some()
-        || !paragraph.unsupported.is_empty()
-        || paragraph.runs.iter().any(|run| {
-            run.bold.is_some()
-                || run.italic.is_some()
-                || run.underline
-                || run.size_pt.is_some()
-                || run.typeface.is_some()
-                || run.color.is_some()
-                || run.hlink.is_some()
-                || !run.unsupported.is_empty()
-        })
-    {
-        return Err(OfficeError::unsupported(
-            UnsupportedCode::SmartArt,
-            "DOCX SmartArt fallback text formatting is unsupported",
-        ));
-    }
-    Ok(paragraph.runs.iter().map(|run| run.text.as_str()).collect())
 }
 
-fn diagram_group_matrix(xfrm: Option<Xfrm>, child_space: Option<(Xfrm, Xfrm)>) -> [f64; 6] {
-    let Some(group) = xfrm else {
-        return [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-    };
-    if let Some((offset, extent)) = child_space
-        && extent.w_pt > 0.0
-        && extent.h_pt > 0.0
-    {
-        let sx = group.w_pt / extent.w_pt;
-        let sy = group.h_pt / extent.h_pt;
-        return [
-            sx,
-            0.0,
-            0.0,
-            sy,
-            group.x_pt - offset.x_pt * sx,
-            group.y_pt - offset.y_pt * sy,
-        ];
+/// A SmartArt host as the DK-20 shape painter's paint source. Picture fills
+/// draw uncropped; a crop refuses (the hosts do not decode cropped copies of
+/// saved-drawing pictures).
+struct HostPaint<'a>(&'a dyn DiagramHost);
+
+impl PaintSource for HostPaint<'_> {
+    fn theme(&self) -> &Theme {
+        self.0.theme()
     }
-    [1.0, 0.0, 0.0, 1.0, group.x_pt, group.y_pt]
+
+    fn picture(&self, rels: &HashMap<String, String>, picture: &PictureFill) -> Result<ImageId> {
+        if picture.crop.is_some_and(|crop| crop != CropRect::default()) {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::ImageCrop,
+                format!(
+                    "SmartArt picture fill {} is cropped (a:srcRect)",
+                    picture.rel_id
+                ),
+            ));
+        }
+        self.0
+            .picture(rels, &picture.rel_id)
+            .map_err(|(code, detail)| OfficeError::unsupported(code, detail))
+    }
+}
+
+/// A SmartArt data part: the saved-drawing relationship it names and its own
+/// relationships.
+#[derive(Debug)]
+struct DataPart {
+    /// `dsp:dataModelExt/@relId`.
+    drawing_rel: Option<String>,
+    /// The data part's relationships.
+    rels: HashMap<String, String>,
+}
+
+/// A saved drawing, or the typed reason it cannot be drawn.
+type LoadedDrawing = std::result::Result<DiagramFallback, (UnsupportedCode, String)>;
+
+/// Every SmartArt data part and saved drawing in a package.
+#[derive(Debug, Default)]
+pub struct DiagramStore {
+    data: HashMap<String, DataPart>,
+    drawings: HashMap<String, LoadedDrawing>,
 }
 
 impl DiagramStore {
-    /// Resolves every `diagrams/data*.xml` part to its declared drawing fallback.
+    /// Reads every SmartArt data part (`diagrams/dataN.xml`) and saved
+    /// drawing (`diagrams/drawingN.xml`), known by content type or part
+    /// name. A drawing that cannot be drawn is kept with its typed reason,
+    /// which a frame using it refuses with.
     pub fn load(package: &Package) -> Result<Self> {
         let mut store = DiagramStore::default();
-        let data_parts: Vec<String> = package
-            .part_names()
-            .filter(|part| part.contains("/diagrams/data") && part.ends_with(".xml"))
-            .map(str::to_string)
-            .collect();
-        for data_part in data_parts {
-            let bytes = package.part(&data_part).ok_or_else(|| {
-                OfficeError::Invalid(format!("missing SmartArt data part {data_part}"))
-            })?;
-            let xml = std::str::from_utf8(bytes).map_err(|_| {
-                OfficeError::Invalid(format!("SmartArt data part {data_part} is not UTF-8"))
-            })?;
-            let doc = crate::oxml::parse_xml(xml, "SmartArt data")?;
-            let fallback_rel = doc
-                .descendants()
-                .find(|node| node.is_element() && node.tag_name().name() == "dataModelExt")
-                .and_then(|node| node.attribute("relId"))
-                .filter(|value| !value.is_empty());
-            let Some(fallback_rel) = fallback_rel else {
-                store.errors.insert(
-                    data_part,
-                    "SmartArt data part has no pre-resolved drawing fallback".to_string(),
-                );
-                continue;
-            };
-            let relationships = package.relationships(&data_part)?;
-            let Some(drawing_part) = relationships
-                .iter()
-                .find(|relationship| relationship.id == fallback_rel)
-                .map(|relationship| relationship.target.clone())
-            else {
-                store.errors.insert(
-                    data_part,
-                    format!("SmartArt drawing fallback relationship {fallback_rel} is missing"),
-                );
-                continue;
-            };
-            let Some(drawing_bytes) = package.part(&drawing_part) else {
-                store.errors.insert(
-                    data_part,
-                    format!("SmartArt drawing fallback part {drawing_part} is missing"),
-                );
-                continue;
-            };
-            let drawing_xml = std::str::from_utf8(drawing_bytes).map_err(|_| {
-                OfficeError::Invalid(format!(
-                    "SmartArt drawing fallback {drawing_part} is not UTF-8"
-                ))
-            })?;
-            match parse_diagram_drawing(drawing_xml) {
-                Ok(shapes) => {
-                    let rels = package
-                        .relationships(&drawing_part)?
-                        .into_iter()
-                        .map(|relationship| (relationship.id, relationship.target))
-                        .collect();
-                    store
-                        .drawings
-                        .insert(data_part, DiagramFallback { shapes, rels });
-                }
-                Err(OfficeError::Unsupported { detail, .. }) => {
-                    store.errors.insert(data_part, detail);
-                }
-                Err(error) => return Err(error),
+        let parts: Vec<String> = package.part_names().map(str::to_string).collect();
+        for part in parts {
+            let content_type = package.content_type(&part);
+            let named = |stem: &str| part.contains(stem) && part.ends_with(".xml");
+            if content_type == Some(DATA_CONTENT_TYPE) || named("/diagrams/data") {
+                let data = load_data_part(package, &part)?;
+                store.data.insert(part, data);
+            } else if content_type == Some(DRAWING_CONTENT_TYPE) || named("/diagrams/drawing") {
+                let drawing = load_drawing(package, &part);
+                store.drawings.insert(part, drawing);
             }
         }
         Ok(store)
     }
 
-    /// Resolves a source-part relationship to its diagram fallback.
-    pub fn drawing<'a>(
-        &'a self,
-        rels: &HashMap<String, String>,
-        rel_id: &str,
-    ) -> Option<&'a DiagramFallback> {
-        self.drawings.get(rels.get(rel_id)?)
+    /// Finds the saved drawing of a SmartArt frame whose data relationship
+    /// `data_rel_id` is in the host part's `host_rels` (the slide, or the
+    /// Word document, header, footer or notes part).
+    ///
+    /// Decision 8: the drawing relationship that `dsp:dataModelExt/@relId`
+    /// names is looked up in the host part's relationships first, then in
+    /// the data part's, so both layouts work; a host relationship with that
+    /// id that does not lead to a saved drawing is passed over. Without a
+    /// saved drawing the frame refuses with `smart_art`.
+    pub fn resolve(
+        &self,
+        host_rels: &HashMap<String, String>,
+        data_rel_id: &str,
+    ) -> std::result::Result<&DiagramFallback, (UnsupportedCode, String)> {
+        let smart_art = |detail: String| (UnsupportedCode::SmartArt, detail);
+        let data_part = host_rels.get(data_rel_id).ok_or_else(|| {
+            smart_art(format!(
+                "SmartArt data relationship {data_rel_id} is missing"
+            ))
+        })?;
+        let data = self
+            .data
+            .get(data_part)
+            .ok_or_else(|| smart_art(format!("SmartArt data part {data_part} is missing")))?;
+        let drawing_rel = data.drawing_rel.as_deref().ok_or_else(|| {
+            smart_art(format!(
+                "SmartArt has no saved drawing: data part {data_part} names no drawing \
+                 fallback (dsp:dataModelExt)"
+            ))
+        })?;
+        let targets: Vec<&String> = [host_rels, &data.rels]
+            .into_iter()
+            .filter_map(|rels| rels.get(drawing_rel))
+            .collect();
+        if targets.is_empty() {
+            return Err(smart_art(format!(
+                "SmartArt drawing fallback relationship {drawing_rel} is missing"
+            )));
+        }
+        targets
+            .into_iter()
+            .find_map(|target| self.drawings.get(target))
+            .ok_or_else(|| {
+                smart_art(format!(
+                    "SmartArt drawing fallback relationship {drawing_rel} does not lead to \
+                     a saved drawing part"
+                ))
+            })?
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
-    /// Returns the stable typed reason for an unresolved diagram relationship.
-    pub fn error(
-        &self,
-        rels: &HashMap<String, String>,
-        rel_id: &str,
-    ) -> Option<(UnsupportedCode, String)> {
-        let Some(data_part) = rels.get(rel_id) else {
-            return Some((
-                UnsupportedCode::SmartArt,
-                format!("SmartArt data relationship {rel_id} is missing"),
-            ));
-        };
-        self.errors
-            .get(data_part)
-            .cloned()
-            .map(|detail| (UnsupportedCode::SmartArt, detail))
-            .or_else(|| {
-                (!self.drawings.contains_key(data_part)).then(|| {
-                    (
-                        UnsupportedCode::SmartArt,
-                        format!("SmartArt data part {data_part} has no drawing fallback"),
-                    )
-                })
+    /// The parts the saved drawings' picture fills draw, sorted: what a
+    /// Word document decodes for SmartArt.
+    pub fn picture_targets(&self) -> Vec<String> {
+        let mut targets: Vec<String> = self
+            .drawings
+            .values()
+            .filter_map(|drawing| drawing.as_ref().ok())
+            .flat_map(|drawing| {
+                drawing
+                    .picture_rel_ids()
+                    .into_iter()
+                    .filter_map(|rel_id| drawing.rels.get(&rel_id).cloned())
             })
+            .collect();
+        targets.sort();
+        targets.dedup();
+        targets
     }
+}
+
+fn load_data_part(package: &Package, part: &str) -> Result<DataPart> {
+    let bytes = package
+        .part(part)
+        .ok_or_else(|| OfficeError::Invalid(format!("missing SmartArt data part {part}")))?;
+    let xml = std::str::from_utf8(bytes)
+        .map_err(|_| OfficeError::Invalid(format!("SmartArt data part {part} is not UTF-8")))?;
+    let doc = crate::oxml::parse_xml(xml, "SmartArt data")?;
+    let drawing_rel = doc
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "dataModelExt")
+        .and_then(|node| node.attribute("relId"))
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let rels = package
+        .relationships(part)?
+        .into_iter()
+        .map(|relationship| (relationship.id, relationship.target))
+        .collect();
+    Ok(DataPart { drawing_rel, rels })
+}
+
+fn load_drawing(package: &Package, part: &str) -> LoadedDrawing {
+    let reason = |error: OfficeError| match error {
+        OfficeError::Unsupported { code, detail } => (code, detail),
+        other => (
+            UnsupportedCode::SmartArt,
+            format!("SmartArt drawing {part}: {other}"),
+        ),
+    };
+    let xml = package
+        .part(part)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .ok_or_else(|| {
+            (
+                UnsupportedCode::SmartArt,
+                format!("SmartArt drawing {part} is not UTF-8"),
+            )
+        })?;
+    let elems = parse_diagram_drawing(xml).map_err(reason)?;
+    let rels = package
+        .relationships(part)
+        .map_err(reason)?
+        .into_iter()
+        .map(|relationship| (relationship.id, relationship.target))
+        .collect();
+    Ok(DiagramFallback {
+        part: part.to_string(),
+        elems,
+        rels,
+    })
 }

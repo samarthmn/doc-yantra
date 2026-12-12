@@ -239,7 +239,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "Word block list written the way Office writes it",
-    "expected": "refuses:smart_art"
+    "expected": "refuses:unknown_element"
   },
   {
     "id": "sa-pptx-list-office-hostrel",
@@ -250,7 +250,7 @@
     "origin": "squad-made by tests/failure-list/make-probe-files.py",
     "licence": "AGPL-3.0-or-later",
     "probes": "Office-style saved drawing with the link in the slide's relationships (closest to a real Office file)",
-    "expected": "refuses:smart_art"
+    "expected": "converts"
   },
   {
     "id": "sa-xlsx-list-minimal",

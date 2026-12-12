@@ -2,9 +2,9 @@
 //! consumes: fonts (bundled + system + document-embedded), styles, numbering,
 //! settings, theme, decoded images, and parsed headers/footers.
 
-use super::{DocDates, EncodedImage, ImageId};
+use super::{DocDates, EncodedImage, ImageId, LinkTarget};
 use crate::drawing::chart::Chart;
-use crate::drawing::diagram::{DiagramFallback, DiagramStore};
+use crate::drawing::diagram::{DiagramFallback, DiagramHost, DiagramStore, external_link};
 use crate::drawing::image::{
     ImageBudget, ImageEncodingKey, decode_required_with_budget, export_variant,
 };
@@ -49,6 +49,8 @@ pub struct WordDoc {
     endnotes: NotesPart,
     charts_by_part: HashMap<String, Chart>,
     diagrams: DiagramStore,
+    /// Why a SmartArt saved drawing's picture could not be decoded, by part.
+    diagram_image_errors: HashMap<String, (UnsupportedCode, String)>,
     floating_table_distances: Vec<Option<FloatingTableDistances>>,
 }
 
@@ -152,15 +154,23 @@ impl WordDoc {
         table_style::apply_notes_table_styles(&styles, &mut footnotes);
         table_style::apply_notes_table_styles(&styles, &mut endnotes);
 
-        // Decode every image part referenced anywhere.
+        // Decode every image part referenced anywhere, and the pictures of
+        // SmartArt saved drawings (whose failures refuse only the SmartArt
+        // that draws them).
+        let diagrams = DiagramStore::load(&pkg)?;
         let image_variant_keys = collect_image_variant_keys(&pkg, &part_rels)?;
         let DecodedImages {
             images,
             by_part: image_by_part,
             by_variant: image_by_variant,
-        } = decode_images(&pkg, &part_rels, &image_variant_keys)?;
+            errors: diagram_image_errors,
+        } = decode_images(
+            &pkg,
+            &part_rels,
+            &diagrams.picture_targets(),
+            &image_variant_keys,
+        )?;
         let dates = core_dates(&pkg);
-        let diagrams = DiagramStore::load(&pkg)?;
         let mut chart_parts: Vec<_> = part_rels
             .values()
             .flat_map(|rels| rels.values())
@@ -199,6 +209,7 @@ impl WordDoc {
             endnotes,
             charts_by_part,
             diagrams,
+            diagram_image_errors,
             floating_table_distances: document_metadata.floating_table_distances,
         })
     }
@@ -283,22 +294,42 @@ impl WordDoc {
         self.charts_by_part.get(rels.get(rel_id)?)
     }
 
-    /// Resolves a SmartArt data relationship to its pre-rendered drawing fallback.
+    /// Resolves a SmartArt frame's data relationship (against the current
+    /// part's `rels`) to Office's saved drawing, or the typed reason it has
+    /// none (see [`DiagramStore::resolve`]).
     pub fn diagram(
         &self,
         rels: &HashMap<String, String>,
         rel_id: &str,
-    ) -> Option<&DiagramFallback> {
-        self.diagrams.drawing(rels, rel_id)
+    ) -> std::result::Result<&DiagramFallback, (UnsupportedCode, String)> {
+        self.diagrams.resolve(rels, rel_id)
     }
 
-    /// Returns a typed reason when a SmartArt drawing fallback cannot be resolved.
-    pub fn diagram_error(
+    /// The decoded picture of a SmartArt saved drawing's picture fill
+    /// (`rels` are the drawing part's), or why it cannot be drawn.
+    pub(crate) fn diagram_image(
         &self,
         rels: &HashMap<String, String>,
         rel_id: &str,
-    ) -> Option<(UnsupportedCode, String)> {
-        self.diagrams.error(rels, rel_id)
+    ) -> std::result::Result<ImageId, (UnsupportedCode, String)> {
+        let target = rels.get(rel_id).ok_or_else(|| {
+            (
+                UnsupportedCode::MissingRelationshipTarget,
+                format!("image relationship {rel_id} is missing"),
+            )
+        })?;
+        if let Some(error) = self.diagram_image_errors.get(target) {
+            return Err(error.clone());
+        }
+        self.image_by_part
+            .get(target)
+            .map(|&index| ImageId(index))
+            .ok_or_else(|| {
+                (
+                    UnsupportedCode::MissingRelationshipTarget,
+                    format!("image relationship target {target} is missing"),
+                )
+            })
     }
 
     /// Resolves a hyperlink `rel_id` to its external URL (if external).
@@ -316,6 +347,33 @@ impl WordDoc {
             self.headers.get(part)?.as_slice(),
             self.part_rels.get(part)?,
         ))
+    }
+}
+
+/// A Word document as the host of a SmartArt saved drawing: its fonts and
+/// theme, the pictures it decoded for saved drawings, and links to `http`,
+/// `https` and `mailto` targets.
+pub(crate) struct WordDiagramHost<'a>(pub(crate) &'a WordDoc);
+
+impl DiagramHost for WordDiagramHost<'_> {
+    fn fonts(&self) -> &FontDb {
+        &self.0.fonts
+    }
+
+    fn theme(&self) -> &Theme {
+        &self.0.theme
+    }
+
+    fn picture(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> std::result::Result<ImageId, (UnsupportedCode, String)> {
+        self.0.diagram_image(rels, rel_id)
+    }
+
+    fn link(&self, rels: &HashMap<String, String>, rel_id: &str) -> Option<LinkTarget> {
+        external_link(rels, rel_id)
     }
 }
 
@@ -385,11 +443,49 @@ struct DecodedImages {
     images: Vec<EncodedImage>,
     by_part: HashMap<String, usize>,
     by_variant: HashMap<ImageEncodingKey, usize>,
+    /// Why a lenient target (a SmartArt saved drawing's picture) could not be
+    /// decoded.
+    errors: HashMap<String, (UnsupportedCode, String)>,
 }
 
+/// Checks and decodes one picture of a SmartArt saved drawing, with the
+/// reasons (and wording) the DOCX profile gives for the same picture.
+pub(crate) fn decode_diagram_image(
+    pkg: &Package,
+    target: &str,
+    budget: &mut ImageBudget,
+) -> std::result::Result<EncodedImage, (UnsupportedCode, String)> {
+    let bytes = pkg.part(target).ok_or_else(|| {
+        (
+            UnsupportedCode::MissingRelationshipTarget,
+            format!("image relationship target {target} is missing"),
+        )
+    })?;
+    let content_type = pkg.content_type(target).ok_or_else(|| {
+        (
+            UnsupportedCode::ImageContentTypeMissing,
+            format!("image relationship target {target} has no content type"),
+        )
+    })?;
+    match decode_required_with_budget(content_type, bytes, budget) {
+        Ok((image, _)) => Ok(image),
+        Err(OfficeError::Unsupported { code, detail }) => {
+            Err((code, format!("image {target}: {detail}")))
+        }
+        Err(error) => Err((
+            UnsupportedCode::ImageDecodeFailure,
+            format!("image {target}: {error}"),
+        )),
+    }
+}
+
+/// Decodes every image `part_rels` reference (a failure fails the
+/// document) and their placement variants, then each of `lenient_targets`
+/// not already decoded (a failure is kept in `errors`), all in one budget.
 fn decode_images(
     pkg: &Package,
     part_rels: &HashMap<String, HashMap<String, String>>,
+    lenient_targets: &[String],
     variant_keys: &[ImageEncodingKey],
 ) -> Result<DecodedImages> {
     let mut images = Vec::new();
@@ -437,10 +533,28 @@ fn decode_images(
             by_variant.insert(key.clone(), source_index);
         }
     }
+    // Last, so a saved drawing's picture cannot take budget the document's
+    // own images and their variants need.
+    let mut errors = HashMap::new();
+    for target in lenient_targets {
+        if by_part.contains_key(target) {
+            continue;
+        }
+        match decode_diagram_image(pkg, target, &mut budget) {
+            Ok(decoded) => {
+                by_part.insert(target.clone(), images.len());
+                images.push(decoded);
+            }
+            Err(error) => {
+                errors.insert(target.clone(), error);
+            }
+        }
+    }
     Ok(DecodedImages {
         images,
         by_part,
         by_variant,
+        errors,
     })
 }
 

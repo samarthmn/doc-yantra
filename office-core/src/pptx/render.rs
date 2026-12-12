@@ -12,12 +12,14 @@ use super::presets::PathFill;
 use super::style::{apply_font_ref, apply_shape_style, effect_warnings};
 use super::table_style::{CellBounds, TableCellStyle};
 use super::textbody::layout_textbody;
+use crate::layout::ImageId;
 use crate::layout::{
     FillRule, Item, LaidOutDocument, Page, PathCommand, PathPaint, Positioned, Stroke,
 };
 use crate::oxml::pml::{
-    Fill, PictureMode, PmlCell, PmlTable, ShapeElem, ShapeProps, TextBody, Xfrm,
+    Fill, PictureFill, PictureMode, PmlCell, PmlTable, ShapeElem, ShapeProps, TextBody, Xfrm,
 };
+use crate::oxml::theme::Theme;
 use crate::oxml::{Rgb, Rgba};
 use crate::profile::Warning;
 use crate::resource_limits::{PageBudget, checked_count_add, try_reserve};
@@ -166,7 +168,16 @@ fn render_elem(
                 ));
             }
             push_warnings(warnings, effect_warnings(&props));
-            render_shape_paint(doc, rs, rels, &props, &outline, x, y, xfrm, page)?;
+            render_shape_paint(
+                &SlidePaint { doc, rs },
+                rels,
+                &props,
+                &outline,
+                x,
+                y,
+                xfrm,
+                page,
+            )?;
             // The shape's own link goes under its text, so text links win.
             if let Some(rel_id) = &props.hlink {
                 let target = doc.link_target(rels, rel_id).ok_or_else(|| {
@@ -347,26 +358,27 @@ fn render_elem(
                 present: true,
                 ..Xfrm::default()
             });
+            // Office's saved drawing, through the renderer Word shares (DK-21).
+            let diagram = doc
+                .diagram(rels, data_rel_id)
+                .map_err(|(code, detail)| OfficeError::unsupported(code, detail))?;
+            let host = SlideDiagramHost {
+                doc,
+                theme: &rs.theme,
+            };
+            let mut drawn = Vec::new();
+            let items = diagram.render(&host, frame.w_pt, frame.h_pt, &mut drawn)?;
+            push_warnings(warnings, drawn);
+            let (frame_x, frame_y) = (frame.x_pt + offset.0, frame.y_pt + offset.1);
             let item_start = page.items.len();
-            if let Some(diagram) = doc.diagram(rels, data_rel_id) {
-                for child in &diagram.shapes {
-                    render_elem(
-                        doc,
-                        rs,
-                        child,
-                        &diagram.rels,
-                        (frame.x_pt + offset.0, frame.y_pt + offset.1),
-                        false,
-                        page,
-                        warnings,
-                    )?;
-                }
+            for child in items {
+                page.items.push(Positioned {
+                    x_pt: frame_x + child.x_pt,
+                    y_pt: frame_y + child.y_pt,
+                    item: child.item,
+                });
             }
-            transform_new_items(
-                page,
-                item_start,
-                shape_matrix(frame.x_pt + offset.0, frame.y_pt + offset.1, frame),
-            );
+            transform_new_items(page, item_start, shape_matrix(frame_x, frame_y, frame));
         }
         ShapeElem::OlePreview {
             xfrm,
@@ -419,6 +431,47 @@ fn render_elem(
     Ok(())
 }
 
+/// A slide as the host of a SmartArt saved drawing: the slide's theme, the
+/// deck's fonts and decoded images, and PowerPoint's link policy.
+pub(crate) struct SlideDiagramHost<'a> {
+    pub(crate) doc: &'a PptxDoc,
+    pub(crate) theme: &'a Theme,
+}
+
+impl crate::drawing::diagram::DiagramHost for SlideDiagramHost<'_> {
+    fn fonts(&self) -> &crate::fonts::FontDb {
+        &self.doc.fonts
+    }
+
+    fn theme(&self) -> &Theme {
+        self.theme
+    }
+
+    fn picture(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> std::result::Result<ImageId, (UnsupportedCode, String)> {
+        if let Some(error) = self.doc.image_error(rels, rel_id, None) {
+            return Err(error);
+        }
+        self.doc.image_id(rels, rel_id).ok_or_else(|| {
+            (
+                UnsupportedCode::MissingRelationshipTarget,
+                format!("picture-fill relationship {rel_id} has no decoded image"),
+            )
+        })
+    }
+
+    fn link(
+        &self,
+        rels: &HashMap<String, String>,
+        rel_id: &str,
+    ) -> Option<crate::layout::LinkTarget> {
+        self.doc.link_target(rels, rel_id)
+    }
+}
+
 const POWERPOINT_WEB_DEVICE_PIXEL_PT: f64 = 72.0 / 96.0;
 
 fn powerpoint_web_picture_frame(mut xfrm: Xfrm) -> Xfrm {
@@ -465,7 +518,49 @@ fn render_fill(
     h: f64,
     page: &mut Page,
 ) -> Result<()> {
-    render_fill_shaded(doc, rs, rels, fill, PathFill::Norm, x, y, w, h, page)
+    let source = SlidePaint { doc, rs };
+    render_fill_shaded(&source, rels, fill, PathFill::Norm, x, y, w, h, page)
+}
+
+/// What painting a shape's fill and line needs from the document holding it:
+/// the theme its colours resolve against, and the decoded pictures of its
+/// picture fills. Slides and SmartArt saved drawings (in PowerPoint and in
+/// Word) paint through the same code.
+pub(crate) trait PaintSource {
+    /// The theme colours resolve against.
+    fn theme(&self) -> &Theme;
+    /// The decoded image of a picture fill whose relationship is in `rels`,
+    /// or the typed reason it cannot be drawn.
+    fn picture(&self, rels: &HashMap<String, String>, picture: &PictureFill) -> Result<ImageId>;
+}
+
+/// A slide's paint source: its theme and the deck's decoded images.
+struct SlidePaint<'a> {
+    doc: &'a PptxDoc,
+    rs: &'a ResolvedSlide,
+}
+
+impl PaintSource for SlidePaint<'_> {
+    fn theme(&self) -> &Theme {
+        &self.rs.theme
+    }
+
+    fn picture(&self, rels: &HashMap<String, String>, picture: &PictureFill) -> Result<ImageId> {
+        if let Some((code, detail)) = self.doc.image_error(rels, &picture.rel_id, picture.crop) {
+            return Err(OfficeError::unsupported(code, detail));
+        }
+        self.doc
+            .image_id_with_crop(rels, &picture.rel_id, picture.crop)
+            .ok_or_else(|| {
+                OfficeError::unsupported(
+                    UnsupportedCode::MissingRelationshipTarget,
+                    format!(
+                        "picture-fill relationship {} has no decoded image",
+                        picture.rel_id
+                    ),
+                )
+            })
+    }
 }
 
 /// Paints `fill` over a box with every color darkened or lightened by `shade`
@@ -474,9 +569,8 @@ fn render_fill(
     clippy::too_many_arguments,
     reason = "fill rendering needs document resources, relationship scope, and target bounds"
 )]
-fn render_fill_shaded(
-    doc: &PptxDoc,
-    rs: &ResolvedSlide,
+fn render_fill_shaded<S: PaintSource + ?Sized>(
+    source: &S,
     rels: &HashMap<String, String>,
     fill: &Fill,
     shade: PathFill,
@@ -486,6 +580,7 @@ fn render_fill_shaded(
     h: f64,
     page: &mut Page,
 ) -> Result<()> {
+    let theme = source.theme();
     let resolve_colorspec = |theme: &crate::oxml::theme::Theme,
                              spec: &crate::oxml::pml::ColorSpec| {
         shade_color(resolve_colorspec(theme, spec), shade)
@@ -493,7 +588,7 @@ fn render_fill_shaded(
     if let Fill::Unsupported(error) = fill {
         return Err(OfficeError::unsupported(error.code, error.detail.clone()));
     }
-    if let Some(slot) = fill.unresolved_scheme(&rs.theme) {
+    if let Some(slot) = fill.unresolved_scheme(theme) {
         return Err(OfficeError::unsupported(
             UnsupportedCode::InvalidFill,
             format!("fill references unresolved theme color {slot}"),
@@ -504,12 +599,7 @@ fn render_fill_shaded(
     {
         let mut resolved: Vec<(f64, Rgba)> = stops
             .iter()
-            .map(|(position, color)| {
-                (
-                    position.clamp(0.0, 1.0),
-                    resolve_colorspec(&rs.theme, color),
-                )
-            })
+            .map(|(position, color)| (position.clamp(0.0, 1.0), resolve_colorspec(theme, color)))
             .collect();
         resolved.sort_by(|left, right| left.0.total_cmp(&right.0));
         let radians = angle_deg.to_radians();
@@ -564,8 +654,8 @@ fn render_fill_shaded(
         background,
     } = fill
     {
-        let background = resolve_colorspec(&rs.theme, background);
-        let foreground = resolve_colorspec(&rs.theme, foreground);
+        let background = resolve_colorspec(theme, background);
+        let foreground = resolve_colorspec(theme, foreground);
         page.items.push(Positioned {
             x_pt: x,
             y_pt: y,
@@ -584,20 +674,7 @@ fn render_fill_shaded(
                 "picture fill on a darkened or lightened path",
             ));
         }
-        if let Some((code, detail)) = doc.image_error(rels, &picture.rel_id, picture.crop) {
-            return Err(OfficeError::unsupported(code, detail));
-        }
-        let image_id = doc
-            .image_id_with_crop(rels, &picture.rel_id, picture.crop)
-            .ok_or_else(|| {
-                OfficeError::unsupported(
-                    UnsupportedCode::MissingRelationshipTarget,
-                    format!(
-                        "picture-fill relationship {} has no decoded image",
-                        picture.rel_id
-                    ),
-                )
-            })?;
+        let image_id = source.picture(rels, picture)?;
         match picture.mode {
             PictureMode::Stretch => page.items.push(Positioned {
                 x_pt: x,
@@ -630,7 +707,7 @@ fn render_fill_shaded(
                 }
             }
         }
-    } else if let Some(color) = solid_fill_color(&rs.theme, fill) {
+    } else if let Some(color) = solid_fill_color(theme, fill) {
         page.items.push(Positioned {
             x_pt: x,
             y_pt: y,
@@ -665,9 +742,8 @@ fn push_warnings(warnings: &mut Vec<Warning>, new: Vec<Warning>) {
 /// and then stroked. Line ends go on the first and last open stroked
 /// subpaths.
 #[allow(clippy::too_many_arguments)]
-fn render_shape_paint(
-    doc: &PptxDoc,
-    rs: &ResolvedSlide,
+pub(crate) fn render_shape_paint<S: PaintSource + ?Sized>(
+    source: &S,
     rels: &HashMap<String, String>,
     props: &ShapeProps,
     outline: &ShapeOutline,
@@ -676,6 +752,7 @@ fn render_shape_paint(
     xfrm: Xfrm,
     page: &mut Page,
 ) -> Result<()> {
+    let theme = source.theme();
     let fill = props
         .fill
         .as_ref()
@@ -684,7 +761,7 @@ fn render_shape_paint(
         if let Fill::Unsupported(error) = fill {
             return Err(OfficeError::unsupported(error.code, error.detail.clone()));
         }
-        if let Some(slot) = fill.unresolved_scheme(&rs.theme) {
+        if let Some(slot) = fill.unresolved_scheme(theme) {
             return Err(OfficeError::unsupported(
                 UnsupportedCode::InvalidFill,
                 format!("shape fill references unresolved theme color {slot}"),
@@ -692,7 +769,7 @@ fn render_shape_paint(
         }
     }
     let line = props.line.as_ref();
-    let line_color = line.map(|line| resolve_colorspec(&rs.theme, &line.color));
+    let line_color = line.map(|line| resolve_colorspec(theme, &line.color));
     let mut head_at = None;
     let mut tail_at = None;
     if line.is_some_and(|line| line.head.is_some() || line.tail.is_some()) {
@@ -733,7 +810,7 @@ fn render_shape_paint(
                 item: Item::Path {
                     commands,
                     paint: PathPaint {
-                        fill: Some(shade_color(resolve_colorspec(&rs.theme, color), path.fill)),
+                        fill: Some(shade_color(resolve_colorspec(theme, color), path.fill)),
                         stroke: Some(lines::line_stroke(line, line_color)),
                         fill_rule: FillRule::NonZero,
                     },
@@ -748,7 +825,7 @@ fn render_shape_paint(
                 item: Item::Path {
                     commands: commands.clone(),
                     paint: PathPaint {
-                        fill: Some(shade_color(resolve_colorspec(&rs.theme, color), path.fill)),
+                        fill: Some(shade_color(resolve_colorspec(theme, color), path.fill)),
                         stroke: None,
                         fill_rule: FillRule::NonZero,
                     },
@@ -757,8 +834,7 @@ fn render_shape_paint(
             Some(fill) => {
                 let mut clipped = Page::default();
                 render_fill_shaded(
-                    doc,
-                    rs,
+                    source,
                     rels,
                     fill,
                     path.fill,
@@ -1119,7 +1195,8 @@ fn shape_matrix(x: f64, y: f64, xfrm: Xfrm) -> [f64; 6] {
     )
 }
 
-fn group_matrix(
+/// A group's child-space mapping and own rotation, offset by `offset`.
+pub(crate) fn group_matrix(
     xfrm: Option<Xfrm>,
     child_space: Option<(Xfrm, Xfrm)>,
     offset: (f64, f64),
@@ -1161,7 +1238,15 @@ fn group_matrix(
     compose(own, base)
 }
 
-fn around_center(cx: f64, cy: f64, rotation: f64, flip_h: bool, flip_v: bool) -> [f64; 6] {
+/// The rotation and flips of a box about its centre `(cx, cy)`, clockwise
+/// in degrees.
+pub(crate) fn around_center(
+    cx: f64,
+    cy: f64,
+    rotation: f64,
+    flip_h: bool,
+    flip_v: bool,
+) -> [f64; 6] {
     let radians = rotation.to_radians();
     let (sin, cos) = radians.sin_cos();
     let sx = if flip_h { -1.0 } else { 1.0 };
@@ -1173,7 +1258,8 @@ fn around_center(cx: f64, cy: f64, rotation: f64, flip_h: bool, flip_v: bool) ->
     [a, b, c, d, cx - a * cx - c * cy, cy - b * cx - d * cy]
 }
 
-fn compose(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
+/// `left · right`: applies `right`, then `left`.
+pub(crate) fn compose(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
     let [a1, b1, c1, d1, e1, f1] = left;
     let [a2, b2, c2, d2, e2, f2] = right;
     [
@@ -1186,7 +1272,7 @@ fn compose(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
     ]
 }
 
-fn is_identity(matrix: [f64; 6]) -> bool {
+pub(crate) fn is_identity(matrix: [f64; 6]) -> bool {
     let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     matrix
         .iter()

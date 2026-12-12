@@ -141,6 +141,10 @@ name = "public_compat_test"
 path = "../tests/office-core/public_compat_test.rs"
 
 [[test]]
+name = "smartart_test"
+path = "../tests/office-core/smartart_test.rs"
+
+[[test]]
 name = "wml_test"
 path = "../tests/office-core/wml_test.rs"
 

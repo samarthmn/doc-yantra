@@ -466,22 +466,15 @@ impl PptxDoc {
         })
     }
 
-    /// Resolves a SmartArt data relationship to its pre-rendered fallback.
+    /// Resolves a SmartArt frame's data relationship (against the slide's
+    /// `rels`) to Office's saved drawing, or the typed reason it has none
+    /// (see [`DiagramStore::resolve`]).
     pub fn diagram(
         &self,
         rels: &HashMap<String, String>,
         rel_id: &str,
-    ) -> Option<&DiagramFallback> {
-        self.diagrams.drawing(rels, rel_id)
-    }
-
-    /// Returns a typed reason when SmartArt has no usable drawing fallback.
-    pub fn diagram_error(
-        &self,
-        rels: &HashMap<String, String>,
-        rel_id: &str,
-    ) -> Option<(UnsupportedCode, String)> {
-        self.diagrams.error(rels, rel_id)
+    ) -> std::result::Result<&DiagramFallback, (UnsupportedCode, String)> {
+        self.diagrams.resolve(rels, rel_id)
     }
 
     /// Returns a typed reason when an OLE preview is absent or vector-only.

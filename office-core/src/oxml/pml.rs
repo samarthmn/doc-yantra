@@ -667,6 +667,9 @@ pub struct TextRun {
     pub color: Option<ColorSpec>,
     /// Hyperlink relationship id.
     pub hlink: Option<String>,
+    /// The smallest size, in points, the run is kerned at (`a:rPr@kern`,
+    /// read in SmartArt drawings); `None` kerns at every size.
+    pub kern_min_pt: Option<f64>,
     /// Visible run properties recognized but not renderable.
     pub unsupported: Vec<String>,
 }
@@ -694,6 +697,12 @@ pub struct TextParagraph {
     pub bullet_char: Option<String>,
     /// Automatic numbering `(format, start)` from `a:buAutoNum`.
     pub bullet_auto_num: Option<(String, u32)>,
+    /// Line spacing (`a:pPr/a:lnSpc`, read in SmartArt drawings): a fraction
+    /// of the natural line box, or an exact line pitch in points.
+    pub line_spacing: Option<TextSpacing>,
+    /// The size, in points, of an empty paragraph's line (`a:endParaRPr@sz`,
+    /// read in SmartArt drawings).
+    pub end_size_pt: Option<f64>,
     /// Runs.
     pub runs: Vec<TextRun>,
     /// Visible paragraph constructs recognized but not renderable.
@@ -1059,9 +1068,7 @@ fn parse_ph(ph: Node) -> Placeholder {
 /// `p:spPr`, `p:style`, name and shape hyperlink.
 fn parse_drawing_props(node: Node) -> ShapeProps {
     let style = child(node, P, "style").map(parse_shape_style);
-    let mut props = child(node, P, "spPr")
-        .map(|sp_pr| parse_sp_pr(sp_pr, SpPrMode::Shape))
-        .unwrap_or_default();
+    let mut props = child(node, P, "spPr").map(parse_sp_pr).unwrap_or_default();
     // The non-visual properties are `p:nvSpPr`, `p:nvCxnSpPr` or `p:nvPicPr`.
     let c_nv_pr = children(node)
         .find(|nv| {
@@ -1091,17 +1098,9 @@ fn parse_drawing_props(node: Node) -> ShapeProps {
     props
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpPrMode {
-    /// Shapes and pictures: line styles are drawn and soft effects are left
-    /// out with a warning.
-    Shape,
-    /// SmartArt saved drawings keep the pre-DK-20 checks until the SmartArt
-    /// renderer (DK-21) reads their `dsp:style`.
-    SmartArt,
-}
-
-fn parse_sp_pr(node: Node, mode: SpPrMode) -> ShapeProps {
+/// Reads a `p:spPr` or `dsp:spPr`: line styles are drawn and soft effects are
+/// left out with a warning.
+fn parse_sp_pr(node: Node) -> ShapeProps {
     let mut props = ShapeProps::default();
     for c in children(node) {
         match c.tag_name().name() {
@@ -1118,25 +1117,14 @@ fn parse_sp_pr(node: Node, mode: SpPrMode) -> ShapeProps {
                     parse_one_fill(c).unwrap_or_else(Fill::Unsupported)
                 });
             }
-            "ln" if mode == SpPrMode::SmartArt => {
-                props.line = parse_line(c);
-                if props.line.is_none() && child(c, A, "noFill").is_none() {
-                    props.unsupported.push("a:ln without solidFill".to_string());
-                }
-                if line_has_unsupported_style(c) {
-                    props
-                        .unsupported
-                        .push("a:ln dash/compound/join".to_string());
-                }
-            }
             "ln" => props.line_props = Some(parse_line_props(c)),
-            "effectLst" if mode == SpPrMode::Shape => {
+            "effectLst" => {
                 props.effects_explicit = true;
                 let (effects, unsupported) = parse_effect_list(c);
                 props.effects = effects;
                 props.unsupported.extend(unsupported);
             }
-            "effectLst" | "effectDag" | "scene3d" | "sp3d" | "grpFill" => {
+            "effectDag" | "scene3d" | "sp3d" | "grpFill" => {
                 if c.tag_name().name() == "effectDag" {
                     props.effects_explicit = true;
                 }
@@ -1684,21 +1672,25 @@ fn parse_fill_color(
         ));
     };
     for transform in children(color) {
-        if !matches!(
-            transform.tag_name().name(),
-            "tint" | "shade" | "lumMod" | "lumOff" | "satMod" | "alpha"
-        ) {
-            return Err(FillUnsupported::new(
-                code,
-                format!(
-                    "{context} has unsupported color transform a:{}",
-                    transform.tag_name().name()
-                ),
-            ));
-        }
+        // The offsets Office writes on SmartArt colours may be negative; a
+        // hue offset is an angle in 60000ths of a degree.
+        let range = match transform.tag_name().name() {
+            "tint" | "shade" | "lumMod" | "satMod" | "alpha" => 0.0..=100_000.0,
+            "lumOff" | "satOff" | "alphaOff" => -100_000.0..=100_000.0,
+            "hueOff" => -21_600_000.0..=21_600_000.0,
+            _ => {
+                return Err(FillUnsupported::new(
+                    code,
+                    format!(
+                        "{context} has unsupported color transform a:{}",
+                        transform.tag_name().name()
+                    ),
+                ));
+            }
+        };
         let valid = attr(transform, A, "val")
             .and_then(|value| value.parse::<f64>().ok())
-            .is_some_and(|value| value.is_finite() && (0.0..=100_000.0).contains(&value));
+            .is_some_and(|value| value.is_finite() && range.contains(&value));
         if !valid {
             return Err(FillUnsupported::new(
                 code,
@@ -1846,7 +1838,23 @@ pub(crate) fn supports_pattern(preset: &str) -> bool {
     )
 }
 
+/// Where a text body is read from. SmartArt saved drawings carry markup that
+/// Office writes on every paragraph and run of their text (`a:lnSpc`,
+/// `@kern`, `@defTabSz`, `a:endParaRPr`, `@spcCol` on one column); it is read
+/// and drawn there, while slide text keeps refusing it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextSource {
+    /// Slide, layout, master and table text.
+    Slide,
+    /// The text of a `dsp:sp` in a SmartArt saved drawing.
+    SmartArt,
+}
+
 fn parse_txbody(node: Node) -> TextBody {
+    parse_txbody_from(node, TextSource::Slide)
+}
+
+fn parse_txbody_from(node: Node, source: TextSource) -> TextBody {
     // Defaults: 91440 EMU (7.2pt) l/r, 45720 EMU (3.6pt) t/b insets.
     let mut body = TextBody {
         inset_lr: (7.2, 7.2),
@@ -1863,6 +1871,8 @@ fn parse_txbody(node: Node) -> TextBody {
                         body.unsupported.push(format!("a:bodyPr@anchor={anchor}"));
                     }
                 }
+                // Column spacing only matters between columns.
+                let one_column = matches!(attr(c, A, "numCol"), None | Some("1"));
                 for attribute in ["vert", "rot", "numCol", "spcCol", "wrap"] {
                     if let Some(value) = attr(c, A, attribute) {
                         let neutral = matches!(
@@ -1872,7 +1882,10 @@ fn parse_txbody(node: Node) -> TextBody {
                                 | ("numCol", "1")
                                 | ("spcCol", "0")
                                 | ("wrap", "square")
-                        );
+                        ) || (source == TextSource::SmartArt
+                            && attribute == "spcCol"
+                            && one_column
+                            && parse_i64(Some(value)).is_some_and(|spacing| spacing >= 0));
                         if !neutral {
                             body.unsupported
                                 .push(format!("a:bodyPr@{attribute}={value}"));
@@ -1940,7 +1953,7 @@ fn parse_txbody(node: Node) -> TextBody {
                     }
                 }
             }
-            "p" => body.paragraphs.push(parse_text_paragraph(c)),
+            "p" => body.paragraphs.push(parse_text_paragraph(c, source)),
             "lstStyle" => {
                 let (levels, unsupported) = parse_list_style(c);
                 body.list_style = levels;
@@ -2065,8 +2078,12 @@ fn parse_list_default_run(node: Node, run: &mut TextRun) {
     run.color = child(node, A, "solidFill").and_then(color_from_solid);
 }
 
-fn parse_text_paragraph(node: Node) -> TextParagraph {
+fn parse_text_paragraph(node: Node, source: TextSource) -> TextParagraph {
+    let smartart = source == TextSource::SmartArt;
     let mut para = TextParagraph::default();
+    // A default tab size only changes text that holds a tab.
+    let mut tab_size = false;
+    let mut end_props = None;
     for c in children(node) {
         match c.tag_name().name() {
             "pPr" => {
@@ -2076,7 +2093,11 @@ fn parse_text_paragraph(node: Node) -> TextParagraph {
                 para.mar_l_pt = parse_i64(attr(c, A, "marL")).map(emu_to_pt);
                 para.indent_pt = parse_i64(attr(c, A, "indent")).map(emu_to_pt);
                 if parse_i64(attr(c, A, "defTabSz")).is_some_and(|value| value != 0) {
-                    para.unsupported.push("a:pPr@defTabSz".to_string());
+                    if smartart {
+                        tab_size = true;
+                    } else {
+                        para.unsupported.push("a:pPr@defTabSz".to_string());
+                    }
                 }
                 if attr(c, A, "fontAlgn").is_some() {
                     para.unsupported.push("a:pPr@fontAlgn".to_string());
@@ -2099,20 +2120,24 @@ fn parse_text_paragraph(node: Node) -> TextParagraph {
                             Some(spacing) => para.space_after = Some(spacing),
                             None => para.unsupported.push("a:pPr/a:spcAft".to_string()),
                         },
+                        "lnSpc" if smartart => match parse_line_spacing(b) {
+                            Some(spacing) => para.line_spacing = Some(spacing),
+                            None => para.unsupported.push("a:pPr/a:lnSpc".to_string()),
+                        },
                         "buBlip" => para.unsupported.push("a:buBlip".to_string()),
                         "extLst" => {}
                         other => para.unsupported.push(format!("a:pPr/a:{other}")),
                     }
                 }
             }
-            "r" => para.runs.push(parse_text_run(c)),
+            "r" => para.runs.push(parse_text_run(c, source)),
             "br" => para.runs.push(TextRun {
                 text: "\n".to_string(),
                 ..Default::default()
             }),
             "fld" => {
                 if let Some(t) = child(c, A, "t") {
-                    let mut run = parse_text_run(c);
+                    let mut run = parse_text_run(c, source);
                     run.text = t.text().unwrap_or_default().to_string();
                     para.runs.push(run);
                 } else {
@@ -2120,6 +2145,7 @@ fn parse_text_paragraph(node: Node) -> TextParagraph {
                         .push("a:fld without cached text".to_string());
                 }
             }
+            "endParaRPr" if smartart => end_props = Some(c),
             "endParaRPr" => {
                 if c.attributes().len() > 0 || children(c).next().is_some() {
                     para.unsupported.push("a:endParaRPr".to_string());
@@ -2129,10 +2155,77 @@ fn parse_text_paragraph(node: Node) -> TextParagraph {
             other => para.unsupported.push(format!("a:p/{other}")),
         }
     }
+    if tab_size && para.runs.iter().any(|run| run.text.contains('\t')) {
+        para.unsupported.push("a:pPr@defTabSz".to_string());
+    }
+    if let Some(end_props) = end_props
+        && !read_end_paragraph_props(end_props, &mut para)
+    {
+        para.unsupported.push("a:endParaRPr".to_string());
+    }
     para
 }
 
-fn parse_text_run(node: Node) -> TextRun {
+/// Reads a SmartArt paragraph's `a:lnSpc`: one `a:spcPct` (a fraction of the
+/// natural line box, above zero and at most 132 times) or `a:spcPts` (an
+/// exact pitch, above zero and at most 1584 pt).
+fn parse_line_spacing(node: Node) -> Option<TextSpacing> {
+    match parse_text_spacing(node)? {
+        TextSpacing::Percent(fraction) if fraction > 0.0 && fraction <= 132.0 => {
+            Some(TextSpacing::Percent(fraction))
+        }
+        TextSpacing::Points(points) if points > 0.0 && points <= 1584.0 => {
+            Some(TextSpacing::Points(points))
+        }
+        _ => None,
+    }
+}
+
+/// Reads the end-of-paragraph run properties of SmartArt text, which draw
+/// nothing: proofing and kerning attributes, bold, italic, colour and fonts
+/// are allowed, and a size is the line size of an empty paragraph. A size on
+/// a paragraph with text is allowed only when it cannot make the last line
+/// taller (it is at most every run's own size). Returns whether everything
+/// was understood.
+fn read_end_paragraph_props(node: Node, para: &mut TextParagraph) -> bool {
+    let mut understood = true;
+    for attribute in node.attributes() {
+        if attribute.namespace().is_some() {
+            understood = false;
+            continue;
+        }
+        match attribute.name() {
+            "lang" | "altLang" | "dirty" | "err" | "noProof" | "smtClean" | "smtId" | "bmk"
+            | "kern" | "b" | "i" => {}
+            "sz" => {
+                let size = parse_f64(Some(attribute.value()))
+                    .filter(|size| size.is_finite() && (100.0..=400_000.0).contains(size))
+                    .map(|size| size / 100.0);
+                match size {
+                    Some(size) if para.runs.is_empty() => para.end_size_pt = Some(size),
+                    Some(size)
+                        if para
+                            .runs
+                            .iter()
+                            .all(|run| run.size_pt.is_some_and(|own| size <= own)) => {}
+                    _ => understood = false,
+                }
+            }
+            _ => understood = false,
+        }
+    }
+    for property in children(node) {
+        if !matches!(
+            property.tag_name().name(),
+            "solidFill" | "latin" | "ea" | "cs" | "extLst"
+        ) {
+            understood = false;
+        }
+    }
+    understood
+}
+
+fn parse_text_run(node: Node, source: TextSource) -> TextRun {
     let mut run = TextRun::default();
     if let Some(t) = child(node, A, "t") {
         run.text = t.text().unwrap_or_default().to_string();
@@ -2157,7 +2250,18 @@ fn parse_text_run(node: Node) -> TextRun {
         if let Some(hl) = child(rpr, A, "hlinkClick") {
             run.hlink = attr(hl, R, "id").map(str::to_string);
         }
+        // SmartArt text names the smallest kerned size (`kern="1200"`: 12 pt).
+        let kern_read = source == TextSource::SmartArt;
+        if kern_read && let Some(kern) = attr(rpr, A, "kern") {
+            match parse_i64(Some(kern)).filter(|kern| (0..=400_000).contains(kern)) {
+                Some(kern) => run.kern_min_pt = Some(kern as f64 / 100.0),
+                None => run.unsupported.push("a:rPr@kern".to_string()),
+            }
+        }
         for visible in ["strike", "highlight", "spc", "baseline", "cap", "kern"] {
+            if visible == "kern" && kern_read {
+                continue;
+            }
             if attr(rpr, A, visible).is_some() || child(rpr, A, visible).is_some() {
                 run.unsupported.push(format!("a:rPr@{visible}"));
             }
@@ -2288,8 +2392,39 @@ fn parse_graphic_frame(node: Node) -> ShapeElem {
     }
 }
 
-/// Parses the pre-rendered `dsp:drawing` fallback carried by SmartArt.
-pub fn parse_diagram_drawing(xml: &str) -> Result<Vec<ShapeElem>> {
+/// One element of a SmartArt saved drawing (`dsp:spTree`), in paint order.
+#[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "shapes are nearly every element of a saved drawing; boxing them saves nothing"
+)]
+pub enum DiagramElem {
+    /// A `dsp:sp`: a shape with its `dsp:style` references, text and text box.
+    Shape {
+        /// Visual properties, with the `dsp:style` references in `style`.
+        props: ShapeProps,
+        /// Text body (`dsp:txBody`).
+        text: Option<TextBody>,
+        /// Where the text is laid out (`dsp:txXfrm`), in the drawing's own
+        /// coordinates (not the shape's); `None` lays it out in the
+        /// geometry's text rectangle.
+        text_xfrm: Option<Xfrm>,
+    },
+    /// A `dsp:grpSp`: children with a composed transform.
+    Group {
+        /// Group transform.
+        xfrm: Option<Xfrm>,
+        /// Child-space offset/extent for composition.
+        child_space: Option<(Xfrm, Xfrm)>,
+        /// Children.
+        children: Vec<DiagramElem>,
+    },
+}
+
+/// Parses a SmartArt saved drawing part (`diagrams/drawingN.xml`): the
+/// `dsp:sp` and `dsp:grpSp` elements of its `dsp:spTree`. An element outside
+/// that vocabulary refuses with `smart_art`.
+pub fn parse_diagram_drawing(xml: &str) -> Result<Vec<DiagramElem>> {
     let doc = super::parse_xml(xml, "diagram drawing")?;
     let tree = doc
         .descendants()
@@ -2304,12 +2439,7 @@ pub fn parse_diagram_drawing(xml: &str) -> Result<Vec<ShapeElem>> {
                 "diagram drawing has no dsp:spTree",
             )
         })?;
-    let mut shapes = Vec::new();
-    for node in children(tree) {
-        if let Some(shape) = parse_diagram_shape(node, 0)? {
-            shapes.push(shape);
-        }
-    }
+    let shapes = parse_diagram_children(tree, 0)?;
     if shapes.is_empty() {
         return Err(OfficeError::unsupported(
             crate::UnsupportedCode::SmartArt,
@@ -2319,65 +2449,132 @@ pub fn parse_diagram_drawing(xml: &str) -> Result<Vec<ShapeElem>> {
     Ok(shapes)
 }
 
-fn parse_diagram_shape(node: Node, depth: usize) -> Result<Option<ShapeElem>> {
-    if node.tag_name().namespace() != Some(DSP) {
-        return Ok(None);
+fn unknown_diagram_element(node: Node) -> OfficeError {
+    let name = node.tag_name();
+    let prefix = name
+        .namespace()
+        .and_then(|namespace| node.lookup_prefix(namespace))
+        .map(|prefix| format!("{prefix}:"))
+        .unwrap_or_default();
+    OfficeError::unsupported(
+        crate::UnsupportedCode::SmartArt,
+        format!(
+            "SmartArt drawing has an unsupported {prefix}{}",
+            name.name()
+        ),
+    )
+}
+
+/// The shapes of a `dsp:spTree` or `dsp:grpSp`, skipping their own
+/// non-visual and group properties.
+fn parse_diagram_children(node: Node, depth: usize) -> Result<Vec<DiagramElem>> {
+    let mut shapes = Vec::new();
+    for child_node in children(node) {
+        if child_node.tag_name().namespace() != Some(DSP) {
+            return Err(unknown_diagram_element(child_node));
+        }
+        match child_node.tag_name().name() {
+            "sp" | "cxnSp" => shapes.push(parse_diagram_sp(child_node)?),
+            "grpSp" => shapes.push(parse_diagram_group(child_node, depth)?),
+            "nvGrpSpPr" | "grpSpPr" | "extLst" => {}
+            _ => return Err(unknown_diagram_element(child_node)),
+        }
     }
-    Ok(match node.tag_name().name() {
-        "sp" | "cxnSp" => {
-            let props = child_local(node, "spPr")
-                .map(|sp_pr| parse_sp_pr(sp_pr, SpPrMode::SmartArt))
-                .unwrap_or_default();
-            let text = child_local(node, "txBody").map(parse_txbody);
-            Some(ShapeElem::Shape {
-                ph: None,
-                props,
-                text,
-            })
+    Ok(shapes)
+}
+
+fn parse_diagram_group(node: Node, depth: usize) -> Result<DiagramElem> {
+    if depth >= MAX_GROUP_NESTING {
+        return Err(OfficeError::unsupported(
+            crate::UnsupportedCode::DecompressionLimit,
+            format!("SmartArt group nesting exceeds limit {MAX_GROUP_NESTING}"),
+        ));
+    }
+    let group_props = child_local(node, "grpSpPr");
+    let xfrm_node = group_props.and_then(|props| child(props, A, "xfrm"));
+    let xfrm = xfrm_node.map(Xfrm::parse);
+    let child_space = xfrm_node.and_then(|xfrm| {
+        let offset = child(xfrm, A, "chOff").map(|value| Xfrm {
+            x_pt: parse_i64(attr(value, A, "x")).map(emu_to_pt).unwrap_or(0.0),
+            y_pt: parse_i64(attr(value, A, "y")).map(emu_to_pt).unwrap_or(0.0),
+            present: true,
+            ..Xfrm::default()
+        });
+        let extent = child(xfrm, A, "chExt").map(|value| Xfrm {
+            w_pt: parse_i64(attr(value, A, "cx"))
+                .map(emu_to_pt)
+                .unwrap_or(0.0),
+            h_pt: parse_i64(attr(value, A, "cy"))
+                .map(emu_to_pt)
+                .unwrap_or(0.0),
+            present: true,
+            ..Xfrm::default()
+        });
+        offset.zip(extent)
+    });
+    Ok(DiagramElem::Group {
+        xfrm,
+        child_space,
+        children: parse_diagram_children(node, depth + 1)?,
+    })
+}
+
+/// Parses one saved `dsp:sp` the way a slide's `p:sp` is read: `dsp:spPr`
+/// with DK-20's shape properties, `dsp:style` theme references, the name and
+/// shape link of `dsp:cNvPr`, the text body (with SmartArt's own text
+/// markup) and its `dsp:txXfrm` text box.
+fn parse_diagram_sp(node: Node) -> Result<DiagramElem> {
+    let mut props = ShapeProps::default();
+    let mut style = None;
+    let mut text = None;
+    let mut text_xfrm = None;
+    let mut text_warp = None;
+    let mut c_nv_pr = None;
+    for part in children(node) {
+        if part.tag_name().namespace() != Some(DSP) {
+            return Err(unknown_diagram_element(part));
         }
-        "grpSp" => {
-            if depth >= MAX_GROUP_NESTING {
-                return Err(OfficeError::unsupported(
-                    crate::UnsupportedCode::DecompressionLimit,
-                    format!("SmartArt group nesting exceeds limit {MAX_GROUP_NESTING}"),
-                ));
+        match part.tag_name().name() {
+            "nvSpPr" | "nvCxnSpPr" => c_nv_pr = child_local(part, "cNvPr"),
+            "spPr" => props = parse_sp_pr(part),
+            "style" => style = Some(parse_shape_style(part)),
+            "txBody" => {
+                text_warp = child(part, A, "bodyPr")
+                    .and_then(|body_pr| child(body_pr, A, "prstTxWarp"))
+                    .and_then(|warp| attr(warp, A, "prst"))
+                    .map(str::to_string);
+                text = Some(parse_txbody_from(part, TextSource::SmartArt));
             }
-            let group_props = child_local(node, "grpSpPr");
-            let xfrm_node = group_props.and_then(|props| child(props, A, "xfrm"));
-            let xfrm = xfrm_node.map(Xfrm::parse);
-            let child_space = xfrm_node.and_then(|xfrm| {
-                let offset = child(xfrm, A, "chOff").map(|value| Xfrm {
-                    x_pt: parse_i64(attr(value, A, "x")).map(emu_to_pt).unwrap_or(0.0),
-                    y_pt: parse_i64(attr(value, A, "y")).map(emu_to_pt).unwrap_or(0.0),
-                    present: true,
-                    ..Xfrm::default()
-                });
-                let extent = child(xfrm, A, "chExt").map(|value| Xfrm {
-                    w_pt: parse_i64(attr(value, A, "cx"))
-                        .map(emu_to_pt)
-                        .unwrap_or(0.0),
-                    h_pt: parse_i64(attr(value, A, "cy"))
-                        .map(emu_to_pt)
-                        .unwrap_or(0.0),
-                    present: true,
-                    ..Xfrm::default()
-                });
-                offset.zip(extent)
-            });
-            let mut children_out = Vec::new();
-            for child_node in children(node) {
-                if let Some(child_shape) = parse_diagram_shape(child_node, depth + 1)? {
-                    children_out.push(child_shape);
-                }
-            }
-            Some(ShapeElem::Group {
-                xfrm,
-                child_space,
-                children: children_out,
-            })
+            "txXfrm" => text_xfrm = Some(Xfrm::parse(part)),
+            "extLst" => {}
+            _ => return Err(unknown_diagram_element(part)),
         }
-        "nvGrpSpPr" | "grpSpPr" => None,
-        other => Some(ShapeElem::Unsupported(format!("smartart:dsp:{other}"))),
+    }
+    if let Some(c_nv_pr) = c_nv_pr {
+        props.name = attr(c_nv_pr, DSP, "name")
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        props.hlink = child(c_nv_pr, A, "hlinkClick")
+            .and_then(|link| attr(link, R, "id"))
+            .map(str::to_string);
+    }
+    // As for `p:sp`: a theme line style can supply what `a:ln` leaves out, so
+    // the line is only resolved here when no `a:lnRef` takes part.
+    let line_style = style
+        .as_ref()
+        .and_then(|style: &ShapeStyle| style.line.as_ref());
+    if line_style.is_none() {
+        match LineProps::resolve(props.line_props.as_ref(), None) {
+            Ok(line) => props.line = line,
+            Err(detail) => props.unsupported.push(detail),
+        }
+    }
+    props.style = style;
+    props.text_warp = text_warp;
+    Ok(DiagramElem::Shape {
+        props,
+        text,
+        text_xfrm,
     })
 }
 

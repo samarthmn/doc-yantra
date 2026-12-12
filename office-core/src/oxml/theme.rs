@@ -291,13 +291,21 @@ pub enum ColorTransform {
     SatMod(f64),
     /// Sets opacity (0.0–1.0).
     Alpha(f64),
+    /// Turns the HSL hue by a number of degrees (`a:hueOff`, which Office
+    /// writes on every SmartArt colour).
+    HueOff(f64),
+    /// Offsets HSL saturation: `S' = S + o` (`a:satOff`).
+    SatOff(f64),
+    /// Offsets opacity: `α' = α + o` (`a:alphaOff`).
+    AlphaOff(f64),
 }
 
 /// Resolves a base color plus its transforms into a concrete [`Rgba`].
 ///
 /// Transforms apply in listed order. `tint`/`shade` operate in sRGB;
-/// `lumMod`/`lumOff`/`satMod` convert to HSL for that one op and back; `alpha`
-/// records opacity. An unresolved scheme color falls back to black.
+/// `lumMod`/`lumOff`/`satMod`/`hueOff`/`satOff` convert to HSL for that one
+/// op and back; `alpha` sets and `alphaOff` offsets opacity. An offset of
+/// zero changes nothing. An unresolved scheme color falls back to black.
 pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Theme) -> Rgba {
     let mut rgb = match base {
         ColorRef::Srgb(c) => c,
@@ -318,14 +326,31 @@ pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Them
                 rgb = hsl_to_rgb(h, s, (l * m).clamp(0.0, 1.0));
             }
             ColorTransform::LumOff(o) => {
-                let (h, s, l) = rgb_to_hsl(rgb);
-                rgb = hsl_to_rgb(h, s, (l + o).clamp(0.0, 1.0));
+                if o != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb(h, s, (l + o).clamp(0.0, 1.0));
+                }
             }
             ColorTransform::SatMod(m) => {
                 let (h, s, l) = rgb_to_hsl(rgb);
                 rgb = hsl_to_rgb(h, (s * m).clamp(0.0, 1.0), l);
             }
             ColorTransform::Alpha(a) => alpha = a.clamp(0.0, 1.0) as f32,
+            ColorTransform::HueOff(degrees) => {
+                if degrees != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb((h + degrees / 360.0).rem_euclid(1.0), s, l);
+                }
+            }
+            ColorTransform::SatOff(o) => {
+                if o != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb(h, (s + o).clamp(0.0, 1.0), l);
+                }
+            }
+            ColorTransform::AlphaOff(o) => {
+                alpha = (f64::from(alpha) + o).clamp(0.0, 1.0) as f32;
+            }
         }
     }
     Rgba {
@@ -336,8 +361,9 @@ pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Them
     }
 }
 
-/// Parses a DrawingML color element (`a:srgbClr`, `a:schemeClr`, `a:sysClr`)
-/// into a base ref and its child transforms. Returns `None` for other elements.
+/// Parses a DrawingML color element (`a:srgbClr`, `a:schemeClr`, `a:sysClr`,
+/// `a:scrgbClr`) into a base ref and its child transforms. Returns `None` for
+/// other elements.
 pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)> {
     let base = match node.tag_name().name() {
         "srgbClr" => ColorRef::Srgb(attr(node, A, "val").and_then(Rgb::from_hex)?),
@@ -347,6 +373,7 @@ pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)
                 .and_then(Rgb::from_hex)
                 .unwrap_or(Rgb::new(0, 0, 0)),
         ),
+        "scrgbClr" => ColorRef::Srgb(scrgb_color(node)?),
         _ => return None,
     };
     let mut transforms = Vec::new();
@@ -359,10 +386,30 @@ pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)
             "lumOff" => transforms.extend(pct("val").map(ColorTransform::LumOff)),
             "satMod" => transforms.extend(pct("val").map(ColorTransform::SatMod)),
             "alpha" => transforms.extend(pct("val").map(ColorTransform::Alpha)),
+            "hueOff" => transforms
+                .extend(parse_f64(attr(c, A, "val")).map(|v| ColorTransform::HueOff(v / 60_000.0))),
+            "satOff" => transforms.extend(pct("val").map(ColorTransform::SatOff)),
+            "alphaOff" => transforms.extend(pct("val").map(ColorTransform::AlphaOff)),
             _ => {}
         }
     }
     Some((base, transforms))
+}
+
+/// An `a:scrgbClr`: linear-light red, green and blue percentages (100000 is
+/// full), gamma-encoded to sRGB.
+fn scrgb_color(node: Node) -> Option<Rgb> {
+    let channel = |name: &str| {
+        let linear = parse_f64(attr(node, A, name)).filter(|value| value.is_finite())? / 100_000.0;
+        let linear = linear.clamp(0.0, 1.0);
+        let encoded = if linear <= 0.003_130_8 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        Some((encoded * 255.0).round().clamp(0.0, 255.0) as u8)
+    };
+    Some(Rgb::new(channel("r")?, channel("g")?, channel("b")?))
 }
 
 fn tint(c: u8, t: f64) -> u8 {
