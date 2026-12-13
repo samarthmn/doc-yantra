@@ -7,4 +7,6 @@ word_version = "Microsoft Word 2021"
 ground_truth_exported_at = "2026-07-09"
 input_sha256 = "7a819e9ecbce1d94e61dfcf7bdb63d77aa88d2a74c131d3280664e4a9f17af41"
 golden_sha256 = "f0b3c9ddc1a4639a74886e791d080f74f9a85a451d71e3a9255bcf8d9a6e5ae9"
+baseline_ssim = 0.9994
+baseline_engine = "0.0.28"
 notes = "Synthetic fixture; ground-truth.pdf metadata records Microsoft Word 2021, exported 2026-07-09."

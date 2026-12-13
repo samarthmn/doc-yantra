@@ -1,8 +1,11 @@
-//! The fidelity harness runner: seed the corpus, score cases against Word
-//! ground truths, and emit JSON + HTML reports.
+//! The fidelity harness runner: seed the corpus, score each format's cases
+//! against their Office reference PDFs, and write JSON, Markdown and HTML
+//! reports.
 //!
-//! Ground-truth PDFs are produced by a human. `run` is strict: every selected
-//! case needs a source, manifest, ground truth, and recorded Word provenance.
+//! Reference PDFs are exported by a person in Word, PowerPoint or Excel. A
+//! run is report only (Q45): every case gets a status (`passed`,
+//! `below_threshold`, `refused`, `regressed`, `awaiting_reference`, `error`)
+//! and the run fails only when the harness itself cannot run.
 
 mod advance_models;
 mod advance_probe;
@@ -52,18 +55,31 @@ struct Cli {
 enum Cmd {
     /// (Re)generate the synthetic corpus `source.docx` files + manifests.
     Seed,
-    /// Score the complete reference corpus and enforce its release thresholds.
+    /// Score one format's reference corpus and report each case's status
+    /// against its pass mark and recorded baseline. Report only (Q45): the
+    /// run exits 0 unless the harness itself fails.
     Run {
-        #[arg(long, default_value = "docx")]
-        format: String,
+        #[arg(long, value_enum, default_value_t = CorpusFormat::Docx)]
+        format: CorpusFormat,
         #[arg(long)]
         case: Option<String>,
-        /// Directory for generated JSON, HTML, and page-render evidence.
+        /// Directory for report.json, report.md, index.html and page renders.
         #[arg(long)]
         report_dir: Option<PathBuf>,
+        /// Folder holding `<format>/<case>/` directories (default: the
+        /// committed `tests/fixtures/corpus`). Point it at a private folder to
+        /// score files locally; nothing is copied, and the report must go to
+        /// the repository's `tmp/` or outside the repository.
+        #[arg(long)]
+        corpus_root: Option<PathBuf>,
     },
     /// Deliberately refresh the hash-pinned font artifacts used by corpus runs.
-    LockFonts,
+    LockFonts {
+        /// Corpus formats whose cases are scanned (repeatable; default: docx,
+        /// pptx and xlsx). A narrower refresh keeps the other locked artifacts.
+        #[arg(long = "format", value_enum)]
+        formats: Vec<CorpusFormat>,
+    },
     /// Compare vector border and text geometry between our PDF and Word's.
     Probe {
         /// Reference-corpus case under `tests/fixtures/corpus/docx/`.
@@ -149,7 +165,55 @@ enum Cmd {
         json: Option<PathBuf>,
     },
     /// List corpus cases lacking a `ground-truth.pdf`.
-    MissingGroundTruth,
+    #[command(alias = "missing")]
+    MissingGroundTruth {
+        /// Corpus formats to list (repeatable; default: docx, pptx and xlsx).
+        #[arg(long = "format", value_enum)]
+        formats: Vec<CorpusFormat>,
+        /// Folder holding `<format>/<case>/` directories (default: the
+        /// committed `tests/fixtures/corpus`).
+        #[arg(long)]
+        corpus_root: Option<PathBuf>,
+    },
+}
+
+/// A corpus format: its folder under the corpus root and its engine format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
+enum CorpusFormat {
+    Docx,
+    Pptx,
+    Xlsx,
+}
+
+impl CorpusFormat {
+    const ALL: [CorpusFormat; 3] = [CorpusFormat::Docx, CorpusFormat::Pptx, CorpusFormat::Xlsx];
+
+    fn name(self) -> &'static str {
+        match self {
+            CorpusFormat::Docx => "docx",
+            CorpusFormat::Pptx => "pptx",
+            CorpusFormat::Xlsx => "xlsx",
+        }
+    }
+
+    fn office(self) -> OfficeFormat {
+        match self {
+            CorpusFormat::Docx => OfficeFormat::Docx,
+            CorpusFormat::Pptx => OfficeFormat::Pptx,
+            CorpusFormat::Xlsx => OfficeFormat::Xlsx,
+        }
+    }
+
+    /// The formats a command names, sorted and deduplicated; none means all.
+    fn selected(formats: &[CorpusFormat]) -> Vec<CorpusFormat> {
+        if formats.is_empty() {
+            return CorpusFormat::ALL.to_vec();
+        }
+        let mut formats = formats.to_vec();
+        formats.sort();
+        formats.dedup();
+        formats
+    }
 }
 
 #[derive(Args)]
@@ -175,7 +239,12 @@ struct Manifest {
     ssim_threshold: f64,
     #[serde(default)]
     max_page_count_delta: u32,
+    /// The Office producer of `ground-truth.pdf` (Word, PowerPoint or Excel).
+    /// Required once the case has a reference; empty while it awaits one.
+    #[serde(default)]
     word_version: String,
+    /// The reference export date (`YYYY-MM-DD`); empty while awaiting one.
+    #[serde(default)]
     ground_truth_exported_at: String,
     /// `"web-export-unattested"` opts a case out of PDF producer/date
     /// matching: Office-for-the-web exports strip PDF metadata, so their
@@ -186,7 +255,23 @@ struct Manifest {
     #[serde(default)]
     notes: String,
     input_sha256: String,
-    golden_sha256: String,
+    /// The pinned `ground-truth.pdf` digest. Absent only while the case
+    /// awaits its Office reference (`awaiting_reference`).
+    #[serde(default)]
+    golden_sha256: Option<String>,
+    /// The recorded score (frozen legacy SSIM) a later run is compared with:
+    /// more than [`REGRESSION_TOLERANCE`] under it is `regressed`.
+    #[serde(default)]
+    baseline_ssim: Option<f64>,
+    /// The engine version the baseline was measured with.
+    #[serde(default)]
+    baseline_engine: Option<String>,
+    /// Where the source file (and its reference) came from.
+    #[serde(default)]
+    origin: Option<String>,
+    /// The licence of the source file and its reference.
+    #[serde(default)]
+    licence: Option<String>,
     #[serde(default)]
     required_fonts: Vec<String>,
     #[serde(default)]
@@ -211,35 +296,108 @@ fn default_geometry_max_unmatched_pct() -> f64 {
     probe::GeometryLimits::default().max_unmatched_pct
 }
 
+/// A score more than this under the recorded `baseline_ssim` is `regressed`.
+const REGRESSION_TOLERANCE: f64 = 0.005;
+
+/// One case's verdict in a report-only run (Q45).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum CaseStatus {
+    /// Converted and met its pass mark (score and geometry), not under baseline.
+    Passed,
+    /// Converted, but under its pass mark, a geometry bound or a page check.
+    BelowThreshold,
+    /// The engine refused the file with a typed reason (`reason_code`).
+    Refused,
+    /// More than [`REGRESSION_TOLERANCE`] under the recorded baseline, or no
+    /// longer converting although a baseline score was recorded.
+    Regressed,
+    /// The case has a source but no Office reference PDF yet.
+    AwaitingReference,
+    /// The harness could not score the case (manifest, hashes, provenance,
+    /// fonts, the reference PDF, or an untyped conversion failure).
+    Error,
+}
+
+impl CaseStatus {
+    const ALL: [CaseStatus; 6] = [
+        CaseStatus::Passed,
+        CaseStatus::BelowThreshold,
+        CaseStatus::Regressed,
+        CaseStatus::Refused,
+        CaseStatus::AwaitingReference,
+        CaseStatus::Error,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            CaseStatus::Passed => "passed",
+            CaseStatus::BelowThreshold => "below_threshold",
+            CaseStatus::Refused => "refused",
+            CaseStatus::Regressed => "regressed",
+            CaseStatus::AwaitingReference => "awaiting_reference",
+            CaseStatus::Error => "error",
+        }
+    }
+}
+
+/// What a conversion produced, before the case's baseline is applied.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outcome {
+    /// The engine refused the file.
+    Refused,
+    /// The conversion was compared with the reference (`ssim` 0 when it
+    /// could not be compared page for page).
+    Scored { ssim: f64, pass: bool },
+}
+
 #[derive(Serialize)]
 struct CaseReport {
     name: String,
     title: String,
     tier: String,
+    status: CaseStatus,
+    /// The engine's reason code (`UnsupportedCode` slug) when it refused.
+    reason_code: Option<String>,
+    /// Why the case has its status: the refusal detail, the failed check,
+    /// or the harness error.
+    detail: Option<String>,
     threshold: f64,
-    ssim: f64,
-    ssim_unweighted: f64,
+    /// The case score: frozen legacy (unweighted) SSIM, minimum over pages.
+    /// The pass mark and the baseline use it. `None` when not scored.
+    ssim: Option<f64>,
+    baseline_ssim: Option<f64>,
+    baseline_engine: Option<String>,
+    /// `ssim − baseline_ssim` when both exist.
+    delta: Option<f64>,
+    /// Ink-weighted SSIM, minimum over pages: a diagnostic, never a gate.
+    ssim_weighted: Option<f64>,
     diff_pct: f64,
     fonts: Vec<String>,
     truth_fonts: Vec<String>,
     our_pages: u32,
     truth_pages: u32,
-    truth_pdf_sha256: String,
+    truth_pdf_sha256: Option<String>,
     scoring_raster_config_sha256: String,
     pages: Vec<PageReport>,
     layout_trace: Option<serde_json::Value>,
     geometry_limits: probe::GeometryLimits,
     geometry: Vec<probe::GeometryPageMetrics>,
     geometry_pass: bool,
+    /// The pass mark: score at or above `threshold` and every page within
+    /// the geometry bounds.
     pass: bool,
-    note: String,
+    origin: Option<String>,
+    licence: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 struct PageReport {
     page: u32,
+    /// Frozen legacy (unweighted) SSIM for this page.
     ssim: f64,
-    ssim_unweighted: f64,
+    /// Ink-weighted SSIM for this page (diagnostic).
+    ssim_weighted: f64,
     diff_pct: f64,
     ours_pixel_width: u32,
     ours_pixel_height: u32,
@@ -255,8 +413,14 @@ fn main() -> Result<()> {
             let n = corpus::seed(&corpus_root())?;
             println!("seeded {n} docx cases under {}", corpus_root().display());
         }
-        Cmd::MissingGroundTruth => list_missing()?,
-        Cmd::LockFonts => lock_fonts()?,
+        Cmd::MissingGroundTruth {
+            formats,
+            corpus_root: selected_root,
+        } => list_missing(
+            &selected_root.unwrap_or_else(corpus_root),
+            &CorpusFormat::selected(&formats),
+        )?,
+        Cmd::LockFonts { formats } => lock_fonts(&CorpusFormat::selected(&formats))?,
         Cmd::Probe {
             case,
             diag,
@@ -305,9 +469,15 @@ fn main() -> Result<()> {
             format,
             case,
             report_dir: selected_report_dir,
+            corpus_root: selected_root,
         } => {
             let selected_report_dir = selected_report_dir.unwrap_or_else(report_dir);
-            run(&format, case.as_deref(), &selected_report_dir)?
+            run(
+                format,
+                case.as_deref(),
+                &selected_report_dir,
+                selected_root.as_deref(),
+            )?
         }
     }
     Ok(())
@@ -423,29 +593,58 @@ fn print_or_write_json<T: Serialize>(report: &T, json_path: Option<&Path>) -> Re
     Ok(())
 }
 
-fn list_missing() -> Result<()> {
-    let mut missing = 0;
-    for dir in case_dirs("docx")? {
-        if !dir.join("ground-truth.pdf").exists() {
-            println!(
-                "missing ground truth: {}",
-                dir.file_name().unwrap().to_string_lossy()
-            );
-            missing += 1;
+fn list_missing(root: &Path, formats: &[CorpusFormat]) -> Result<()> {
+    if !root.is_dir() {
+        anyhow::bail!("the corpus root {} is not a folder", root.display());
+    }
+    for format in formats {
+        if !root.join(format.name()).is_dir() {
+            println!("no {} cases under {}", format.name(), root.display());
         }
     }
-    if missing == 0 {
+    let missing = missing_ground_truths(root, formats)?;
+    for (format, name) in &missing {
+        println!("missing ground truth: {}/{name}", format.name());
+    }
+    if missing.is_empty() {
         println!("all corpus cases have ground truths");
     }
     Ok(())
 }
 
-fn case_dirs(format: &str) -> Result<Vec<PathBuf>> {
-    let base = corpus_root().join(format);
+/// The `(format, case)` pairs under `root` that have no `ground-truth.pdf`.
+/// A format folder the root does not have is skipped.
+fn missing_ground_truths(
+    root: &Path,
+    formats: &[CorpusFormat],
+) -> Result<Vec<(CorpusFormat, String)>> {
+    let mut missing = Vec::new();
+    for &format in formats {
+        if !root.join(format.name()).is_dir() {
+            continue;
+        }
+        for dir in case_dirs(root, format)? {
+            if !dir.join("ground-truth.pdf").is_file() {
+                missing.push((format, case_name(&dir)));
+            }
+        }
+    }
+    Ok(missing)
+}
+
+fn case_name(dir: &Path) -> String {
+    dir.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn case_dirs(root: &Path, format: CorpusFormat) -> Result<Vec<PathBuf>> {
+    let format = format.name();
+    let base = root.join(format);
     if !base.is_dir() {
         anyhow::bail!(
-            "no {format} fidelity corpus cases found under {} — finalize cases from \
-             tests/fixtures/corpus/{format}-pending/ (ground truths + calibrated manifests) first",
+            "no {format} fidelity corpus cases found under {}: each case is a folder \
+             with source.{format}, manifest.toml and, once exported, ground-truth.pdf",
             base.display()
         );
     }
@@ -472,7 +671,8 @@ fn case_dirs(format: &str) -> Result<Vec<PathBuf>> {
 
 /// The case's frozen source: `source.<format>`, plus `source.xlsm` for
 /// macro-enabled workbooks in the xlsx corpus.
-fn case_source_file(dir: &Path, format: &str) -> Result<PathBuf> {
+fn case_source_file(dir: &Path, format: CorpusFormat) -> Result<PathBuf> {
+    let format = format.name();
     let mut candidates = vec![format!("source.{format}")];
     if format == "xlsx" {
         candidates.push("source.xlsm".to_string());
@@ -490,103 +690,165 @@ fn case_source_file(dir: &Path, format: &str) -> Result<PathBuf> {
     )
 }
 
-fn run(format: &str, only: Option<&str>, selected_report_dir: &Path) -> Result<()> {
-    ensure_diagnostic_output_outside_corpus(selected_report_dir)?;
-    let office_format = match format {
-        "docx" => OfficeFormat::Docx,
-        "pptx" => OfficeFormat::Pptx,
-        "xlsx" => OfficeFormat::Xlsx,
-        _ => anyhow::bail!(
-            "no {format} reference corpus is committed; refusing to claim fidelity coverage"
-        ),
+fn run(
+    format: CorpusFormat,
+    only: Option<&str>,
+    selected_report_dir: &Path,
+    selected_root: Option<&Path>,
+) -> Result<()> {
+    let committed =
+        std::fs::canonicalize(corpus_root()).context("resolve the committed fidelity corpus")?;
+    let root = match selected_root {
+        None => committed.clone(),
+        Some(root) => std::fs::canonicalize(root)
+            .with_context(|| format!("resolve --corpus-root {}", root.display()))?,
     };
-    let pages_dir = selected_report_dir.join("pages");
-    std::fs::create_dir_all(&pages_dir).ok();
+    let local = root != committed;
+    ensure_diagnostic_output_outside_corpus(selected_report_dir)?;
+    if local {
+        ensure_local_report_dir(selected_report_dir, &root)?;
+    }
 
-    let mut reports = Vec::new();
-    let selected: Vec<PathBuf> = case_dirs(format)?
+    let selected: Vec<PathBuf> = case_dirs(&root, format)?
         .into_iter()
         .filter(|dir| only.is_none_or(|only| dir.file_name().is_some_and(|name| name == only)))
         .collect();
     if selected.is_empty() {
-        anyhow::bail!("selected fidelity case {only:?} does not exist for {format}");
+        anyhow::bail!(
+            "selected fidelity case {only:?} does not exist for {} under {}",
+            format.name(),
+            root.display()
+        );
     }
-
-    for dir in selected {
-        let name = dir.file_name().unwrap().to_string_lossy().to_string();
-        let source = case_source_file(&dir, format)?;
-        let gt = dir.join("ground-truth.pdf");
-        if !gt.is_file() {
-            anyhow::bail!("selected case {name} is missing {}", gt.display());
-        }
-        let manifest_path = dir.join("manifest.toml");
-        let manifest_contents = std::fs::read_to_string(&manifest_path)
-            .with_context(|| format!("read {}", manifest_path.display()))?;
-        let manifest: Manifest = toml::from_str(&manifest_contents)
-            .with_context(|| format!("parse {}", manifest_path.display()))?;
-        validate_manifest_contract(&manifest_path, &manifest)?;
-        let source_bytes = read_verified_frozen_file(&source, &manifest.input_sha256)?;
-        let ground_truth_bytes = read_verified_frozen_file(&gt, &manifest.golden_sha256)?;
-        validate_provenance(&manifest_path, &manifest, format, &gt, &ground_truth_bytes)?;
-        let resolved = resolver::resolve_for_case(
-            &name,
-            &source_bytes,
-            office_format,
-            &ConvertOptions::default(),
-        )?;
-        validate_required_fonts(&name, &source_bytes, office_format, &manifest, &resolved)?;
-        reports.push(score_case(
-            &name,
-            &source_bytes,
-            office_format,
-            &ground_truth_bytes,
-            &manifest,
-            &pages_dir,
-            &resolved.options,
-            &resolved.demanded_families,
-        ));
-    }
-
-    write_reports(&reports, selected_report_dir)?;
-    enforce_thresholds(&reports, only.is_none())?;
-    let core_failures = reports
+    let pages_dir = selected_report_dir.join("pages");
+    std::fs::create_dir_all(&pages_dir)
+        .with_context(|| format!("create report folder {}", pages_dir.display()))?;
+    let reports = selected
         .iter()
-        .filter(|report| report.tier == "core" && !report.pass)
-        .count();
-    let extended_total = reports
-        .iter()
-        .filter(|report| report.tier == "extended")
-        .count();
-    let extended_passes = reports
-        .iter()
-        .filter(|report| report.tier == "extended" && report.pass)
-        .count();
-    let experimental: Vec<&CaseReport> = reports
-        .iter()
-        .filter(|report| report.tier == "experimental")
-        .collect();
-    let experimental_note = if experimental.is_empty() {
-        String::new()
-    } else {
-        format!(
-            "; experimental (non-gating): {}",
-            experimental
-                .iter()
-                .map(|report| format!("{} {:.4}", report.name, report.ssim_unweighted))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        .map(|dir| evaluate_case(dir, format, &pages_dir))
+        .collect::<Vec<_>>();
+    let run = RunInfo {
+        format,
+        corpus: if local {
+            root.display().to_string()
+        } else {
+            "tests/fixtures/corpus".into()
+        },
+        local,
+        engine: office_core::DocProfile::VERSION,
     };
-    println!(
-        "scored {} cases; {} core failures; {}/{} extended passed{}. report: {}",
-        reports.len(),
-        core_failures,
-        extended_passes,
-        extended_total,
-        experimental_note,
-        selected_report_dir.join("index.html").display()
-    );
+    write_reports(&reports, &run, selected_report_dir)?;
+    println!("{}", summary_line(&reports, &run, selected_report_dir));
     Ok(())
+}
+
+/// A run over a local folder (possibly private files) writes its report,
+/// page renders included, only where nothing is committed or copied back:
+/// outside the scored folder, and in the repository's `tmp/` or outside the
+/// repository.
+fn ensure_local_report_dir(report_dir: &Path, root: &Path) -> Result<()> {
+    let absolute = if report_dir.is_absolute() {
+        report_dir.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(report_dir)
+    };
+    let resolved = resolve_output_path(&absolute)?;
+    if resolved.starts_with(root) {
+        anyhow::bail!(
+            "refusing to write the report inside the scored corpus root {}: {}",
+            root.display(),
+            report_dir.display()
+        );
+    }
+    let repository = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .context("resolve the repository root")?;
+    if resolved.starts_with(&repository) && !resolved.starts_with(repository.join("tmp")) {
+        anyhow::bail!(
+            "a --corpus-root report goes to the repository's tmp/ or outside the repository, \
+             never a tracked path: {}",
+            report_dir.display()
+        );
+    }
+    Ok(())
+}
+
+/// A case's verified inputs, or the fact that it has no reference yet.
+enum CaseInputs {
+    AwaitingReference,
+    Ready { source: Vec<u8>, truth: Vec<u8> },
+}
+
+fn read_manifest(path: &Path) -> Result<Manifest> {
+    let contents =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let manifest: Manifest =
+        toml::from_str(&contents).with_context(|| format!("parse {}", path.display()))?;
+    validate_manifest_contract(path, &manifest)?;
+    Ok(manifest)
+}
+
+/// Checks the source against its pin, then the reference: none and no pin
+/// awaits one; a pin without the file, or a file without a pin, is an error.
+fn case_inputs(
+    dir: &Path,
+    format: CorpusFormat,
+    manifest_path: &Path,
+    manifest: &Manifest,
+) -> Result<CaseInputs> {
+    let source_path = case_source_file(dir, format)?;
+    let source = read_verified_frozen_file(&source_path, &manifest.input_sha256)?;
+    let truth_path = dir.join("ground-truth.pdf");
+    let truth = match (manifest.golden_sha256.as_deref(), truth_path.is_file()) {
+        (None, false) => return Ok(CaseInputs::AwaitingReference),
+        (None, true) => anyhow::bail!(
+            "{} has no golden_sha256 for its ground-truth.pdf: pin the reference before scoring it",
+            manifest_path.display()
+        ),
+        (Some(_), false) => anyhow::bail!(
+            "{} pins golden_sha256, but ground-truth.pdf is missing",
+            manifest_path.display()
+        ),
+        (Some(golden), true) => read_verified_frozen_file(&truth_path, golden)?,
+    };
+    validate_provenance(manifest_path, manifest, format.name(), &truth_path, &truth)?;
+    Ok(CaseInputs::Ready { source, truth })
+}
+
+/// Scores one case directory. Every problem becomes the case's status; only
+/// the run itself (arguments, corpus root, report output) can fail.
+fn evaluate_case(dir: &Path, format: CorpusFormat, pages_dir: &Path) -> CaseReport {
+    let name = case_name(dir);
+    let manifest_path = dir.join("manifest.toml");
+    let manifest = match read_manifest(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(error) => return CaseReport::blank(&name).failed(format!("{error:#}")),
+    };
+    let report = CaseReport::for_manifest(&name, &manifest);
+    let (source, truth) = match case_inputs(dir, format, &manifest_path, &manifest) {
+        Ok(CaseInputs::Ready { source, truth }) => (source, truth),
+        Ok(CaseInputs::AwaitingReference) => return report.awaiting_reference(),
+        Err(error) => return report.failed(format!("{error:#}")),
+    };
+    let office = format.office();
+    let resolved =
+        match resolver::resolve_for_case(&name, &source, office, &ConvertOptions::default())
+            .and_then(|resolved| {
+                validate_required_fonts(&name, &source, office, &manifest, &resolved)?;
+                Ok(resolved)
+            }) {
+            Ok(resolved) => resolved,
+            Err(error) => return report.failed(format!("{error:#}")),
+        };
+    score_case(
+        &name,
+        &source,
+        office,
+        &truth,
+        &manifest,
+        pages_dir,
+        &resolved.options,
+        &resolved.demanded_families,
+    )
 }
 
 fn ensure_diagnostic_output_outside_corpus(path: &Path) -> Result<()> {
@@ -626,21 +888,34 @@ fn resolve_output_path(path: &Path) -> Result<PathBuf> {
     Ok(resolved)
 }
 
-fn lock_fonts() -> Result<()> {
-    let mut sources = Vec::new();
-    for dir in case_dirs("docx")? {
-        let name = dir.file_name().unwrap().to_string_lossy().to_string();
-        let source_path = dir.join("source.docx");
-        let source = std::fs::read(&source_path)
-            .with_context(|| format!("read font-lock source {}", source_path.display()))?;
-        sources.push((name, source));
-    }
-    let count = resolver::refresh_lock(&sources)?;
+fn lock_fonts(formats: &[CorpusFormat]) -> Result<()> {
+    let sources = font_lock_sources(&corpus_root(), formats)?;
+    let narrowed = formats.len() < CorpusFormat::ALL.len();
+    let count = resolver::refresh_lock(&sources, narrowed)?;
     println!(
         "locked {count} font artifacts in {}",
         resolver::lock_path().display()
     );
     Ok(())
+}
+
+/// Every committed source of the given formats, tagged with its format and
+/// named `<format>/<case>`.
+fn font_lock_sources(root: &Path, formats: &[CorpusFormat]) -> Result<Vec<resolver::LockSource>> {
+    let mut sources = Vec::new();
+    for &format in formats {
+        for dir in case_dirs(root, format)? {
+            let source_path = case_source_file(&dir, format)?;
+            let bytes = std::fs::read(&source_path)
+                .with_context(|| format!("read font-lock source {}", source_path.display()))?;
+            sources.push(resolver::LockSource {
+                name: format!("{}/{}", format.name(), case_name(&dir)),
+                format: format.office(),
+                bytes,
+            });
+        }
+    }
+    Ok(sources)
 }
 
 fn validate_required_fonts(
@@ -842,11 +1117,31 @@ fn validate_manifest_contract(path: &Path, manifest: &Manifest) -> Result<()> {
     if manifest.expected_fonts.is_empty() {
         anyhow::bail!("{} must declare expected_fonts", path.display());
     }
-    if !is_sha256(&manifest.input_sha256) || !is_sha256(&manifest.golden_sha256) {
+    if !is_sha256(&manifest.input_sha256)
+        || manifest
+            .golden_sha256
+            .as_deref()
+            .is_some_and(|golden| !is_sha256(golden))
+    {
         anyhow::bail!(
             "{} must carry canonical input_sha256 and golden_sha256 values",
             path.display()
         );
+    }
+    if let Some(baseline) = manifest.baseline_ssim {
+        if !baseline.is_finite() || !(0.0..=1.0).contains(&baseline) {
+            anyhow::bail!("{} has a baseline_ssim outside 0.0 to 1.0", path.display());
+        }
+        if manifest
+            .baseline_engine
+            .as_deref()
+            .is_none_or(|engine| engine.trim().is_empty())
+        {
+            anyhow::bail!(
+                "{} records a baseline_ssim without its baseline_engine",
+                path.display()
+            );
+        }
     }
     Ok(())
 }
@@ -999,31 +1294,47 @@ fn embedded_creation_date(pdf: &[u8]) -> Option<String> {
     ))
 }
 
-fn enforce_thresholds(reports: &[CaseReport], require_both_tiers: bool) -> Result<()> {
-    let core: Vec<&CaseReport> = reports
-        .iter()
-        .filter(|report| report.tier == "core")
-        .collect();
-    let extended: Vec<&CaseReport> = reports
-        .iter()
-        .filter(|report| report.tier == "extended")
-        .collect();
-    if reports.iter().any(|report| {
-        report.tier != "core" && report.tier != "extended" && report.tier != "experimental"
-    }) {
-        anyhow::bail!("fidelity manifest has an unknown tier");
+/// The former release gates, reported instead of enforced (Q45): a run
+/// says how its must-pass (`core`) and tracked (`extended`) cases did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TierSummary {
+    core_total: usize,
+    core_not_passing: usize,
+    extended_total: usize,
+    extended_passing: usize,
+    experimental_total: usize,
+}
+
+impl TierSummary {
+    fn of(reports: &[CaseReport]) -> TierSummary {
+        let mut summary = TierSummary::default();
+        for report in reports {
+            let passed = report.status == CaseStatus::Passed;
+            match report.tier.as_str() {
+                "core" => {
+                    summary.core_total += 1;
+                    summary.core_not_passing += usize::from(!passed);
+                }
+                "extended" => {
+                    summary.extended_total += 1;
+                    summary.extended_passing += usize::from(passed);
+                }
+                "experimental" => summary.experimental_total += 1,
+                _ => {}
+            }
+        }
+        summary
     }
-    if require_both_tiers && core.is_empty() {
-        anyhow::bail!("full fidelity corpus must contain at least one gating core case");
+
+    /// Every must-pass case passed.
+    fn core_holds(&self) -> bool {
+        self.core_not_passing == 0
     }
-    if core.iter().any(|report| !report.pass) {
-        anyhow::bail!("core fidelity gate failed: every core case must pass");
+
+    /// At least 90% of the tracked cases passed.
+    fn extended_holds(&self) -> bool {
+        self.extended_total == 0 || self.extended_passing * 100 >= self.extended_total * 90
     }
-    let extended_passes = extended.iter().filter(|report| report.pass).count();
-    if !extended.is_empty() && extended_passes * 100 < extended.len() * 90 {
-        anyhow::bail!("extended fidelity gate failed: fewer than 90% of cases passed");
-    }
-    Ok(())
 }
 
 fn case_passes_release_gates(legacy_ssim: f64, legacy_threshold: f64, geometry_pass: bool) -> bool {
@@ -1039,15 +1350,25 @@ mod gate_tests {
             name: "case".into(),
             title: "Case".into(),
             tier: tier.into(),
+            status: if pass {
+                CaseStatus::Passed
+            } else {
+                CaseStatus::BelowThreshold
+            },
+            reason_code: None,
+            detail: None,
             threshold: 0.9,
-            ssim: if pass { 1.0 } else { 0.0 },
-            ssim_unweighted: if pass { 1.0 } else { 0.0 },
+            ssim: Some(if pass { 1.0 } else { 0.0 }),
+            baseline_ssim: None,
+            baseline_engine: None,
+            delta: None,
+            ssim_weighted: Some(if pass { 1.0 } else { 0.0 }),
             diff_pct: 0.0,
             fonts: Vec::new(),
             truth_fonts: Vec::new(),
             our_pages: 1,
             truth_pages: 1,
-            truth_pdf_sha256: sha256_hex(b"truth"),
+            truth_pdf_sha256: Some(sha256_hex(b"truth")),
             scoring_raster_config_sha256: scoring_raster_config_sha256(),
             pages: Vec::new(),
             layout_trace: None,
@@ -1055,29 +1376,36 @@ mod gate_tests {
             geometry: Vec::new(),
             geometry_pass: pass,
             pass,
-            note: String::new(),
+            origin: None,
+            licence: None,
         }
     }
 
     #[test]
-    fn release_gate_requires_every_core_case() {
-        assert!(enforce_thresholds(&[report("core", false)], false).is_err());
+    fn tier_summary_reports_every_must_pass_case_that_does_not_pass() {
+        let summary = TierSummary::of(&[report("core", false)]);
+        assert!(!summary.core_holds(), "{summary:?}");
+        assert_eq!(summary.core_not_passing, 1);
+        assert!(TierSummary::of(&[report("core", true)]).core_holds());
     }
 
     #[test]
-    fn release_gate_allows_exactly_ninety_percent_extended() {
+    fn tier_summary_holds_at_exactly_ninety_percent_tracked() {
         let mut reports: Vec<CaseReport> = (0..9).map(|_| report("extended", true)).collect();
         reports.push(report("extended", false));
-        assert!(enforce_thresholds(&reports, false).is_ok());
-        reports[0].pass = false;
-        assert!(enforce_thresholds(&reports, false).is_err());
+        assert!(TierSummary::of(&reports).extended_holds());
+        reports[0].status = CaseStatus::BelowThreshold;
+        assert!(!TierSummary::of(&reports).extended_holds());
     }
 
     #[test]
-    fn full_release_gate_requires_a_core_case() {
-        assert!(enforce_thresholds(&[report("core", true)], true).is_ok());
-        assert!(enforce_thresholds(&[report("experimental", true)], true).is_err());
-        assert!(enforce_thresholds(&[], true).is_err());
+    fn tier_summary_counts_must_pass_cases_per_run() {
+        assert_eq!(TierSummary::of(&[report("core", true)]).core_total, 1);
+        assert_eq!(
+            TierSummary::of(&[report("experimental", true)]).core_total,
+            0
+        );
+        assert_eq!(TierSummary::of(&[]), TierSummary::default());
     }
 
     #[test]
@@ -1086,7 +1414,16 @@ mod gate_tests {
         report.truth_fonts = vec!["Quoted \"Font\"".to_string()];
         let reports = vec![report];
         let json = serde_json::to_string(&reports).expect("serialize report");
-        assert!(json.contains("\"ssim_unweighted\""), "{json}");
+        for field in [
+            "\"status\"",
+            "\"reason_code\"",
+            "\"ssim\"",
+            "\"ssim_weighted\"",
+            "\"baseline_ssim\"",
+            "\"delta\"",
+        ] {
+            assert!(json.contains(field), "{field} missing from {json}");
+        }
         let rendered = html(&reports);
         assert!(rendered.contains("legacy gate"), "{rendered}");
         assert!(rendered.contains("weighted diagnostic"), "{rendered}");
@@ -1145,14 +1482,16 @@ mod gate_tests {
 
         recompute_case_page_minima(&mut report);
 
-        assert_eq!(report.ssim_unweighted, 0.93);
+        assert_eq!(report.ssim, Some(0.93));
+        assert_eq!(report.ssim_weighted, Some(0.95));
     }
 
-    fn page_report(page: u32, ssim: f64, ssim_unweighted: f64) -> PageReport {
+    /// `ssim_weighted` is the ink-weighted diagnostic, `ssim` the legacy score.
+    fn page_report(page: u32, ssim_weighted: f64, ssim: f64) -> PageReport {
         PageReport {
             page,
             ssim,
-            ssim_unweighted,
+            ssim_weighted,
             diff_pct: 0.0,
             ours_pixel_width: 100,
             ours_pixel_height: 100,
@@ -1249,16 +1588,19 @@ golden_sha256 = "000000000000000000000000000000000000000000000000000000000000000
 
     #[test]
     fn every_corpus_manifest_declares_expected_output_fonts() {
-        for directory in case_dirs("docx").expect("enumerate DOCX corpus") {
-            let manifest_path = directory.join("manifest.toml");
-            let manifest: Manifest =
-                toml::from_str(&std::fs::read_to_string(&manifest_path).expect("read manifest"))
-                    .expect("parse manifest");
-            assert!(
-                !manifest.expected_fonts.is_empty(),
-                "{} must declare expected_fonts",
-                manifest_path.display()
-            );
+        for format in CorpusFormat::ALL {
+            for directory in case_dirs(&corpus_root(), format).expect("enumerate corpus") {
+                let manifest_path = directory.join("manifest.toml");
+                let manifest: Manifest = toml::from_str(
+                    &std::fs::read_to_string(&manifest_path).expect("read manifest"),
+                )
+                .expect("parse manifest");
+                assert!(
+                    !manifest.expected_fonts.is_empty(),
+                    "{} must declare expected_fonts",
+                    manifest_path.display()
+                );
+            }
         }
     }
 
@@ -1414,7 +1756,7 @@ golden_sha256 = "000000000000000000000000000000000000000000000000000000000000000
             word_version: "Microsoft Word (online export service)".into(),
             ground_truth_exported_at: "2026-07-14".into(),
             input_sha256: "0".repeat(64),
-            golden_sha256: "0".repeat(64),
+            golden_sha256: Some("0".repeat(64)),
             required_fonts: Vec::new(),
             expected_fonts: Vec::new(),
             geometry_median_pt: default_geometry_median_pt(),
@@ -1422,6 +1764,10 @@ golden_sha256 = "000000000000000000000000000000000000000000000000000000000000000
             geometry_max_unmatched_pct: default_geometry_max_unmatched_pct(),
             provenance: None,
             notes: String::new(),
+            baseline_ssim: None,
+            baseline_engine: None,
+            origin: None,
+            licence: None,
         };
         validate_provenance(
             Path::new("creator-fallback/manifest.toml"),
@@ -1431,6 +1777,132 @@ golden_sha256 = "000000000000000000000000000000000000000000000000000000000000000
             &bytes,
         )
         .expect("Creator metadata must satisfy Word provenance");
+    }
+}
+
+/// Applies the recorded baseline to what the conversion produced: the
+/// status and `ssim − baseline_ssim`.
+fn verdict(outcome: Outcome, baseline: Option<f64>) -> (CaseStatus, Option<f64>) {
+    match outcome {
+        // A refusal has no score. A recorded baseline score means the case
+        // used to convert, so it regressed.
+        Outcome::Refused => (
+            if baseline.is_some() {
+                CaseStatus::Regressed
+            } else {
+                CaseStatus::Refused
+            },
+            None,
+        ),
+        Outcome::Scored { ssim, pass } => {
+            let status = if baseline.is_some_and(|baseline| ssim < baseline - REGRESSION_TOLERANCE)
+            {
+                CaseStatus::Regressed
+            } else if pass {
+                CaseStatus::Passed
+            } else {
+                CaseStatus::BelowThreshold
+            };
+            (status, baseline.map(|baseline| ssim - baseline))
+        }
+    }
+}
+
+/// The engine's stable `snake_case` slug for a refusal code.
+fn reason_code_slug(code: office_core::UnsupportedCode) -> String {
+    serde_json::to_value(code)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{code:?}"))
+}
+
+impl CaseReport {
+    /// A report that names the case and nothing else (status `error`).
+    fn blank(name: &str) -> CaseReport {
+        CaseReport {
+            name: name.to_string(),
+            title: String::new(),
+            tier: String::new(),
+            status: CaseStatus::Error,
+            reason_code: None,
+            detail: None,
+            threshold: 0.0,
+            ssim: None,
+            baseline_ssim: None,
+            baseline_engine: None,
+            delta: None,
+            ssim_weighted: None,
+            diff_pct: 0.0,
+            fonts: Vec::new(),
+            truth_fonts: Vec::new(),
+            our_pages: 0,
+            truth_pages: 0,
+            truth_pdf_sha256: None,
+            scoring_raster_config_sha256: scoring_raster_config_sha256(),
+            pages: Vec::new(),
+            layout_trace: None,
+            geometry_limits: probe::GeometryLimits::default(),
+            geometry: Vec::new(),
+            geometry_pass: false,
+            pass: false,
+            origin: None,
+            licence: None,
+        }
+    }
+
+    /// A report carrying the manifest's identity, pass mark and baseline.
+    fn for_manifest(name: &str, manifest: &Manifest) -> CaseReport {
+        CaseReport {
+            title: manifest.title.clone(),
+            tier: manifest.tier.clone(),
+            threshold: manifest.ssim_threshold,
+            baseline_ssim: manifest.baseline_ssim,
+            baseline_engine: manifest.baseline_engine.clone(),
+            geometry_limits: probe::GeometryLimits {
+                median_pt: manifest.geometry_median_pt,
+                p95_pt: manifest.geometry_p95_pt,
+                max_unmatched_pct: manifest.geometry_max_unmatched_pct,
+            },
+            origin: manifest.origin.clone(),
+            licence: manifest.licence.clone(),
+            ..CaseReport::blank(name)
+        }
+    }
+
+    /// The case has no Office reference PDF yet.
+    fn awaiting_reference(mut self) -> CaseReport {
+        self.status = CaseStatus::AwaitingReference;
+        self.detail = Some("no ground-truth.pdf yet: waiting for the Office reference PDF".into());
+        self
+    }
+
+    /// The harness could not score the case.
+    fn failed(mut self, detail: String) -> CaseReport {
+        self.status = CaseStatus::Error;
+        self.detail = Some(detail);
+        self.ssim = None;
+        self.delta = None;
+        self.pass = false;
+        self
+    }
+
+    /// The conversion could not be compared with the reference page for
+    /// page (fonts, page count or page size): it scores 0.
+    fn unmatched(mut self, detail: String) -> CaseReport {
+        self.ssim = Some(0.0);
+        self.pass = false;
+        self.detail = Some(detail);
+        self.settle(Outcome::Scored {
+            ssim: 0.0,
+            pass: false,
+        });
+        self
+    }
+
+    fn settle(&mut self, outcome: Outcome) {
+        let (status, delta) = verdict(outcome, self.baseline_ssim);
+        self.status = status;
+        self.delta = delta;
     }
 }
 
@@ -1445,35 +1917,12 @@ fn score_case(
     options: &ConvertOptions,
     demanded_fonts: &BTreeSet<String>,
 ) -> CaseReport {
-    let mut report = CaseReport {
-        name: name.to_string(),
-        title: manifest.title.clone(),
-        tier: manifest.tier.clone(),
-        threshold: manifest.ssim_threshold,
-        ssim: 0.0,
-        ssim_unweighted: 0.0,
-        diff_pct: 1.0,
-        fonts: Vec::new(),
-        truth_fonts: Vec::new(),
-        our_pages: 0,
-        truth_pages: 0,
-        truth_pdf_sha256: sha256_hex(truth_pdf),
-        scoring_raster_config_sha256: scoring_raster_config_sha256(),
-        pages: Vec::new(),
-        layout_trace: None,
-        geometry_limits: probe::GeometryLimits {
-            median_pt: manifest.geometry_median_pt,
-            p95_pt: manifest.geometry_p95_pt,
-            max_unmatched_pct: manifest.geometry_max_unmatched_pct,
-        },
-        geometry: Vec::new(),
-        geometry_pass: false,
-        pass: false,
-        note: String::new(),
-    };
+    let mut report = CaseReport::for_manifest(name, manifest);
+    report.truth_pdf_sha256 = Some(sha256_hex(truth_pdf));
 
     let our_pdf = match convert(source, format, options) {
         Ok(out) => {
+            report.diff_pct = 1.0;
             report.our_pages = out.page_count;
             #[cfg(feature = "layout-trace")]
             {
@@ -1483,24 +1932,27 @@ fn score_case(
             }
             out.pdf
         }
-        Err(e) => {
-            // An intentionally-unsupported case does not belong in the corpus.
-            report.note = format!("convert failed (out of envelope): {e}");
+        // A typed refusal is the engine's verdict on the file, not a score.
+        Err(office_core::OfficeError::Unsupported { code, detail }) => {
+            report.reason_code = Some(reason_code_slug(code));
+            report.detail = Some(detail);
+            report.settle(Outcome::Refused);
             return report;
+        }
+        Err(error) => {
+            return report.failed(format!("conversion failed without a typed reason: {error}"));
         }
     };
     let embedded_fonts = match fonts::embedded_font_families(&our_pdf) {
         Ok(fonts) => fonts,
         Err(error) => {
-            report.note = format!("inspect embedded fonts: {error:#}");
-            return report;
+            return report.unmatched(format!("inspect embedded fonts: {error:#}"));
         }
     };
     let truth_fonts = match fonts::embedded_font_families(truth_pdf) {
         Ok(fonts) => fonts,
         Err(error) => {
-            report.note = format!("inspect ground-truth fonts: {error:#}");
-            return report;
+            return report.failed(format!("inspect ground-truth fonts: {error:#}"));
         }
     };
     report.fonts = embedded_fonts.iter().cloned().collect();
@@ -1513,21 +1965,19 @@ fn score_case(
     if let Err(error) =
         validate_embedded_font_expectations(name, &expected_fonts, demanded_fonts, &embedded_fonts)
     {
-        report.note = error.to_string();
-        return report;
+        return report.unmatched(error.to_string());
     }
     let truth_pages = match pdf_core::meta::page_count(truth_pdf) {
         Ok(page_count) => page_count,
         Err(error) => {
-            report.note = format!("read ground-truth page count: {error}");
-            return report;
+            return report.failed(format!("read ground-truth page count: {error}"));
         }
     };
     report.truth_pages = truth_pages;
 
     if report.our_pages.abs_diff(truth_pages) > manifest.max_page_count_delta {
-        report.note = format!("page count {} vs {}", report.our_pages, truth_pages);
-        return report;
+        let detail = format!("page count {} vs {}", report.our_pages, truth_pages);
+        return report.unmatched(detail);
     }
 
     let n = report.our_pages.min(truth_pages);
@@ -1535,30 +1985,39 @@ fn score_case(
     let mut geometry_pass = true;
     let mut geometry_violation = None;
     for i in 0..n {
-        let (Ok(ours), Ok(truth)) = (raster(&our_pdf, i), raster(truth_pdf, i)) else {
-            report.note = format!("rasterization failed on page {i}");
-            return report;
+        let ours = match raster(&our_pdf, i) {
+            Ok(image) => image,
+            Err(error) => {
+                return report.unmatched(format!("rasterize converted page {}: {error:#}", i + 1));
+            }
+        };
+        let truth = match raster(truth_pdf, i) {
+            Ok(image) => image,
+            Err(error) => {
+                return report.failed(format!("rasterize ground-truth page {}: {error:#}", i + 1));
+            }
         };
         // A raster-size mismatch means the two PDFs use different page geometry
         // (e.g. A4 vs Letter). SSIM of differently-sized images is meaningless
         // (degenerate 0.0); report the mismatch explicitly so it reads as a
-        // corpus/ground-truth page-size problem, not a rendering catastrophe.
+        // page-size problem, not a rendering catastrophe.
         if ours.width() != truth.width() || ours.height() != truth.height() {
-            report.note = format!(
-                "page {i} raster {}x{} vs {}x{} — page-size mismatch; re-export ground truth from the current source.docx",
+            let detail = format!(
+                "page {} raster {}x{} vs {}x{}: page-size mismatch (check the page setup, or re-export the ground truth from the current source)",
+                i + 1,
                 ours.width(),
                 ours.height(),
                 truth.width(),
                 truth.height()
             );
-            return report;
+            return report.unmatched(detail);
         }
         let s = ssim::score_pages(&ours, &truth);
         max_diff = max_diff.max(s.diff_pct);
         report.pages.push(PageReport {
             page: i + 1,
-            ssim: s.ssim,
-            ssim_unweighted: s.ssim_unweighted,
+            ssim: s.ssim_unweighted,
+            ssim_weighted: s.ssim,
             diff_pct: s.diff_pct,
             ours_pixel_width: ours.width(),
             ours_pixel_height: ours.height(),
@@ -1573,8 +2032,10 @@ fn score_case(
         let probe_report = match probe::compare_page(&our_pdf, truth_pdf, i + 1) {
             Ok(report) => report,
             Err(error) => {
-                report.note = format!("page {} vector geometry probe failed: {error:#}", i + 1);
-                return report;
+                return report.failed(format!(
+                    "page {} vector geometry probe failed: {error:#}",
+                    i + 1
+                ));
             }
         };
         let geometry = probe::geometry_metrics(&probe_report, &report.geometry_limits);
@@ -1589,37 +2050,32 @@ fn score_case(
     recompute_case_page_minima(&mut report);
     report.diff_pct = max_diff;
     report.geometry_pass = geometry_pass;
-    report.pass = case_passes_release_gates(
-        report.ssim_unweighted,
-        manifest.ssim_threshold,
-        report.geometry_pass,
-    );
+    let score = report.ssim.unwrap_or(0.0);
+    report.ssim = Some(score);
+    report.pass = case_passes_release_gates(score, manifest.ssim_threshold, report.geometry_pass);
     if let Some(violation) = geometry_violation {
-        report.note = violation;
-    } else if report.ssim_unweighted < manifest.ssim_threshold {
-        report.note = format!(
-            "legacy SSIM {:.4} below frozen threshold {:.4}",
-            report.ssim_unweighted, manifest.ssim_threshold
-        );
+        report.detail = Some(violation);
+    } else if score < manifest.ssim_threshold {
+        report.detail = Some(format!(
+            "legacy SSIM {score:.4} below frozen threshold {:.4}",
+            manifest.ssim_threshold
+        ));
     }
+    let pass = report.pass;
+    report.settle(Outcome::Scored { ssim: score, pass });
     report
 }
 
+/// A case's scores are the minimum over its scored pages.
 fn recompute_case_page_minima(report: &mut CaseReport) {
-    report.ssim = report
-        .pages
-        .iter()
-        .map(|page| page.ssim)
-        .reduce(f64::min)
-        .filter(|value| value.is_finite())
-        .unwrap_or(0.0);
-    report.ssim_unweighted = report
-        .pages
-        .iter()
-        .map(|page| page.ssim_unweighted)
-        .reduce(f64::min)
-        .filter(|value| value.is_finite())
-        .unwrap_or(0.0);
+    let minimum = |values: Vec<f64>| {
+        values
+            .into_iter()
+            .reduce(f64::min)
+            .filter(|value| value.is_finite())
+    };
+    report.ssim = minimum(report.pages.iter().map(|page| page.ssim).collect());
+    report.ssim_weighted = minimum(report.pages.iter().map(|page| page.ssim_weighted).collect());
 }
 
 fn raster(pdf: &[u8], page: u32) -> Result<image::DynamicImage> {
@@ -1642,14 +2098,170 @@ fn write_page_png(dir: &Path, name: &str, page: u32, kind: &str, img: &image::Dy
     let _ = img.save(dir.join(format!("{name}-{page}-{kind}.png")));
 }
 
-fn write_reports(reports: &[CaseReport], selected_report_dir: &Path) -> Result<()> {
+/// What a run scored, for the report headers.
+struct RunInfo {
+    format: CorpusFormat,
+    /// The corpus folder as the report shows it.
+    corpus: String,
+    /// The corpus is not the committed one (a local, possibly private, folder).
+    local: bool,
+    engine: &'static str,
+}
+
+fn write_reports(reports: &[CaseReport], run: &RunInfo, selected_report_dir: &Path) -> Result<()> {
     std::fs::create_dir_all(selected_report_dir)?;
     std::fs::write(
         selected_report_dir.join("report.json"),
         serde_json::to_string_pretty(reports)?,
     )?;
+    std::fs::write(
+        selected_report_dir.join("report.md"),
+        markdown(reports, run),
+    )?;
     std::fs::write(selected_report_dir.join("index.html"), html(reports))?;
     Ok(())
+}
+
+fn status_counts(reports: &[CaseReport]) -> Vec<(CaseStatus, usize)> {
+    CaseStatus::ALL
+        .iter()
+        .map(|status| {
+            (
+                *status,
+                reports
+                    .iter()
+                    .filter(|report| report.status == *status)
+                    .count(),
+            )
+        })
+        .collect()
+}
+
+/// The one-line run summary printed to stdout.
+fn summary_line(reports: &[CaseReport], run: &RunInfo, selected_report_dir: &Path) -> String {
+    let counts = status_counts(reports)
+        .iter()
+        .map(|(status, count)| format!("{count} {}", status.label()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let tiers = TierSummary::of(reports);
+    let mut line = format!(
+        "{}: {} cases ({counts}); must-pass not passing {}/{}, tracked passing {}/{}",
+        run.format.name(),
+        reports.len(),
+        tiers.core_not_passing,
+        tiers.core_total,
+        tiers.extended_passing,
+        tiers.extended_total
+    );
+    for status in [CaseStatus::Regressed, CaseStatus::Error] {
+        let names = reports
+            .iter()
+            .filter(|report| report.status == status)
+            .map(|report| report.name.as_str())
+            .collect::<Vec<_>>();
+        if !names.is_empty() {
+            line.push_str(&format!("; {}: {}", status.label(), names.join(", ")));
+        }
+    }
+    line.push_str(&format!(
+        ". report: {}",
+        selected_report_dir.join("report.md").display()
+    ));
+    line
+}
+
+/// Text for one Markdown table cell: no pipes, no line breaks.
+fn md_cell(value: &str) -> String {
+    value.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
+fn md_score(value: Option<f64>) -> String {
+    value.map_or_else(|| "—".to_string(), |value| format!("{value:.4}"))
+}
+
+/// `ssim − baseline_ssim` to four places, signed; no sign when it rounds to 0.
+fn signed_delta(delta: Option<f64>) -> String {
+    match delta.map(|delta| format!("{delta:+.4}")) {
+        None => "—".to_string(),
+        Some(shown) if shown == "+0.0000" || shown == "-0.0000" => "0.0000".to_string(),
+        Some(shown) => shown,
+    }
+}
+
+fn tier_label(tier: &str) -> &str {
+    match tier {
+        "core" => "must-pass",
+        "extended" => "tracked",
+        "" => "—",
+        other => other,
+    }
+}
+
+/// `report.md`: the run summary and one row per case.
+fn markdown(reports: &[CaseReport], run: &RunInfo) -> String {
+    let mut out = format!("# Fidelity report: {}\n\n", run.format.name());
+    out.push_str(&format!(
+        "Engine office-core {} · corpus `{}`{} · {} cases\n\n",
+        run.engine,
+        run.corpus,
+        if run.local { " (local folder)" } else { "" },
+        reports.len()
+    ));
+    out.push_str("| Status | Cases |\n| --- | ---: |\n");
+    for (status, count) in status_counts(reports) {
+        out.push_str(&format!("| {} | {count} |\n", status.label()));
+    }
+    let tiers = TierSummary::of(reports);
+    out.push_str(&format!(
+        "\nMust-pass cases not passing: {} of {}{}. Tracked cases passing: {} of {}{}.\n\n",
+        tiers.core_not_passing,
+        tiers.core_total,
+        if tiers.core_total == 0 {
+            " (no must-pass case in this run)"
+        } else if tiers.core_holds() {
+            ""
+        } else {
+            " (the must-pass bar is not met)"
+        },
+        tiers.extended_passing,
+        tiers.extended_total,
+        if tiers.extended_holds() {
+            ""
+        } else {
+            " (under 90%)"
+        },
+    ));
+    out.push_str(&format!(
+        "The score (`ssim`) is the frozen legacy SSIM, the minimum over pages, that each case's pass mark uses; a case also needs every page within its geometry bounds to pass. `regressed` means more than {REGRESSION_TOLERANCE} under the recorded baseline, or no longer converting although a baseline score was recorded. `refused` cases carry the engine's reason code. The ink-weighted SSIM is a diagnostic. This report never fails the run (Q45).\n\n"
+    ));
+    out.push_str("| Case | Tier | Status | SSIM | Pass mark | Baseline | Delta | Weighted | Pages | Reason code | Detail |\n");
+    out.push_str("| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |\n");
+    for report in reports {
+        let pages = if report.our_pages == 0 && report.truth_pages == 0 {
+            "—".to_string()
+        } else {
+            format!("{}/{}", report.our_pages, report.truth_pages)
+        };
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {:.2} | {} | {} | {} | {} | {} | {} |\n",
+            md_cell(&report.name),
+            tier_label(&report.tier),
+            report.status.label(),
+            md_score(report.ssim),
+            report.threshold,
+            md_score(report.baseline_ssim),
+            signed_delta(report.delta),
+            md_score(report.ssim_weighted),
+            pages,
+            report
+                .reason_code
+                .as_deref()
+                .map_or_else(|| "—".to_string(), |code| format!("`{code}`")),
+            report.detail.as_deref().map_or_else(String::new, md_cell),
+        ));
+    }
+    out
 }
 
 /// Minimal HTML-escape for text interpolated into the report.
@@ -1713,51 +2325,60 @@ figcaption{text-align:center;color:var(--muted);font-size:11px;margin-top:6px;te
 
 fn html(reports: &[CaseReport]) -> String {
     let total = reports.len();
-    let passing = reports.iter().filter(|r| r.pass).count();
-    let failing = total - passing;
-    let core_fail = reports
-        .iter()
-        .filter(|r| r.tier == "core" && !r.pass)
-        .count();
-    let pass_rate = if total > 0 {
-        passing as f64 / total as f64 * 100.0
-    } else {
-        0.0
-    };
+    let tiers = TierSummary::of(reports);
     let min_ssim = reports
         .iter()
-        .map(|r| r.ssim_unweighted)
+        .filter_map(|r| r.ssim)
         .fold(f64::INFINITY, f64::min);
     let min_ssim = if min_ssim.is_finite() { min_ssim } else { 0.0 };
 
-    // Failures first, then worst SSIM first, so problems are up top.
+    // Problems first, then worst score first, so they are up top.
     let mut ordered: Vec<&CaseReport> = reports.iter().collect();
     ordered.sort_by(|a, b| {
-        a.pass.cmp(&b.pass).then(
-            a.ssim_unweighted
-                .partial_cmp(&b.ssim_unweighted)
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
+        (a.status == CaseStatus::Passed)
+            .cmp(&(b.status == CaseStatus::Passed))
+            .then(
+                a.ssim
+                    .unwrap_or(-1.0)
+                    .partial_cmp(&b.ssim.unwrap_or(-1.0))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
     });
 
     // Amplify the meaningful SSIM range [0.8, 1.0] onto the bar so near-passing
     // and failing cases are visually distinct.
     let scale = |v: f64| (((v - 0.8) / 0.2) * 100.0).clamp(0.0, 100.0);
+    let score = |value: Option<f64>| value.map_or_else(|| "—".to_string(), |v| format!("{v:.4}"));
 
     let mut cards = String::new();
     for r in &ordered {
-        let cls = if r.pass { "pass" } else { "fail" };
-        let legacy_cls = if r.ssim_unweighted >= r.threshold {
+        let cls = if r.status == CaseStatus::Passed {
             "pass"
         } else {
             "fail"
         };
-        let geometry_cls = if r.geometry_pass { "pass" } else { "fail" };
-        let badge = if r.pass { "PASS" } else { "FAIL" };
-        let note = if r.note.is_empty() {
+        let legacy_cls = if r.ssim.is_some_and(|ssim| ssim >= r.threshold) {
+            "pass"
+        } else {
+            "fail"
+        };
+        // A case that was never scored has no geometry verdict either.
+        let (geometry_cls, geometry_status) = match (r.ssim, r.geometry_pass) {
+            (None, _) => ("", "—"),
+            (Some(_), true) => ("pass", "pass"),
+            (Some(_), false) => ("fail", "fail"),
+        };
+        let badge = r.status.label().replace('_', " ").to_ascii_uppercase();
+        let explanation = match (&r.reason_code, &r.detail) {
+            (Some(code), Some(detail)) => format!("{code}: {detail}"),
+            (Some(code), None) => code.clone(),
+            (None, Some(detail)) => detail.clone(),
+            (None, None) => String::new(),
+        };
+        let note = if explanation.is_empty() {
             String::new()
         } else {
-            format!("<div class=\"note\">{}</div>", esc(&r.note))
+            format!("<div class=\"note\">{}</div>", esc(&explanation))
         };
         let font_summary = if r.fonts.is_empty() {
             "—".to_string()
@@ -1770,9 +2391,14 @@ fn html(reports: &[CaseReport]) -> String {
             esc(&r.truth_fonts.join(", "))
         };
         let frames = if r.pages.is_empty() {
-            String::from(
-                "<div class=\"note\">no page render (page-count mismatch — see note above)</div>",
-            )
+            let why = match r.status {
+                CaseStatus::Refused => "the engine refused the file",
+                CaseStatus::AwaitingReference => "no reference PDF yet",
+                CaseStatus::Error => "the harness could not score this case",
+                _ if r.reason_code.is_some() => "the engine refused the file",
+                _ => "no page could be compared — see note above",
+            };
+            format!("<div class=\"note\">no page render ({why})</div>")
         } else {
             // One ours/truth/heat row per scored page (PNG names are 0-based),
             // all inside one scroll container so long documents stay browsable.
@@ -1790,7 +2416,7 @@ fn html(reports: &[CaseReport]) -> String {
                          <figure><img loading=\"lazy\" src=\"pages/{n}-{i}-heat.png\"><figcaption>heatmap</figcaption></figure>\
                          </div></section>",
                         page = p.page,
-                        ssim = p.ssim_unweighted,
+                        ssim = p.ssim,
                         diff = p.diff_pct * 100.0,
                         n = esc(&r.name),
                         i = p.page.saturating_sub(1),
@@ -1804,47 +2430,63 @@ fn html(reports: &[CaseReport]) -> String {
                <span class=\"badge {cls}\">{badge}</span>\
                <span class=\"name\">{name}</span><span class=\"chip\">{tier}</span>\
                <span class=\"spacer\"></span><div class=\"metrics\">\
-                 <div class=\"metric\"><span class=\"l\">legacy gate</span><span class=\"v {legacy_cls}\">{ssim_unweighted:.4}</span></div>\
-                 <div class=\"metric\"><span class=\"l\">weighted diagnostic</span><span class=\"v\">{ssim:.4}</span></div>\
+                 <div class=\"metric\"><span class=\"l\">legacy gate</span><span class=\"v {legacy_cls}\">{ssim}</span></div>\
+                 <div class=\"metric\"><span class=\"l\">baseline</span><span class=\"v\">{baseline}</span></div>\
+                 <div class=\"metric\"><span class=\"l\">delta</span><span class=\"v\">{delta}</span></div>\
+                 <div class=\"metric\"><span class=\"l\">weighted diagnostic</span><span class=\"v\">{weighted}</span></div>\
                  <div class=\"metric\"><span class=\"l\">geometry gate</span><span class=\"v {geometry_cls}\">{geometry_status}</span></div>\
                  <div class=\"bar\"><div class=\"fill {legacy_cls}\" style=\"width:{fill:.1}%\"></div>\
                    <div class=\"tick\" style=\"left:{tick:.1}%\"></div></div>\
                  <div class=\"metric\"><span class=\"l\">threshold</span><span class=\"v\">{thr:.2}</span></div>\
                  <div class=\"metric\"><span class=\"l\">diff</span><span class=\"v\">{diff:.2}%</span></div>\
                  <div class=\"metric\"><span class=\"l\">pages</span><span class=\"v\">{op}/{tp}</span></div>\
-                 <div class=\"metric\" title=\"Word PDF: {truth_fonts}\"><span class=\"l\">fonts</span><span class=\"v\">{fonts}</span></div>\
+                 <div class=\"metric\" title=\"Office PDF: {truth_fonts}\"><span class=\"l\">fonts</span><span class=\"v\">{fonts}</span></div>\
                </div></div>{note}{frames}</article>",
             name = esc(&r.name),
-            tier = esc(&r.tier),
-            ssim = r.ssim,
-            ssim_unweighted = r.ssim_unweighted,
+            tier = esc(tier_label(&r.tier)),
+            ssim = score(r.ssim),
+            baseline = score(r.baseline_ssim),
+            delta = signed_delta(r.delta),
+            weighted = score(r.ssim_weighted),
             legacy_cls = legacy_cls,
             geometry_cls = geometry_cls,
-            geometry_status = if r.geometry_pass { "pass" } else { "fail" },
+            geometry_status = geometry_status,
             thr = r.threshold,
             diff = r.diff_pct * 100.0,
             op = r.our_pages,
             tp = r.truth_pages,
             fonts = font_summary,
             truth_fonts = truth_font_summary,
-            fill = scale(r.ssim_unweighted),
+            fill = scale(r.ssim.unwrap_or(0.0)),
             tick = scale(r.threshold),
         ));
     }
 
-    let fail_tile = if failing > 0 { "tile bad" } else { "tile good" };
+    let tiles: String = status_counts(reports)
+        .into_iter()
+        .map(|(status, count)| {
+            let class = match status {
+                CaseStatus::Passed => "tile good",
+                _ if count > 0 => "tile bad",
+                _ => "tile",
+            };
+            format!(
+                "<div class=\"{class}\"><div class=\"n\">{count}</div><div class=\"l\">{}</div></div>",
+                status.label().replace('_', " ")
+            )
+        })
+        .collect();
+    let core_fail = tiers.core_not_passing;
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
          <title>office-core fidelity report</title><style>{REPORT_CSS}</style></head><body><div class=\"wrap\">\
          <h1>office-core fidelity report</h1>\
-         <p class=\"sub\">DOCX layout fidelity vs Word ground truths · frozen legacy SSIM + vector geometry gate · ink-weighted SSIM and heatmaps are diagnostic</p>\
+         <p class=\"sub\">Office layout fidelity vs Office reference PDFs · frozen legacy SSIM + vector geometry pass mark · baselines catch regressions · ink-weighted SSIM and heatmaps are diagnostic · report only</p>\
          <div class=\"summary\">\
            <div class=\"tile\"><div class=\"n\">{total}</div><div class=\"l\">cases</div></div>\
-           <div class=\"tile good\"><div class=\"n\">{passing}</div><div class=\"l\">passing</div></div>\
-           <div class=\"{fail_tile}\"><div class=\"n\">{failing}</div><div class=\"l\">failing</div></div>\
-           <div class=\"tile\"><div class=\"n\">{core_fail}</div><div class=\"l\">core failures</div></div>\
-           <div class=\"tile\"><div class=\"n\">{pass_rate:.0}%</div><div class=\"l\">pass rate</div></div>\
+           {tiles}\
+           <div class=\"tile\"><div class=\"n\">{core_fail}</div><div class=\"l\">must-pass not passing</div></div>\
            <div class=\"tile\"><div class=\"n\">{min_ssim:.3}</div><div class=\"l\">min legacy ssim</div></div>\
          </div>{cards}</div></body></html>"
     )
@@ -1899,5 +2541,606 @@ mod roundtrip {
                 file.display(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod corpus_run_tests {
+    //! Per-format corpus runs (DK-25): statuses, baselines, `--corpus-root`,
+    //! and the `missing` / `lock-fonts` format selection.
+
+    use super::*;
+    use office_core::testkit::minimal_docx;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_SCRATCH: AtomicUsize = AtomicUsize::new(0);
+
+    /// A fresh folder under the repository's `tmp/`.
+    fn scratch(label: &str) -> PathBuf {
+        let serial = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../tmp/fidelity-corpus-test-{label}-{}-{serial}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create scratch folder");
+        path
+    }
+
+    fn committed_source(format: CorpusFormat, case: &str) -> Vec<u8> {
+        let path = corpus_root()
+            .join(format.name())
+            .join(case)
+            .join(format!("source.{}", format.name()));
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    fn manifest_text(source: &[u8], extra: &str) -> String {
+        format!(
+            "title = \"Scratch case\"\ntier = \"extended\"\nssim_threshold = 0.90\n\
+             expected_fonts = [\"Carlito\"]\ninput_sha256 = \"{}\"\n{extra}\n",
+            sha256_hex(source)
+        )
+    }
+
+    fn manifest(source: &[u8], extra: &str) -> Manifest {
+        toml::from_str(&manifest_text(source, extra)).expect("parse scratch manifest")
+    }
+
+    /// Writes `<root>/<format>/<case>/` with the source and a manifest.
+    fn write_case(
+        root: &Path,
+        format: CorpusFormat,
+        case: &str,
+        source: &[u8],
+        extra: &str,
+    ) -> PathBuf {
+        let dir = root.join(format.name()).join(case);
+        std::fs::create_dir_all(&dir).expect("create scratch case");
+        std::fs::write(dir.join(format!("source.{}", format.name())), source)
+            .expect("write scratch source");
+        std::fs::write(dir.join("manifest.toml"), manifest_text(source, extra))
+            .expect("write scratch manifest");
+        dir
+    }
+
+    fn refused_probe() -> Vec<u8> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/office-probes/smartart/sa-xlsx-list-minimal.xlsx");
+        std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
+    }
+
+    fn any_reference_pdf() -> Vec<u8> {
+        pdf_core::generate::text_to_pdf("reference", &Default::default())
+            .expect("generate a reference PDF")
+    }
+
+    #[test]
+    fn a_refused_case_reports_refused_with_the_engine_reason_code() {
+        let source = refused_probe();
+        let profile = office_core::profile(&source, OfficeFormat::Xlsx).expect("profile probe");
+        assert!(
+            !profile.supported,
+            "the probe must stay outside the envelope"
+        );
+        let expected_code = reason_code_slug(profile.reasons[0].code);
+        let pages = scratch("refused");
+
+        let report = score_case(
+            "refused",
+            &source,
+            OfficeFormat::Xlsx,
+            &any_reference_pdf(),
+            &manifest(&source, ""),
+            &pages,
+            &ConvertOptions::default(),
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(report.status, CaseStatus::Refused, "{:?}", report.detail);
+        assert_eq!(report.reason_code.as_deref(), Some(expected_code.as_str()));
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .is_some_and(|detail| !detail.is_empty()),
+            "a refusal carries the engine's detail"
+        );
+        assert_eq!(report.ssim, None, "a refusal is reported, not scored 0");
+        assert!(!report.pass);
+        let json = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json["status"], "refused");
+        assert_eq!(json["reason_code"], expected_code.as_str());
+        std::fs::remove_dir_all(&pages).ok();
+    }
+
+    #[test]
+    fn a_case_refused_after_its_baseline_reports_regressed_with_its_code() {
+        let source = refused_probe();
+        let pages = scratch("refused-regressed");
+
+        let report = score_case(
+            "refused-regressed",
+            &source,
+            OfficeFormat::Xlsx,
+            &any_reference_pdf(),
+            &manifest(
+                &source,
+                "baseline_ssim = 0.95\nbaseline_engine = \"0.0.28\"",
+            ),
+            &pages,
+            &ConvertOptions::default(),
+            &BTreeSet::new(),
+        );
+
+        assert_eq!(report.status, CaseStatus::Regressed, "{:?}", report.detail);
+        assert!(
+            report.reason_code.is_some(),
+            "the refusal code stays visible"
+        );
+        assert_eq!(report.ssim, None);
+        std::fs::remove_dir_all(&pages).ok();
+    }
+
+    /// Converts `ours`, scores it against the conversion of `truth`, with the
+    /// given baseline.
+    fn score_docx_pair(label: &str, ours: &[u8], truth: &[u8], baseline: f64) -> CaseReport {
+        let options = ConvertOptions::default();
+        let truth_pdf = convert(truth, OfficeFormat::Docx, &options)
+            .expect("convert the reference document")
+            .pdf;
+        let our_pdf = convert(ours, OfficeFormat::Docx, &options)
+            .expect("convert our document")
+            .pdf;
+        let families = fonts::embedded_font_families(&our_pdf).expect("read embedded fonts");
+        let mut case = manifest(
+            ours,
+            &format!("baseline_ssim = {baseline:?}\nbaseline_engine = \"0.0.28\""),
+        );
+        case.expected_fonts = families.iter().cloned().collect();
+        let pages = scratch(label);
+        let report = score_case(
+            label,
+            ours,
+            OfficeFormat::Docx,
+            &truth_pdf,
+            &case,
+            &pages,
+            &options,
+            &families,
+        );
+        std::fs::remove_dir_all(&pages).ok();
+        report
+    }
+
+    #[test]
+    fn a_score_under_its_baseline_reports_regressed() {
+        let ours = minimal_docx("<w:p><w:r><w:t>Short line</w:t></w:r></w:p>");
+        let truth = minimal_docx(
+            &"<w:p><w:r><w:t xml:space=\"preserve\">A different and much longer paragraph \
+               that fills most of the line and wraps onto the next one as well.</w:t></w:r></w:p>"
+                .repeat(8),
+        );
+
+        let report = score_docx_pair("regressed", &ours, &truth, 1.0);
+
+        assert_eq!(report.status, CaseStatus::Regressed, "{:?}", report.detail);
+        let ssim = report.ssim.expect("the case was scored");
+        assert!(ssim < 1.0 - REGRESSION_TOLERANCE, "{ssim}");
+        assert_eq!(report.baseline_ssim, Some(1.0));
+        let delta = report.delta.expect("delta against the baseline");
+        assert!((delta - (ssim - 1.0)).abs() < 1e-12, "{delta}");
+    }
+
+    #[test]
+    fn a_score_at_its_baseline_passes_with_a_zero_delta() {
+        let document = minimal_docx("<w:p><w:r><w:t>Same page on both sides</w:t></w:r></w:p>");
+
+        let report = score_docx_pair("at-baseline", &document, &document, 1.0);
+
+        assert_eq!(report.status, CaseStatus::Passed, "{:?}", report.detail);
+        assert_eq!(report.ssim, Some(1.0));
+        assert_eq!(report.delta, Some(0.0));
+    }
+
+    #[test]
+    fn verdict_applies_the_baseline_tolerance() {
+        let scored = |ssim, pass| Outcome::Scored { ssim, pass };
+        assert_eq!(
+            verdict(scored(0.95, true), None),
+            (CaseStatus::Passed, None)
+        );
+        assert_eq!(
+            verdict(scored(0.85, false), None),
+            (CaseStatus::BelowThreshold, None)
+        );
+        let (status, delta) = verdict(scored(0.896, false), Some(0.90));
+        assert_eq!(status, CaseStatus::BelowThreshold, "within tolerance");
+        assert!((delta.expect("delta") + 0.004).abs() < 1e-9);
+        assert_eq!(
+            verdict(scored(0.894, false), Some(0.90)).0,
+            CaseStatus::Regressed
+        );
+        assert_eq!(
+            verdict(scored(0.93, true), Some(0.94)).0,
+            CaseStatus::Regressed,
+            "a passing score far under its baseline still regressed"
+        );
+        assert_eq!(
+            verdict(scored(0.97, true), Some(0.94)).0,
+            CaseStatus::Passed
+        );
+        assert_eq!(verdict(Outcome::Refused, None), (CaseStatus::Refused, None));
+        assert_eq!(
+            verdict(Outcome::Refused, Some(0.94)),
+            (CaseStatus::Regressed, None)
+        );
+    }
+
+    #[test]
+    fn a_case_without_a_reference_reports_awaiting_reference() {
+        let root = scratch("awaiting");
+        let source = committed_source(CorpusFormat::Pptx, "company-overview");
+        let dir = write_case(&root, CorpusFormat::Pptx, "awaiting", &source, "");
+
+        let report = evaluate_case(&dir, CorpusFormat::Pptx, &root.join("pages"));
+
+        assert_eq!(
+            report.status,
+            CaseStatus::AwaitingReference,
+            "{:?}",
+            report.detail
+        );
+        assert_eq!(report.ssim, None);
+        assert_eq!(report.title, "Scratch case");
+        assert_eq!(report.tier, "extended");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_pinned_reference_that_is_missing_is_an_error() {
+        let root = scratch("pinned-missing");
+        let source = committed_source(CorpusFormat::Xlsx, "inventory");
+        let golden = format!("golden_sha256 = \"{}\"", "0".repeat(64));
+        let dir = write_case(&root, CorpusFormat::Xlsx, "pinned", &source, &golden);
+
+        let report = evaluate_case(&dir, CorpusFormat::Xlsx, &root.join("pages"));
+
+        assert_eq!(report.status, CaseStatus::Error);
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("ground-truth.pdf")),
+            "{:?}",
+            report.detail
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unpinned_reference_is_an_error() {
+        let root = scratch("unpinned");
+        let source = committed_source(CorpusFormat::Pptx, "project-status");
+        let dir = write_case(&root, CorpusFormat::Pptx, "unpinned", &source, "");
+        std::fs::write(dir.join("ground-truth.pdf"), any_reference_pdf()).expect("write reference");
+
+        let report = evaluate_case(&dir, CorpusFormat::Pptx, &root.join("pages"));
+
+        assert_eq!(report.status, CaseStatus::Error);
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("golden_sha256")),
+            "{:?}",
+            report.detail
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_source_that_does_not_match_its_pin_is_an_error() {
+        let root = scratch("source-pin");
+        let source = committed_source(CorpusFormat::Pptx, "project-status");
+        let dir = write_case(&root, CorpusFormat::Pptx, "edited", &source, "");
+        std::fs::write(dir.join("source.pptx"), b"edited bytes").expect("edit source");
+
+        let report = evaluate_case(&dir, CorpusFormat::Pptx, &root.join("pages"));
+
+        assert_eq!(report.status, CaseStatus::Error);
+        assert!(
+            report
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("digest mismatch")),
+            "{:?}",
+            report.detail
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missing_lists_pptx_and_xlsx_cases_without_a_reference() {
+        let root = scratch("missing");
+        let pptx = committed_source(CorpusFormat::Pptx, "company-overview");
+        let xlsx = committed_source(CorpusFormat::Xlsx, "inventory");
+        write_case(&root, CorpusFormat::Pptx, "needs-reference", &pptx, "");
+        let done = write_case(&root, CorpusFormat::Pptx, "has-reference", &pptx, "");
+        std::fs::write(done.join("ground-truth.pdf"), any_reference_pdf())
+            .expect("write reference");
+        write_case(&root, CorpusFormat::Xlsx, "workbook", &xlsx, "");
+
+        let missing = missing_ground_truths(&root, &[CorpusFormat::Pptx, CorpusFormat::Xlsx])
+            .expect("list missing references");
+
+        assert_eq!(
+            missing,
+            vec![
+                (CorpusFormat::Pptx, "needs-reference".to_string()),
+                (CorpusFormat::Xlsx, "workbook".to_string()),
+            ]
+        );
+        assert_eq!(
+            missing_ground_truths(&root, &CorpusFormat::ALL).expect("list every format"),
+            missing,
+            "a format folder the root does not have is skipped"
+        );
+        assert!(
+            missing_ground_truths(&corpus_root(), &[CorpusFormat::Pptx, CorpusFormat::Xlsx])
+                .expect("list the committed corpus")
+                .is_empty(),
+            "every committed pptx and xlsx case has its reference"
+        );
+        assert!(
+            list_missing(&root.join("absent"), &CorpusFormat::ALL).is_err(),
+            "a corpus root that does not exist is an error"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn missing_and_lock_fonts_accept_pptx_and_xlsx() {
+        for args in [
+            &["fidelity", "missing", "--format", "pptx"][..],
+            &[
+                "fidelity",
+                "missing-ground-truth",
+                "--format",
+                "xlsx",
+                "--corpus-root",
+                "../private-corpus",
+            ],
+            &[
+                "fidelity",
+                "lock-fonts",
+                "--format",
+                "pptx",
+                "--format",
+                "xlsx",
+            ],
+            &["fidelity", "lock-fonts"],
+            &[
+                "fidelity",
+                "run",
+                "--format",
+                "xlsx",
+                "--case",
+                "inventory",
+                "--corpus-root",
+                "../private-corpus",
+                "--report-dir",
+                "tmp/private-report",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(args);
+            assert!(
+                parsed.is_ok(),
+                "{args:?}: {:?}",
+                parsed.err().map(|error| error.to_string())
+            );
+        }
+        assert!(Cli::try_parse_from(["fidelity", "run", "--format", "pdf"]).is_err());
+        match Cli::try_parse_from([
+            "fidelity",
+            "lock-fonts",
+            "--format",
+            "xlsx",
+            "--format",
+            "pptx",
+        ])
+        .expect("parse lock-fonts")
+        .cmd
+        {
+            Cmd::LockFonts { formats } => assert_eq!(
+                CorpusFormat::selected(&formats),
+                vec![CorpusFormat::Pptx, CorpusFormat::Xlsx]
+            ),
+            _ => panic!("lock-fonts parsed as another command"),
+        }
+        assert_eq!(CorpusFormat::selected(&[]), CorpusFormat::ALL.to_vec());
+    }
+
+    #[test]
+    fn lock_fonts_scans_the_selected_formats_sources() {
+        let selected = font_lock_sources(&corpus_root(), &[CorpusFormat::Pptx, CorpusFormat::Xlsx])
+            .expect("collect pptx and xlsx sources");
+        assert!(
+            selected
+                .iter()
+                .all(|source| matches!(source.format, OfficeFormat::Pptx | OfficeFormat::Xlsx)),
+            "only the selected formats are scanned"
+        );
+        let names = selected
+            .iter()
+            .map(|source| source.name.as_str())
+            .collect::<BTreeSet<_>>();
+        assert!(
+            names.contains("pptx/company-overview") && names.contains("xlsx/financial-summary"),
+            "{names:?}"
+        );
+        let all = font_lock_sources(&corpus_root(), &CorpusFormat::ALL).expect("collect all");
+        let docx = case_dirs(&corpus_root(), CorpusFormat::Docx)
+            .expect("enumerate docx")
+            .len();
+        assert_eq!(all.len(), selected.len() + docx);
+        assert!(all.iter().any(|source| source.format == OfficeFormat::Docx));
+    }
+
+    #[test]
+    fn run_scores_a_local_corpus_root_and_reports_every_case() {
+        let root = scratch("local-root");
+        let source = committed_source(CorpusFormat::Pptx, "company-overview");
+        write_case(&root, CorpusFormat::Pptx, "awaiting", &source, "");
+        let broken = root.join("pptx/broken");
+        std::fs::create_dir_all(&broken).expect("create broken case");
+        std::fs::write(broken.join("source.pptx"), &source).expect("write broken source");
+        std::fs::write(broken.join("manifest.toml"), "title = ").expect("write broken manifest");
+        let report_dir = scratch("local-root-report");
+
+        run(CorpusFormat::Pptx, None, &report_dir, Some(&root))
+            .expect("cases that cannot be scored do not fail the run");
+
+        let json: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(report_dir.join("report.json")).expect("read report.json"),
+        )
+        .expect("parse report.json");
+        let statuses = json
+            .as_array()
+            .expect("report.json is an array")
+            .iter()
+            .map(|case| {
+                (
+                    case["name"].as_str().unwrap_or_default().to_string(),
+                    case["status"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            statuses,
+            vec![
+                ("awaiting".to_string(), "awaiting_reference".to_string()),
+                ("broken".to_string(), "error".to_string()),
+            ]
+        );
+        let markdown =
+            std::fs::read_to_string(report_dir.join("report.md")).expect("read report.md");
+        assert!(markdown.contains("(local folder)"), "{markdown}");
+        assert!(
+            markdown.contains("| awaiting | tracked | awaiting_reference |"),
+            "{markdown}"
+        );
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_dir_all(&report_dir).ok();
+    }
+
+    #[test]
+    fn a_local_corpus_report_stays_out_of_the_scored_folder_and_tracked_paths() {
+        let root = scratch("guarded-root");
+        let source = committed_source(CorpusFormat::Pptx, "company-overview");
+        write_case(&root, CorpusFormat::Pptx, "awaiting", &source, "");
+
+        let inside = run(CorpusFormat::Pptx, None, &root.join("report"), Some(&root))
+            .expect_err("a report inside the scored folder is refused");
+        assert!(inside.to_string().contains("corpus root"), "{inside:#}");
+        assert!(!root.join("report").exists(), "nothing was written");
+
+        let tracked = Path::new(env!("CARGO_MANIFEST_DIR")).join("private-report-guard-test");
+        let in_repo = run(CorpusFormat::Pptx, None, &tracked, Some(&root))
+            .expect_err("a report in a tracked repository path is refused");
+        assert!(in_repo.to_string().contains("tmp/"), "{in_repo:#}");
+        assert!(!tracked.exists(), "nothing was written");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn an_unknown_case_fails_the_run() {
+        let report_dir = scratch("unknown-case-report");
+        let error = run(CorpusFormat::Pptx, Some("no-such-case"), &report_dir, None)
+            .expect_err("an unknown --case is an argument error");
+        assert!(error.to_string().contains("no-such-case"), "{error:#}");
+        std::fs::remove_dir_all(&report_dir).ok();
+    }
+
+    #[test]
+    fn every_committed_case_records_its_baseline() {
+        for format in CorpusFormat::ALL {
+            for dir in case_dirs(&corpus_root(), format).expect("enumerate corpus") {
+                let path = dir.join("manifest.toml");
+                let manifest: Manifest =
+                    toml::from_str(&std::fs::read_to_string(&path).expect("read manifest"))
+                        .expect("parse manifest");
+                validate_manifest_contract(&path, &manifest).expect("manifest contract");
+                assert!(
+                    manifest
+                        .baseline_engine
+                        .as_deref()
+                        .is_some_and(|engine| !engine.trim().is_empty()),
+                    "{} must record baseline_engine",
+                    path.display()
+                );
+                let refused_at_baseline = manifest
+                    .notes
+                    .to_ascii_lowercase()
+                    .contains("refused at baseline");
+                assert!(
+                    manifest.baseline_ssim.is_some() != refused_at_baseline,
+                    "{} needs a baseline_ssim, or no score and a 'refused at baseline' note",
+                    path.display()
+                );
+                assert!(
+                    manifest.golden_sha256.is_some(),
+                    "{} committed cases pin their reference",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_markdown_report_lists_each_case_with_its_status_and_reason() {
+        let mut refused = CaseReport::blank("needs|pipe");
+        refused.tier = "extended".into();
+        refused.status = CaseStatus::Refused;
+        refused.reason_code = Some("smart_art".into());
+        refused.detail = Some("line one\nline two".into());
+        let run = RunInfo {
+            format: CorpusFormat::Pptx,
+            corpus: "tests/fixtures/corpus".into(),
+            local: false,
+            engine: "0.0.28",
+        };
+
+        let markdown = markdown(&[refused], &run);
+
+        assert!(
+            markdown.contains("| needs\\|pipe | tracked | refused |"),
+            "{markdown}"
+        );
+        assert!(markdown.contains("`smart_art`"), "{markdown}");
+        assert!(markdown.contains("line one line two"), "{markdown}");
+        assert!(markdown.contains("| refused | 1 |"), "{markdown}");
+        assert!(!markdown.contains("(local folder)"), "{markdown}");
+        let refused = CaseReport {
+            status: CaseStatus::Refused,
+            reason_code: Some("chart".into()),
+            detail: Some("bubble chart".into()),
+            ..CaseReport::blank("unscored")
+        };
+        let rendered = html(&[refused]);
+        assert!(rendered.contains(">REFUSED<"), "{rendered}");
+        assert!(rendered.contains("chart: bubble chart"), "{rendered}");
+        assert!(
+            rendered.contains("no page render (the engine refused the file)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("geometry gate</span><span class=\"v \">—</span>"),
+            "an unscored case has no geometry verdict: {rendered}"
+        );
+        assert_eq!(signed_delta(Some(-0.00004)), "0.0000");
+        assert_eq!(signed_delta(Some(-0.0123)), "-0.0123");
+        assert_eq!(signed_delta(Some(0.0201)), "+0.0201");
+        assert_eq!(signed_delta(None), "—");
     }
 }

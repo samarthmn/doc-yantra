@@ -1,0 +1,15 @@
+title = "PowerPoint LZW TIFF picture (PowerPoint re-save)"
+tier = "extended"
+ssim_threshold = 0.90
+expected_fonts = ["Calibri"]
+max_page_count_delta = 0
+word_version = "Microsoft PowerPoint for the web (Microsoft 365)"
+ground_truth_exported_at = "2026-12-12"
+provenance = "web-export-unattested"
+input_sha256 = "bcdb692fb54ced630a46b0995ceec7a0b65ff396573eae11182d41084980fa05"
+golden_sha256 = "53956716e4de7f7d11eb746fa8d09db72b7128eaef3cdda16c5f49bde143b1dd"
+baseline_ssim = 0.9982
+baseline_engine = "0.0.28"
+origin = "squad-made by tests/failure-list/make-probe-files.py (tests/fixtures/office-probes/images/img-pptx-pic-tif-lzw.pptx, sha256 1c92c23492c8428e37d2c6515f5d0bcccc31a8345232509e86da8bd15e6b9e4d), re-saved and exported by the owner in Microsoft PowerPoint for the web (DK-31)"
+licence = "AGPL-3.0-or-later"
+notes = "Office-for-the-web export: the PDF carries no producer metadata (web export, unattested); hashes pin the exact bytes. Opened unedited in PowerPoint for the web; the source is PowerPoint's Download a copy, so PowerPoint re-saved it, and the reference is its Download as PDF (one page). Files made by the owner on 13 December 2026 in Brave 159.1.101.63 on Linux; the PDF's CreationDate records 2026-12-12 in UTC-08:00, the export service's clock. Tracked; baseline from the DK-25 run at engine 0.0.28."

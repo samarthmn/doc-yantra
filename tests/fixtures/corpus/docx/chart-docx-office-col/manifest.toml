@@ -1,0 +1,14 @@
+title = "Word clustered column chart (squad-made source, Word reference)"
+tier = "extended"
+ssim_threshold = 0.90
+expected_fonts = ["Calibri"]
+max_page_count_delta = 0
+word_version = "Microsoft Word (online export service)"
+ground_truth_exported_at = "2026-12-12"
+input_sha256 = "ef9dd3ab0a4355acbb37a418b326b11992d121515870af2f143f06cd69e54651"
+golden_sha256 = "d6fedaed23fe435306fec57bcdd45c29d6b2103cc61594aaa270e0696e0905ef"
+baseline_ssim = 0.9450
+baseline_engine = "0.0.28"
+origin = "squad-made by tests/failure-list/make-probe-files.py (tests/fixtures/office-probes/charts/chart-docx-office-col.docx, the same bytes); reference exported by the owner with Microsoft Word for the web (DK-31)"
+licence = "AGPL-3.0-or-later"
+notes = "The source is the squad-made file, not a Word re-save: Word for the web's Download a copy returned it byte for byte. The reference is Word for the web's Download as PDF (one page), with Creator Microsoft Word in its metadata. Files made by the owner on 13 December 2026 in Brave 159.1.101.63 on Linux; the PDF's CreationDate records 2026-12-12 in UTC-08:00, the export service's clock. Tracked; baseline from the DK-25 run at engine 0.0.28."

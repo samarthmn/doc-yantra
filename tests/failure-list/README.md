@@ -1,17 +1,20 @@
 # The Office failure list (DK-26)
 
-The failure list converts 432 Office files with the built Office engine and
+The failure list converts 442 Office files with the built Office engine and
 records, for each one, whether it converts or which reason code refuses it.
 `--check` compares every result with `expected.json`, so an engine change that
 breaks a file that converts, changes a refusal, or makes `profile()` and
 `convert()` disagree fails the check.
 
-The 432 files:
+The 442 files:
 
-- **37 real Office files**: every distinct `.docx`, `.pptx`, `.xlsx` and `.xlsm`
+- **47 real Office files**: every distinct `.docx`, `.pptx`, `.xlsx` and `.xlsm`
   under `tests/fixtures/corpus/` and `tests/fixtures/samples/` (copies with the
-  same bytes count once). All of them convert today. None has a chart,
-  SmartArt, a shape other than a rectangle, a GIF or a TIFF.
+  same bytes count once). Ten of them are the DK-31 corpus cases: squad-made
+  charts, a shape, SmartArt, GIF and TIFF pictures that the owner opened in
+  Microsoft Office for the web and exported to PDF (PowerPoint and Excel
+  re-saved theirs; the two Word files are the squad-made bytes). All 47 convert
+  except the Word SmartArt case, which is refused with `unknown_element`.
 - **395 squad-made files**, written from scratch by `make-probe-files.py`
   (hand-written Office XML and pictures drawn by the script, no third-party
   content). Each tests one feature, so a refusal points at that feature:
@@ -59,6 +62,8 @@ After DK-22 (GIF and TIFF) it gives 403 convert and 29 refused: `chart` 21,
 `smart_art` 2, `unknown_element` 2, `anchored_drawing` 1, `hyperlink` 1,
 `unsupported_image_encoding` 1 (the TIFF stored as a PNG, which must stay
 refused) and `word_art` 1.
+DK-25 added the ten DK-31 corpus cases: 442 files, 412 convert and 30
+refused, `unknown_element` now 3.
 
 ## What `--check` fails on
 
@@ -195,5 +200,5 @@ chart text, under the chart's own typefaces.
 | `convert-one.cjs` | Converts one file: `node tests/failure-list/convert-one.cjs <engine package> <file> [out.pdf]` prints one JSON line (font requests, `profile()` verdict and reasons, `convert()` result) and writes the PDF if asked. |
 | `make-probe-files.py` | Makes the 395 squad-made files and their manifest, and the raw pictures in `images/pictures/` (the decode pictures listed in `pictures.json`): `python3 tests/failure-list/make-probe-files.py [<folder>]` (default `tmp/failure-list/made`). The same bytes every time with the same Pillow and zlib. |
 | `find-chart-blockers.py` | For each default-styled Office chart, removes one refused construct at a time until it converts, and writes `tmp/failure-list/chart-blocker-chains.json`. |
-| `expected.json` | The verdict for each of the 432 ids. |
+| `expected.json` | The verdict for each of the 442 ids. |
 | `before-0.0.28.csv` | The list as it was before Sprint 2, at engine `0.0.28`, for the before-and-after report. Columns: `id`, `area`, `format`, `converts`, `reason_code`, `detail`, `pages`, `what_it_tests`, `path` (repository-relative), `producer`. |

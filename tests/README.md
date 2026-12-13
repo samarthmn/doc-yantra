@@ -10,8 +10,8 @@ Every test suite and fixture in the repository lives under this folder.
 | `office-core/` | `cargo test` in `office-core/` | `office-core` integration tests (DOCX/PPTX/XLSX parsing, layout, fonts, PDF emission, envelope parity). |
 | `text-core/` | `cargo test` in `text-core/` | Shaping and bidi tests. |
 | `image-core/` | `cargo test` in `image-core/` | GIF and TIFF decoding (DK-22): every listed kind against its reference picture, the typed refusals, and the limits read from the header before any pixel memory is reserved. |
-| `fidelity/` | `cargo test --release` in `office-core/fidelity/` | Fidelity-harness parity tests against the legacy goldens. |
-| `failure-list/` | `node tests/failure-list/run-failure-list.mjs --check` | The Office failure list (DK-26): 432 real and squad-made Office files, each expected to convert or to be refused with a named reason code. See [`failure-list/README.md`](failure-list/README.md). |
+| `fidelity/` | `cargo test --release` in `office-core/fidelity/` | Fidelity-harness parity tests against the legacy goldens. The harness itself scores the reference corpus: see [Fidelity harness](#fidelity-harness). |
+| `failure-list/` | `node tests/failure-list/run-failure-list.mjs --check` | The Office failure list (DK-26): 442 real and squad-made Office files, each expected to convert or to be refused with a named reason code. See [`failure-list/README.md`](failure-list/README.md). |
 | `fixtures/` | — | Shared inputs: `samples/` (csv, md, pdf, docx, pptx, xlsx and image samples), `corpus/` (the fidelity reference corpus and legacy goldens), `pdf-core/` (small engine fixtures) and `office-probes/` (30 squad-made Office probe files from the failure list and, in `images/pictures/`, 64 squad-made GIF, TIFF and reference PNG pictures, with `manifest.json`). |
 
 Each crate's `Cargo.toml` sets `autotests = false` and lists its integration
@@ -78,11 +78,92 @@ cd image-core && cargo test
 
 ## Fidelity harness
 
-`office-core/fidelity` converts each corpus case with office-core, rasterizes
-our PDF and the Word ground truth with pdfium, and scores them (SSIM plus
-vector geometry). Every core case must pass:
+`office-core/fidelity` converts each case of the reference corpus
+(`fixtures/corpus/<format>/<case>/`) with office-core, rasterizes our PDF and
+the Office reference PDF with pdfium, and scores them: SSIM plus vector
+geometry. A run is report only: it reports every case of one format and exits
+0 unless the harness itself cannot run (no corpus folder for the format, an
+unknown `--case`, or a report folder it may not write to).
+
+### Run one format
+
+From `office-core/fidelity/`, with pdfium available (see `pdf-core/README.md`;
+`PDFIUM_DYNAMIC_LIB_PATH` names the folder that holds the library):
 
 ```bash
-cd office-core/fidelity
-cargo run --release -- run --format docx   # also: pptx, xlsx
+cargo run --release -- run --format docx      # or pptx, xlsx
+cargo run --release -- run --format pptx --case chart-pptx-office-col
+cargo run --release -- run --format xlsx --report-dir ../../tmp/xlsx-report
+cargo run --release -- missing --format pptx --format xlsx
+cargo run --release -- lock-fonts --format pptx
 ```
+
+- `missing` lists the cases that have no reference PDF yet (all formats when
+  no `--format` is given).
+- `lock-fonts` downloads and pins the fonts the corpus sources ask for in
+  `office-core/fidelity/fonts.lock`. With `--format` it scans only those
+  formats and keeps the other pinned fonts.
+- The report goes to `tmp/fidelity-report/` unless `--report-dir` names
+  another folder (never one inside `fixtures/corpus/`): `report.md` (a summary
+  and one row per case), `report.json` (every field), `index.html` (the same
+  with the page renders and heatmaps) and `pages/`.
+
+### Read the report
+
+Each case has one status:
+
+| Status | Meaning |
+| --- | --- |
+| `passed` | Converted, at or above its pass mark (`ssim_threshold`), and every page within its geometry bounds. |
+| `below_threshold` | Converted, but under its pass mark or outside a geometry bound. A different page count, page size or embedded font set scores 0. `detail` says which. |
+| `refused` | The engine refused the file: `reason_code` is its reason code (for example `chart`) and `detail` its message. A refusal is not scored. |
+| `regressed` | More than 0.005 under the case's `baseline_ssim`, or refused although a baseline score was recorded. This is the status to act on. |
+| `awaiting_reference` | The case has its source and manifest but no `ground-truth.pdf` yet. |
+| `error` | The harness could not score the case: a manifest it cannot read, a file whose SHA-256 is not the pinned one, missing provenance, a font it could not provide, or a conversion failure without a reason code. |
+
+- `ssim` is the score that the pass mark and the baseline use: the frozen
+  legacy SSIM, the lowest over the pages. `baseline_ssim` is the score recorded
+  in the manifest, measured with the engine version in `baseline_engine`, and
+  `delta` is `ssim − baseline_ssim`. The weighted SSIM, the heatmaps and the
+  geometry figures are diagnostics.
+- `core` cases are must-pass and `extended` cases are tracked (`experimental`
+  cases are only reported). The summary says how many must-pass cases do not
+  pass and how many tracked cases pass.
+
+### Add a case
+
+1. Make a folder `fixtures/corpus/<format>/<case>/` with the source file as
+   `source.<format>` (`source.xlsm` for a macro-enabled workbook). Only
+   squad-made or openly licensed files go here; private files never do.
+2. Export the reference PDF with Word, PowerPoint or Excel and save it as
+   `ground-truth.pdf`. Until it is there, the case reports `awaiting_reference`.
+3. Write `manifest.toml`: `title`, `tier` (`core`, `extended` or
+   `experimental`), `ssim_threshold` (0.85 to 1.0), `expected_fonts`,
+   `max_page_count_delta`, `word_version` (the Office app and version that
+   exported the PDF), `ground_truth_exported_at` (the date in the PDF's
+   metadata), `input_sha256` and `golden_sha256` (the SHA-256 of the source and
+   of the PDF), `origin`, `licence` and `notes`. A PDF from Office for the web
+   may have no producer metadata: then set
+   `provenance = "web-export-unattested"` and say "web export" in `notes`.
+4. Run the format and record the case's `ssim` as `baseline_ssim`, with the
+   engine version (`office-core/Cargo.toml`) as `baseline_engine`. A case the
+   engine refuses gets only `baseline_engine`, and a note that says
+   "refused at baseline".
+5. Add the source to the failure list: its id is `real-corpus-<format>-<case>`
+   in `failure-list/expected.json` (see `failure-list/README.md`).
+
+### Score a private folder locally
+
+`--corpus-root` points a run, or `missing`, at another folder laid out the
+same way (`<folder>/<format>/<case>/`), such as a private corpus:
+
+```bash
+cargo run --release -- run --format pptx \
+  --corpus-root /path/to/private-corpus --report-dir ../../tmp/private-pptx
+```
+
+The files are read where they are; nothing is copied into this repository.
+The report holds page renders of those files, so it must go to this
+repository's `tmp/` (ignored by git) or outside the repository, and never into
+the scored folder: the harness refuses any other report folder. Never commit
+the report or paste it anywhere public.
