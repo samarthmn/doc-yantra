@@ -487,7 +487,10 @@ fn place_text(
         content_w,
         |rel_id| host.link(rels, rel_id),
     )?;
-    let free = (area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt).max(0.0);
+    // Negative when the text is taller than its box: as in a slide shape,
+    // centred text then overflows equally above and below, bottom-anchored
+    // text upward and top-anchored text downward.
+    let free = area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt;
     let dy = match body.anchor.as_deref() {
         Some("ctr") => free / 2.0,
         Some("b") => free,

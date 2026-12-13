@@ -1703,3 +1703,62 @@ fn style_effects_are_left_out_with_a_warning() {
         );
     }
 }
+
+/// SmartArt text taller than its box overflows as a slide shape's text does:
+/// centred text equally above and below, bottom-anchored text upward,
+/// top-anchored text downward. The box is 36 pt tall; the six 18 pt words
+/// wrap to one per line and fit the 180 pt box.
+#[test]
+fn overflowing_text_keeps_its_anchor() {
+    let (x, y, w) = (914_400, 914_400, 914_400);
+    let (short, tall) = (457_200, 2_286_000);
+    let inset = pt(34_290);
+    let top = ORIGIN.1 + pt(y);
+    for format in FORMATS {
+        let first_baseline = |anchor: &str, h: i64| {
+            let shape = node(
+                preset("rect", ""),
+                (x, y, w, h),
+                0,
+                vec![text("one two three four five six", 1800)],
+                (x, y, w, h),
+            );
+            let drawing = smartart_drawing(
+                &shape
+                    .xml(0)
+                    .replace(r#"anchor="ctr""#, &format!(r#"anchor="{anchor}""#)),
+            );
+            let bytes = smartart_package(format, &drawing, SmartArtLink::Host);
+            converts(format, &bytes, &format!("{format:?} {anchor}"));
+            render_scene(format, &bytes)
+                .texts
+                .iter()
+                .map(|run| run.baseline)
+                .fold(f64::INFINITY, f64::min)
+        };
+        // The first line's offset below the block top, and the block's
+        // height, from the tall box.
+        let lead = first_baseline("t", tall) - (top + inset);
+        let block = (top + pt(tall) - inset) - (first_baseline("b", tall) - lead);
+        assert!(
+            block > pt(short),
+            "{format:?}: the words must overflow the short box: {block}"
+        );
+        let inside = pt(short) - 2.0 * inset;
+        let t = first_baseline("t", short);
+        assert!(
+            near(t, top + inset + lead, 0.01),
+            "{format:?}: top-anchored text starts at the top inset: {t}"
+        );
+        let ctr = first_baseline("ctr", short);
+        assert!(
+            near(ctr, top + inset + (inside - block) / 2.0 + lead, 0.01),
+            "{format:?}: centred text overflows equally: {ctr}"
+        );
+        let b = first_baseline("b", short);
+        assert!(
+            near(b, top + pt(short) - inset - block + lead, 0.01),
+            "{format:?}: bottom-anchored text overflows upward: {b}"
+        );
+    }
+}
