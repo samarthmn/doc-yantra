@@ -1,6 +1,7 @@
 //! PPTX conversion integration tests.
 
 use office_core::layout::{Item, LinkTarget, Page};
+use office_core::oxml::pml::MAX_GRADIENT_STOPS;
 use office_core::oxml::{Rgb, Rgba};
 use office_core::pptx::{PptxDoc, render_pptx};
 use office_core::testkit::zip_package;
@@ -2509,6 +2510,68 @@ fn authored_fill_parse_failures_never_collapse_to_no_fill() {
         r#"<p:graphicFrame><p:xfrm><a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/></p:xfrm><a:graphic><a:graphicData uri="table"><a:tbl><a:tblGrid><a:gridCol w="1828800"/></a:tblGrid><a:tr h="914400"><a:tc><a:txBody><a:bodyPr/><a:lstStyle/><a:p/></a:txBody><a:tcPr><a:solidFill><a:schemeClr/></a:solidFill></a:tcPr></a:tc></a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>"#,
     );
     assert_pptx_reason(&invalid_cell, "invalid_fill");
+}
+
+#[test]
+fn gradients_with_too_many_stops_are_refused() {
+    // Every stop is copied into each shape the gradient fills and becomes
+    // PDF functions there, so a gradient may have at most
+    // MAX_GRADIENT_STOPS stops (PowerPoint's editor allows 10). Past that,
+    // profile() and convert() refuse alike with gradient_fill, whether the
+    // shape sets the gradient or takes it from a theme fill style.
+    let gradient = |count: usize, color: &str| {
+        let stops: String = (0..count)
+            .map(|index| {
+                format!(
+                    r#"<a:gs pos="{}">{color}</a:gs>"#,
+                    index * 100_000 / (count - 1)
+                )
+            })
+            .collect();
+        format!(r#"<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang="0"/></a:gradFill>"#)
+    };
+    let own = |count: usize| {
+        minimal_pptx(&format!(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm>{}<a:prstGeom prst="rect"/></p:spPr></p:sp>"#,
+            gradient(count, r#"<a:srgbClr val="4472C4"/>"#)
+        ))
+    };
+    let themed = |count: usize| {
+        replace_package_part(
+            &office_core::testkit::one_shape_pptx(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Shape 2"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style></p:sp>"#,
+            ),
+            "ppt/theme/theme1.xml",
+            r#"<a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill>"#,
+            &gradient(count, r#"<a:schemeClr val="phClr"/>"#),
+        )
+    };
+    for (label, deck) in [
+        ("own gradient", &own as &dyn Fn(usize) -> Vec<u8>),
+        ("theme gradient", &themed),
+    ] {
+        let at_cap = deck(MAX_GRADIENT_STOPS);
+        let prof = profile(&at_cap, OfficeFormat::Pptx).expect("profile");
+        assert!(prof.supported, "{label}: {:?}", prof.reasons);
+        convert(&at_cap, OfficeFormat::Pptx, &opts()).unwrap_or_else(|error| {
+            panic!("{label}: {MAX_GRADIENT_STOPS} stops refused: {error:?}")
+        });
+
+        let over = deck(MAX_GRADIENT_STOPS + 1);
+        assert_pptx_reason(&over, "gradient_fill");
+        let prof = profile(&over, OfficeFormat::Pptx).expect("profile");
+        let reason = prof.reasons.first().expect("a reason");
+        let office_core::OfficeError::Unsupported { detail, .. } =
+            convert(&over, OfficeFormat::Pptx, &opts()).unwrap_err()
+        else {
+            panic!("{label}: convert did not refuse typed");
+        };
+        assert_eq!(detail, reason.detail, "{label}: profile and convert agree");
+        assert!(
+            detail.contains(&MAX_GRADIENT_STOPS.to_string()),
+            "{label}: the refusal names the limit: {detail}"
+        );
+    }
 }
 
 #[test]

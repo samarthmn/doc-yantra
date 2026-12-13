@@ -125,7 +125,9 @@ filled paths are painted before line-only ones, so the lines of `chartPlus`,
   opaque `a:srgbClr` colour.
 - **Gradients.** A linear gradient is one smooth PDF shading clipped to the
   shape, exactly each stop's colour at its stop and blending in between; the
-  angle is taken in the shape's own box, which stretches with the shape.
+  angle is taken in the shape's own box, which stretches with the shape. A
+  gradient with more than 256 colour stops (PowerPoint's editor allows 10)
+  refuses with `gradient_fill`.
 - **Soft effects.** Shadows (`a:outerShdw`, `a:innerShdw`, `a:prstShdw`),
   `a:glow`, `a:softEdge` and `a:reflection`, set on the shape or through its
   theme effect style, are left out. `profile()` and `convert()` both report

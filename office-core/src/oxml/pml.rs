@@ -1704,6 +1704,11 @@ fn parse_fill_color(
     Ok(ColorSpec { base, transforms })
 }
 
+/// Most color stops one gradient may have. PowerPoint's editor allows 10;
+/// every stop is copied into each shape the gradient fills and becomes PDF
+/// function objects there, so the cap bounds what a file can ask for.
+pub const MAX_GRADIENT_STOPS: usize = 256;
+
 fn parse_gradient(node: Node) -> FillParseResult<Fill> {
     if child(node, A, "path").is_some() {
         return Err(FillUnsupported::new(
@@ -1723,6 +1728,12 @@ fn parse_gradient(node: Node) -> FillParseResult<Fill> {
             return Err(FillUnsupported::new(
                 UnsupportedCode::GradientFill,
                 format!("unsupported a:gsLst/a:{}", gs.tag_name().name()),
+            ));
+        }
+        if stops.len() == MAX_GRADIENT_STOPS {
+            return Err(FillUnsupported::new(
+                UnsupportedCode::GradientFill,
+                format!("a:gradFill has more than {MAX_GRADIENT_STOPS} color stops"),
             ));
         }
         let pos = parse_f64(attr(gs, A, "pos"))
