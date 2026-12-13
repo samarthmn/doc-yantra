@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "4a5f3a9d44e51f113397b50f4a7fe9e472038cff415260d81a35314f2dffe0f2",
+  "sourceHash": "c098b39ec1500d90975b2124619121527672df3f497fcdef290aed1e38b64b22",
   "fileCount": 50,
-  "artifactHash": "5da50089081d89dd9e18410279f24a41d3727944377cc889bde0e7484ec6df8c",
+  "artifactHash": "ccfd5acc03511f7127ba6e534fee573d79f2d763c32e3c55dc8aa3be189db5b7",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -67,8 +67,8 @@
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "06b8faf613de02fd885d06ba46b9942725031fbbcf6f4f4175a82907ee1d5e41",
-      "byteLength": 6807542
+      "sha256": "da619e1727caa89c63f2b09c89fd49e6afe8ed372d14d7f461c3d084de0e91d4",
+      "byteLength": 6816208
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",

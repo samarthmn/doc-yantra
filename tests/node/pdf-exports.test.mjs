@@ -203,6 +203,25 @@ describe("PDF exports through the Node build", () => {
     assert.equal(direct.page_count(pictures), 3);
   });
 
+  test("images_to_pdf clamps a margin too wide for the page", () => {
+    // Letter is 612 x 792 pt; like the other generators, a margin clamps to a
+    // third of the short edge, so the picture is never mirrored or empty.
+    const clamped = 612 / 3;
+    for (const marginPt of [306, 400]) {
+      const text = recoverableText(direct.images_to_pdf([PNG], json({ marginPt })));
+      const match = /(-?[\d.]+) 0 0 (-?[\d.]+) (-?[\d.]+) (-?[\d.]+) cm\s*\/Im0 Do/u.exec(text);
+      assert.ok(match, `marginPt ${marginPt}: the picture is drawn`);
+      const [width, height, x, y] = match.slice(1).map(Number);
+      assert.ok(width > 0 && height > 0, `marginPt ${marginPt}: ${match[0]}`);
+      assert.ok(x >= clamped - 0.5 && y >= clamped - 0.5, `marginPt ${marginPt}: ${match[0]}`);
+      assert.ok(x + width <= 612 - clamped + 0.5 && y + height <= 792 - clamped + 0.5, `marginPt ${marginPt}: ${match[0]}`);
+      assert.ok(
+        Math.abs(width - (612 - 2 * clamped)) < 0.5 || Math.abs(height - (792 - 2 * clamped)) < 0.5,
+        `marginPt ${marginPt}: the picture fills the clamped box: ${match[0]}`,
+      );
+    }
+  });
+
   test("bad input gives invalid_input", () => {
     const notPdf = new TextEncoder().encode("plain text, not a PDF");
     for (const [name, , options] of PDF_EXPORTS) {

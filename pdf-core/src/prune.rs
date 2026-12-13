@@ -8,7 +8,9 @@
 //! that point at a dropped page are removed. Resource dictionaries are cut
 //! down to the names each content stream actually uses, so a resource
 //! dictionary shared with dropped pages cannot carry their forms, images or
-//! text into the output. The structure tree, document scripts, attachments
+//! text into the output. Kept pages keep only the entries that describe the
+//! page itself. The structure tree (structure destinations included),
+//! document parts, document scripts, attachments (associated files included)
 //! and article threads are not carried over.
 //!
 //! Content streams are decoded with fixed budgets, PNG and TIFF predictors
@@ -49,6 +51,37 @@ pub(crate) const RESOURCE_CATEGORIES: [&[u8]; 7] = [
 /// `/ColorSpace` resources that apply to device colours without content
 /// naming them.
 pub(crate) const DEFAULT_COLOR_SPACES: [&[u8]; 3] = [b"DefaultGray", b"DefaultRGB", b"DefaultCMYK"];
+
+/// Page entries copied to a kept page as they are: they describe the page
+/// itself and point at no other page or document-level structure. `Parent`,
+/// `Resources` and `Annots` are rebuilt; every other entry (article beads,
+/// page actions, private data, structure, associated files, document parts,
+/// separations, presentation steps and keys the PDF specification does not
+/// define for pages) is dropped.
+const KEPT_PAGE_KEYS: [&[u8]; 22] = [
+    b"Type",
+    b"LastModified",
+    b"MediaBox",
+    b"CropBox",
+    b"BleedBox",
+    b"TrimBox",
+    b"ArtBox",
+    b"BoxColorInfo",
+    b"Contents",
+    b"Rotate",
+    b"Group",
+    b"Thumb",
+    b"Dur",
+    b"Trans",
+    b"Metadata",
+    b"ID",
+    b"PZ",
+    b"Tabs",
+    b"TemplateInstantiated",
+    b"UserUnit",
+    b"VP",
+    b"OutputIntents",
+];
 
 /// Catalog entries carried into the rebuilt catalog unchanged.
 const KEPT_CATALOG_KEYS: [&[u8]; 9] = [
@@ -107,7 +140,10 @@ pub(crate) struct Source<'a> {
     /// Ids the rebuilt output must never contain: page-tree nodes, the old
     /// catalog, outline items and the structure tree root.
     rebuilt: HashSet<ObjectId>,
+    /// Named destinations from the `/Names /Dests` tree (string keys).
     named: BTreeMap<Vec<u8>, Target>,
+    /// Named destinations from the catalog's `/Dests` dictionary (name keys).
+    dests: BTreeMap<Vec<u8>, Target>,
     outline: Vec<OutlineItem>,
     labels: Option<Vec<Label>>,
     page_annots: Vec<Vec<Object>>,
@@ -171,6 +207,7 @@ impl<'a> Source<'a> {
             page_index,
             rebuilt,
             named: BTreeMap::new(),
+            dests: BTreeMap::new(),
             outline: Vec::new(),
             labels: None,
             page_annots,
@@ -215,45 +252,65 @@ impl<'a> Source<'a> {
         match resolve(self.doc, dest) {
             Object::Array(items) => self.explicit_target(items),
             Object::Dictionary(dict) => self.resolve_dest(dict.get(b"D").ok()?, depth + 1),
-            Object::String(name, _) | Object::Name(name) => self.named.get(name).cloned(),
+            // A string is looked up in the name tree and a name in the
+            // catalog's /Dests, each falling back on the other as viewers do.
+            Object::String(name, _) => self
+                .named
+                .get(name)
+                .or_else(|| self.dests.get(name))
+                .cloned(),
+            Object::Name(name) => self
+                .dests
+                .get(name)
+                .or_else(|| self.named.get(name))
+                .cloned(),
             _ => None,
         }
     }
 
     fn index_named_destinations(&mut self, catalog: &Dictionary) -> Result<()> {
         let doc = self.doc;
-        let mut entries: Vec<(Vec<u8>, Object)> = Vec::new();
-        if let Ok(dests) = catalog.get(b"Dests")
-            && let Ok(dests) = resolve(doc, dests).as_dict()
+        let mut dests: Vec<(Vec<u8>, Object)> = Vec::new();
+        if let Ok(dict) = catalog.get(b"Dests")
+            && let Ok(dict) = resolve(doc, dict).as_dict()
         {
-            for (name, value) in dests.iter() {
-                entries.push((name.clone(), value.clone()));
+            for (name, value) in dict.iter() {
+                dests.push((name.clone(), value.clone()));
             }
         }
+        let mut named: Vec<(Vec<u8>, Object)> = Vec::new();
         if let Ok(names) = catalog.get(b"Names")
             && let Ok(names) = resolve(doc, names).as_dict()
             && let Ok(tree) = names.get(b"Dests")
         {
             let mut visited = HashSet::new();
-            collect_name_tree(doc, tree, 0, &mut visited, &mut entries)?;
+            collect_name_tree(doc, tree, 0, &mut visited, &mut named)?;
         }
-        if entries.len() > MAX_DESTINATIONS {
+        if dests.len().saturating_add(named.len()) > MAX_DESTINATIONS {
             return Err(limit("named destination count"));
         }
-        for (name, value) in entries {
-            let target = match resolve(self.doc, &value) {
-                Object::Array(items) => self.explicit_target(items),
-                Object::Dictionary(dict) => dict
-                    .get(b"D")
-                    .ok()
-                    .and_then(|d| resolve(self.doc, d).as_array().ok())
-                    .and_then(|items| self.explicit_target(items)),
-                _ => None,
-            };
-            if let Some(target) = target {
-                self.named.entry(name).or_insert(target);
+        let target = |value: &Object| match resolve(doc, value) {
+            Object::Array(items) => self.explicit_target(items),
+            Object::Dictionary(dict) => dict
+                .get(b"D")
+                .ok()
+                .and_then(|d| resolve(doc, d).as_array().ok())
+                .and_then(|items| self.explicit_target(items)),
+            _ => None,
+        };
+        let index = |entries: Vec<(Vec<u8>, Object)>| {
+            let mut map = BTreeMap::new();
+            for (name, value) in entries {
+                if let Some(target) = target(&value) {
+                    map.entry(name).or_insert(target);
+                }
             }
-        }
+            map
+        };
+        let dests = index(dests);
+        let named = index(named);
+        self.dests = dests;
+        self.named = named;
         Ok(())
     }
 
@@ -692,14 +749,10 @@ impl<'a> Source<'a> {
         let source = self.doc.get_dictionary(self.pages[index])?;
         let mut page = Dictionary::new();
         for (key, value) in source.iter() {
-            match key.as_slice() {
-                b"Parent" | b"Annots" | b"Resources" | b"B" | b"StructParents" | b"PieceInfo"
-                | b"AA" => {}
-                _ => {
-                    if let Some(value) = copier.value(value, 0)? {
-                        page.set(key.clone(), value);
-                    }
-                }
+            if KEPT_PAGE_KEYS.contains(&key.as_slice())
+                && let Some(value) = copier.value(value, 0)?
+            {
+                page.set(key.clone(), value);
             }
         }
         page.set("Parent", Object::Reference(pages_root));
@@ -828,17 +881,37 @@ impl<'a> Source<'a> {
             );
         }
 
-        let names: Vec<Object> = self
-            .named
-            .iter()
-            .filter(|(_, target)| kept.contains(&target.page))
+        // The name tree holds every kept named destination under a string
+        // key; its own entries win over the catalog's /Dests.
+        let mut tree: BTreeMap<&[u8], &Target> = BTreeMap::new();
+        for (name, target) in self.dests.iter().chain(&self.named) {
+            if kept.contains(&target.page) {
+                tree.insert(name, target);
+            }
+        }
+        let names: Vec<Object> = tree
+            .into_iter()
             .flat_map(|(name, target)| {
                 [
-                    Object::String(name.clone(), lopdf::StringFormat::Literal),
+                    Object::String(name.to_vec(), lopdf::StringFormat::Literal),
                     self.dest_object(target),
                 ]
             })
             .collect();
+        // Links that name a destination with a name, not a string, look in
+        // the catalog's /Dests, so its kept entries go back there too.
+        let mut dests = Dictionary::new();
+        for (name, target) in &self.dests {
+            if kept.contains(&target.page) {
+                dests.set(name.clone(), self.dest_object(target));
+            }
+        }
+        if !dests.is_empty() {
+            out.set(
+                "Dests",
+                Object::Reference(copier.out.add_object(Object::Dictionary(dests))),
+            );
+        }
         if !names.is_empty() {
             let tree = copier
                 .out
@@ -976,8 +1049,14 @@ impl Copier<'_, '_> {
     }
 
     fn dict(&mut self, dict: &Dictionary, depth: usize) -> Result<Dictionary> {
+        // A go-to action's structure destination reaches into the structure
+        // tree, which is not carried over; its page destination stays.
+        let go_to = matches!(action_type(dict), Some(b"GoTo" | b"GoToR" | b"GoToE"));
         let mut copy = Dictionary::new();
         for (key, value) in dict.iter() {
+            if go_to && key == b"SD" {
+                continue;
+            }
             if let Some(value) = self.value(value, depth + 1)? {
                 copy.set(key.clone(), value);
             }
@@ -985,7 +1064,8 @@ impl Copier<'_, '_> {
         Ok(copy)
     }
 
-    /// A direct resource dictionary holding only the names in `used`.
+    /// A direct resource dictionary holding only the names in `used`, and
+    /// the default colour spaces.
     fn filtered_resources(
         &mut self,
         resources: &Dictionary,
@@ -998,9 +1078,13 @@ impl Copier<'_, '_> {
                 let Ok(category) = resolve(doc, value).as_dict() else {
                     continue;
                 };
+                // Default colour spaces apply to device colours without being
+                // named, so they always stay.
+                let implicit =
+                    |name: &[u8]| key == b"ColorSpace" && DEFAULT_COLOR_SPACES.contains(&name);
                 let mut filtered = Dictionary::new();
                 for (name, entry) in category.iter() {
-                    if used.contains(name)
+                    if (used.contains(name) || implicit(name))
                         && let Some(entry) = self.value(entry, 1)?
                     {
                         filtered.set(name.clone(), entry);

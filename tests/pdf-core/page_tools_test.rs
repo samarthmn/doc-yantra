@@ -696,3 +696,425 @@ fn rotate_pages_writes_rotation_and_validates_output() {
         270
     );
 }
+
+/// Changes a [`pages_pdf`] fixture before it is saved, given the document,
+/// the page ids, the page dictionaries (both in page order) and the catalog.
+type CustomizePages = Box<dyn Fn(&mut Document, &[ObjectId], &mut [Dictionary], &mut Dictionary)>;
+
+/// `count` pages, page n showing `(PAGE-n-SECRET)` in Helvetica as `/F1`.
+fn pages_pdf(
+    count: u32,
+    customize: impl FnOnce(&mut Document, &[ObjectId], &mut [Dictionary], &mut Dictionary),
+) -> Vec<u8> {
+    let mut doc = Document::with_version("2.0");
+    let pages_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+    });
+    let page_ids: Vec<ObjectId> = (0..count).map(|_| doc.new_object_id()).collect();
+    let mut pages: Vec<Dictionary> = (1..=count)
+        .map(|n| {
+            let content = format!("BT /F1 24 Tf 72 720 Td ({}) Tj ET", marker(n));
+            let content_id = doc.add_object(flate_stream(Dictionary::new(), content.as_bytes()));
+            dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => content_id,
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            }
+        })
+        .collect();
+    let mut catalog = dictionary! { "Type" => "Catalog", "Pages" => pages_id };
+    customize(&mut doc, &page_ids, &mut pages, &mut catalog);
+    for (id, page) in page_ids.iter().zip(pages) {
+        doc.objects.insert(*id, Object::Dictionary(page));
+    }
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => page_ids.iter().map(|id| Object::Reference(*id)).collect::<Vec<_>>(),
+            "Count" => i64::from(count),
+        }),
+    );
+    let catalog = doc.add_object(catalog);
+    doc.trailer.set("Root", catalog);
+    let mut out = Vec::new();
+    doc.save_to(&mut out).expect("save fixture");
+    out
+}
+
+/// The page tools' outputs that keep only page 1 of a three-page file.
+fn first_page_outputs(src: &[u8]) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        ("extract", extract_pages(src, &[1]).expect("extract page 1")),
+        (
+            "delete",
+            delete_pages(src, &[2, 3]).expect("delete pages 2 and 3"),
+        ),
+        ("split", split(src).expect("split").remove(0)),
+    ]
+}
+
+#[test]
+fn kept_pages_carry_no_data_about_dropped_pages() {
+    // Page entries are copied by allowlist and structure destinations are
+    // dropped, so document parts, associated files, structure elements and
+    // private entries cannot carry a dropped page's data into the output.
+    let cases: Vec<(&str, CustomizePages)> = vec![
+        (
+            "document parts",
+            Box::new(|doc, pages, dicts, catalog| {
+                let root = doc.new_object_id();
+                let node = doc.new_object_id();
+                let parts: Vec<ObjectId> = (1..=3u32)
+                    .map(|n| {
+                        doc.add_object(dictionary! {
+                            "Type" => "DPart",
+                            "Parent" => node,
+                            "Start" => pages[(n - 1) as usize],
+                            "DPM" => dictionary! {
+                                "Recipient" => text(&format!("recipient {}", marker(n))),
+                            },
+                        })
+                    })
+                    .collect();
+                doc.objects.insert(
+                    node,
+                    Object::Dictionary(dictionary! {
+                        "Type" => "DPart",
+                        "Parent" => root,
+                        "DParts" => vec![Object::Array(
+                            parts.iter().map(|id| Object::Reference(*id)).collect(),
+                        )],
+                    }),
+                );
+                doc.objects.insert(
+                    root,
+                    Object::Dictionary(
+                        dictionary! { "Type" => "DPartRoot", "DPartRootNode" => node },
+                    ),
+                );
+                catalog.set("DPartRoot", root);
+                for (dict, part) in dicts.iter_mut().zip(parts) {
+                    dict.set("DPart", part);
+                }
+            }),
+        ),
+        (
+            "associated files",
+            Box::new(|doc, _, dicts, _| {
+                let file = doc.add_object(flate_stream(
+                    dictionary! { "Type" => "EmbeddedFile" },
+                    format!("notes for {}", marker(2)).as_bytes(),
+                ));
+                let spec = doc.add_object(dictionary! {
+                    "Type" => "Filespec",
+                    "F" => text("notes.txt"),
+                    "AFRelationship" => "Supplement",
+                    "EF" => dictionary! { "F" => file },
+                });
+                dicts[0].set("AF", vec![spec.into()]);
+                dicts[1].set("AF", vec![spec.into()]);
+            }),
+        ),
+        (
+            "structure destination",
+            Box::new(|doc, pages, dicts, catalog| {
+                let root = doc.new_object_id();
+                let section = doc.new_object_id();
+                let element = |n: u32| {
+                    dictionary! {
+                        "Type" => "StructElem",
+                        "S" => "P",
+                        "P" => section,
+                        "Pg" => pages[(n - 1) as usize],
+                        "K" => 0,
+                        "ActualText" => text(&marker(n)),
+                    }
+                };
+                let first = doc.add_object(element(1));
+                let second = doc.add_object(element(2));
+                doc.objects.insert(
+                    section,
+                    Object::Dictionary(dictionary! {
+                        "Type" => "StructElem",
+                        "S" => "Sect",
+                        "P" => root,
+                        "K" => vec![first.into(), second.into()],
+                    }),
+                );
+                doc.objects.insert(
+                    root,
+                    Object::Dictionary(dictionary! { "Type" => "StructTreeRoot", "K" => section }),
+                );
+                catalog.set("StructTreeRoot", root);
+                let link = doc.add_object(dictionary! {
+                    "Type" => "Annot",
+                    "Subtype" => "Link",
+                    "Rect" => vec![72.into(), 300.into(), 200.into(), 320.into()],
+                    "A" => dictionary! {
+                        "S" => "GoTo",
+                        "D" => vec![pages[0].into(), "Fit".into()],
+                        "SD" => vec![first.into(), "Fit".into()],
+                    },
+                });
+                dicts[0].set("Annots", vec![link.into()]);
+            }),
+        ),
+        (
+            "private page entry",
+            Box::new(|_, _, dicts, _| {
+                dicts[0].set("DocYantraPrivate", text(&format!("about {}", marker(2))));
+            }),
+        ),
+    ];
+    for (label, customize) in cases {
+        let src = pages_pdf(3, |doc, pages, dicts, catalog| {
+            customize(doc, pages, dicts, catalog)
+        });
+        for (operation, output) in first_page_outputs(&src) {
+            let operation = format!("{label}, {operation}");
+            assert_markers(&output, &[1], &[2, 3], &operation);
+            let doc = Document::load_mem(&output).expect("output loads");
+            let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+            for key in [b"DPart".as_slice(), b"AF", b"DocYantraPrivate"] {
+                assert!(
+                    !page.has(key),
+                    "{operation}: /{} was copied",
+                    String::from_utf8_lossy(key)
+                );
+            }
+            if let Ok(annots) = page.get(b"Annots") {
+                for annot in resolve(&doc, annots).as_array().expect("Annots") {
+                    let annot = resolve(&doc, annot).as_dict().expect("annotation");
+                    let action = resolve(&doc, annot.get(b"A").expect("link action"))
+                        .as_dict()
+                        .expect("action");
+                    assert!(action.has(b"D"), "{operation}: the page destination stays");
+                    assert!(!action.has(b"SD"), "{operation}: /SD was copied");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn page_entries_that_describe_the_page_stay() {
+    let src = pages_pdf(3, |_, _, dicts, _| {
+        let page = &mut dicts[0];
+        page.set("UserUnit", 2);
+        page.set("Tabs", "S");
+        page.set("Dur", 3);
+        page.set("Trans", dictionary! { "S" => "Dissolve" });
+        page.set(
+            "TrimBox",
+            vec![10.into(), 10.into(), 602.into(), 782.into()],
+        );
+        page.set("Rotate", 90);
+        page.set("LastModified", text("D:20261213000000Z"));
+    });
+    for (operation, output) in first_page_outputs(&src) {
+        let doc = Document::load_mem(&output).expect("output loads");
+        let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+        for key in [
+            b"Type".as_slice(),
+            b"MediaBox",
+            b"Contents",
+            b"Resources",
+            b"UserUnit",
+            b"Tabs",
+            b"Dur",
+            b"Trans",
+            b"TrimBox",
+            b"Rotate",
+            b"LastModified",
+        ] {
+            assert!(
+                page.has(key),
+                "{operation}: /{} was lost",
+                String::from_utf8_lossy(key)
+            );
+        }
+    }
+}
+
+#[test]
+fn default_colour_spaces_stay_with_kept_pages() {
+    // Device colours use /DefaultGray, /DefaultRGB and /DefaultCMYK without
+    // naming them, so they stay in every kept resource dictionary.
+    let src = pages_pdf(2, |doc, _, dicts, _| {
+        let profile = |doc: &mut Document, components: i64| {
+            let stream = doc.add_object(Stream::new(
+                dictionary! { "N" => components },
+                b"profile".to_vec(),
+            ));
+            Object::Array(vec!["ICCBased".into(), stream.into()])
+        };
+        let gray = profile(doc, 1);
+        let rgb = profile(doc, 3);
+        let cmyk = profile(doc, 4);
+        let unused = profile(doc, 3);
+        let form = doc.add_object(flate_stream(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+                "Resources" => dictionary! {
+                    "ColorSpace" => dictionary! { "DefaultGray" => gray, "CSUnused" => unused.clone() },
+                },
+            },
+            b"0.5 g 0 0 50 50 re f",
+        ));
+        let pattern = doc.add_object(flate_stream(
+            dictionary! {
+                "Type" => "Pattern",
+                "PatternType" => 1,
+                "PaintType" => 1,
+                "TilingType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                "XStep" => 10,
+                "YStep" => 10,
+                "Resources" => dictionary! { "ColorSpace" => dictionary! { "DefaultCMYK" => cmyk } },
+            },
+            b"0 0 1 0 k 0 0 5 5 re f",
+        ));
+        let content = format!(
+            "BT /F1 24 Tf 72 720 Td ({}) Tj ET 1 0 0 rg 0 0 10 10 re f /Fm1 Do \
+             /Pattern cs /P0 scn 20 20 10 10 re f",
+            marker(1)
+        );
+        let content = doc.add_object(flate_stream(Dictionary::new(), content.as_bytes()));
+        let page = &mut dicts[0];
+        page.set("Contents", content);
+        let resources = page
+            .get_mut(b"Resources")
+            .and_then(Object::as_dict_mut)
+            .expect("page resources");
+        resources.set(
+            "ColorSpace",
+            dictionary! { "DefaultRGB" => rgb, "CSUnused" => unused },
+        );
+        resources.set("XObject", dictionary! { "Fm1" => form });
+        resources.set("Pattern", dictionary! { "P0" => pattern });
+    });
+    let color_spaces = |doc: &Document, holder: &Dictionary| -> Vec<Vec<u8>> {
+        let resources = resolve(doc, holder.get(b"Resources").expect("resources"))
+            .as_dict()
+            .expect("resources dict");
+        resolve(
+            doc,
+            resources.get(b"ColorSpace").expect("colour spaces kept"),
+        )
+        .as_dict()
+        .expect("ColorSpace dict")
+        .iter()
+        .map(|(name, _)| name.clone())
+        .collect()
+    };
+    for (operation, output) in [
+        (
+            "extract",
+            extract_pages(&src, &[1]).expect("extract page 1"),
+        ),
+        ("delete", delete_pages(&src, &[2]).expect("delete page 2")),
+        ("split", split(&src).expect("split").remove(0)),
+    ] {
+        let doc = Document::load_mem(&output).expect("output loads");
+        let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+        assert_eq!(
+            color_spaces(&doc, page),
+            [b"DefaultRGB".to_vec()],
+            "{operation}: page"
+        );
+        let resources = resolve(&doc, page.get(b"Resources").expect("resources"))
+            .as_dict()
+            .expect("resources dict");
+        let entry = |category: &[u8], name: &[u8]| -> Dictionary {
+            let category = resolve(&doc, resources.get(category).expect("category"))
+                .as_dict()
+                .expect("category dict");
+            match resolve(&doc, category.get(name).expect("entry")) {
+                Object::Stream(stream) => stream.dict.clone(),
+                other => panic!("{operation}: expected a stream, got {other:?}"),
+            }
+        };
+        assert_eq!(
+            color_spaces(&doc, &entry(b"XObject", b"Fm1")),
+            [b"DefaultGray".to_vec()],
+            "{operation}: form"
+        );
+        assert_eq!(
+            color_spaces(&doc, &entry(b"Pattern", b"P0")),
+            [b"DefaultCMYK".to_vec()],
+            "{operation}: pattern"
+        );
+    }
+}
+
+#[test]
+fn name_destinations_keep_resolving_through_the_catalog() {
+    // A name (not a string) destination is looked up in the catalog's
+    // /Dests dictionary, so kept entries are written back there.
+    let src = pages_pdf(3, |doc, pages, dicts, catalog| {
+        let dests = doc.add_object(dictionary! {
+            "Chapter2" => vec![pages[1].into(), "Fit".into()],
+            "Chapter3" => vec![pages[2].into(), "Fit".into()],
+        });
+        catalog.set("Dests", dests);
+        let link = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![72.into(), 300.into(), 200.into(), 320.into()],
+            "Dest" => Object::Name(b"Chapter2".to_vec()),
+        });
+        let action = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![72.into(), 260.into(), 200.into(), 280.into()],
+            "A" => dictionary! { "S" => "GoTo", "D" => Object::Name(b"Chapter2".to_vec()) },
+        });
+        dicts[0].set("Annots", vec![link.into(), action.into()]);
+    });
+    let out = extract_pages(&src, &[1, 2]).expect("extract pages 1 and 2");
+    let doc = Document::load_mem(&out).expect("output loads");
+    let dests = resolve(
+        &doc,
+        doc.catalog()
+            .expect("catalog")
+            .get(b"Dests")
+            .expect("catalog /Dests kept"),
+    )
+    .as_dict()
+    .expect("Dests dictionary");
+    let target = dests.get(b"Chapter2").expect("Chapter2 kept");
+    assert_eq!(destination_page(&doc, target), doc.get_pages()[&2]);
+    assert!(
+        !dests.has(b"Chapter3"),
+        "a destination on a dropped page goes"
+    );
+    let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+    let annots = resolve(&doc, page.get(b"Annots").expect("links kept"))
+        .as_array()
+        .expect("Annots");
+    assert_eq!(annots.len(), 2, "both links lead to a kept page");
+    let link = resolve(&doc, &annots[0]).as_dict().expect("link");
+    assert_eq!(
+        link.get(b"Dest").and_then(Object::as_name).ok(),
+        Some(b"Chapter2".as_slice())
+    );
+
+    // Alone, page 1's links lead nowhere and no name survives.
+    let part = split(&src).expect("split").remove(0);
+    let doc = Document::load_mem(&part).expect("part loads");
+    assert!(doc.catalog().expect("catalog").get(b"Dests").is_err());
+    assert!(
+        !recoverable_bytes(&part)
+            .iter()
+            .any(|run| contains(run, b"Chapter")),
+        "no destination name survives in split part 1"
+    );
+}

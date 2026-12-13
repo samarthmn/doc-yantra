@@ -164,7 +164,7 @@ Each PDF export takes `(pdf, options_json)` like `redact_pdf`, where
 | `split_pdf` | `{}` | array of single-page PDFs |
 | `get_metadata` | `{}` | `{ title, author, subject, keywords, creator, producer, hasXmp }`, missing fields `null` |
 | `set_metadata` | `title`, `author`, `subject`, `keywords`, `creator`, `producer`: a string sets, `null` clears, a missing key keeps | PDF bytes |
-| `images_to_pdf(images, options_json)` | `images`: an array of PNG, JPEG, WebP, GIF or TIFF byte arrays, taken the way `merge_pdfs` takes PDFs; options `pageSize` (`letter` default, `letterLandscape`, `a4`), `marginPt` | PDF bytes |
+| `images_to_pdf(images, options_json)` | `images`: an array of PNG, JPEG, WebP, GIF or TIFF byte arrays, taken the way `merge_pdfs` takes PDFs; options `pageSize` (`letter` default, `letterLandscape`, `a4`), `marginPt` (default 54; a wider margin is cut to a third of the shorter page side) | PDF bytes |
 
 Stamps draw upright where the page is seen: `/Rotate` is allowed for and the
 visible box (CropBox within MediaBox) is used. Latin text is set in Helvetica;
@@ -176,12 +176,19 @@ Extract, delete and split rebuild the output from the kept pages only:
 outline items, named destinations, links and the opening action that point at
 a dropped page are removed (kept children of a removed outline item move up),
 page labels are renumbered, form fields keep only widgets on kept pages, and
-resource dictionaries keep only what each kept page draws, so text, pictures
-and forms of dropped pages are gone from every stream, compressed ones
-included. The structure tree, document scripts, attachments and article
-threads are not carried over. Content compressed with a PNG or TIFF predictor
-is read; content that uses a filter the page tools cannot read, or whose
-compressed data is damaged, refuses with `unsupported_feature`.
+resource dictionaries keep only what each kept page draws (plus the page's
+default colour spaces), so text, pictures and forms of dropped pages are gone
+from every stream, compressed ones included. Named destinations of kept pages
+stay where the input had them, in the name tree or the catalog `/Dests`
+dictionary. A kept page keeps only the entries that describe the page itself
+(boxes, content, rotation, transitions, thumbnail, metadata and the like). The
+structure tree (structure destinations included), document parts, document
+scripts, attachments (associated files included) and article threads are not
+carried over. The document information and the document's XMP metadata are
+carried over unchanged; `set_metadata` changes them, and redaction removes
+them. Content compressed with a PNG or TIFF predictor is read; content that
+uses a filter the page tools cannot read, or whose compressed data is damaged,
+refuses with `unsupported_feature`.
 
 `set_metadata` writes the Info dictionary and keeps an existing XMP packet in
 step (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`,
@@ -199,7 +206,7 @@ Limits and errors:
   with `resource_limit`.
 - Bad input gives `invalid_input`: not a PDF, bad JSON or options, an empty
   selection, page 0 or past the end, a repeated page in `order`, deleting every
-  page, bad degrees, position or size.
+  page, bad degrees, position or size, a negative margin.
 - Write operations refuse files protected against opening or against changes
   (owner password only) with `password_protected`; `get_metadata` reads any
   file that opens without a password.

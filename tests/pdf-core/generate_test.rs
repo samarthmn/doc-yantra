@@ -1315,6 +1315,46 @@ fn images_embed_raw_rgb_xobject() {
 }
 
 #[test]
+fn images_clamp_a_margin_too_wide_for_the_page() {
+    // Like the other generators, a margin is clamped to a third of the short
+    // page edge, so a picture is never mirrored or drawn at zero size.
+    let png = make_png_rgba(100, 50);
+    let (w, h) = PageSize::Letter.dimensions_pt();
+    let clamped = w.min(h) / 3.0;
+    let (avail_w, avail_h) = (w - 2.0 * clamped, h - 2.0 * clamped);
+    let scale = (avail_w / 100.0).min(avail_h / 50.0);
+    for margin in [w.min(h) / 2.0, 400.0, 100_000.0] {
+        let opts = DocOptions {
+            page_size: PageSize::Letter,
+            margin_pt: margin,
+            ..DocOptions::default()
+        };
+        let bytes = images_to_pdf(&[&png], &opts).expect("an oversized margin clamps");
+        let content = page_content_str(&load(&bytes), 0);
+        let tokens: Vec<&str> = content.split_whitespace().collect();
+        let cm = tokens
+            .windows(7)
+            .find(|w| w[6] == "cm")
+            .unwrap_or_else(|| panic!("margin {margin}: no cm op: {content}"));
+        let [sw, sh, x, y] = [cm[0], cm[3], cm[4], cm[5]].map(|t| t.parse::<f64>().unwrap());
+        assert!(
+            sw > 0.0 && sh > 0.0,
+            "margin {margin}: drawn at {sw} x {sh}"
+        );
+        assert!((sw - 100.0 * scale).abs() < 0.5, "margin {margin}: sw={sw}");
+        assert!((sh - 50.0 * scale).abs() < 0.5, "margin {margin}: sh={sh}");
+        assert!(
+            x >= clamped - 0.5 && y >= clamped - 0.5,
+            "margin {margin}: inside the clamped margin at {x}, {y}"
+        );
+        assert!(
+            x + sw <= w - clamped + 0.5 && y + sh <= h - clamped + 0.5,
+            "margin {margin}: inside the clamped margin"
+        );
+    }
+}
+
+#[test]
 fn images_zero_inputs_rejected() {
     let err = images_to_pdf(&[], &DocOptions::default()).unwrap_err();
     assert!(matches!(err, PdfCoreError::InvalidInput(_)), "{err:?}");

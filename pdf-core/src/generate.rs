@@ -2572,10 +2572,10 @@ pub fn images_to_pdf(images: &[&[u8]], opts: &DocOptions) -> Result<Vec<u8>> {
             "images_to_pdf requires at least one image".to_string(),
         ));
     }
-    // Validate geometry via the engine constructor (margins, sizes).
-    let _ = LayoutEngine::new(opts)?;
+    // Validate geometry via the engine constructor and use the margin it
+    // clamps to a third of the short page edge, as the other generators do.
+    let margin = LayoutEngine::new(opts)?.margin;
     let (page_w, page_h) = opts.page_size.dimensions_pt();
-    let margin = opts.margin_pt;
     let avail_w = page_w - 2.0 * margin;
     let avail_h = page_h - 2.0 * margin;
 
