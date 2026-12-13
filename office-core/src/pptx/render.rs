@@ -392,7 +392,10 @@ fn render_elem(
                 theme: &rs.theme,
             };
             let mut drawn = Vec::new();
-            let items = diagram.render(&host, frame.w_pt, frame.h_pt, &mut drawn)?;
+            // The frame's flips and its groups' turn all the drawing draws;
+            // the text counts them too, so it is never mirrored.
+            let mirrored = placement.mirrored() != mirrors(frame);
+            let items = diagram.render(&host, frame.w_pt, frame.h_pt, mirrored, &mut drawn)?;
             push_warnings(warnings, drawn);
             let (frame_x, frame_y) = (frame.x_pt + offset.0, frame.y_pt + offset.1);
             let item_start = page.items.len();

@@ -232,8 +232,9 @@ out. It draws that saved drawing, in Word and in PowerPoint with one renderer
   without tabs, end-of-paragraph run properties (`a:endParaRPr`, whose size
   sets an empty paragraph's line) and column spacing with one column. Slide
   text still refuses them. Text without a size is 18 pt. As on slides, the
-  letters are never mirrored, whether a group or the shape itself is
-  flipped, and text taller than its box keeps its anchor.
+  letters are never mirrored, whether the shape, a group in the drawing, the
+  SmartArt frame or a slide group around it is flipped, and text taller than
+  its box keeps its anchor.
 - **Colours.** `a:scrgbClr` and the `a:hueOff`, `a:satOff` and `a:alphaOff`
   transforms (and negative offsets) that Office writes on SmartArt colours
   resolve exactly, wherever DrawingML colours are read. See-through fills,

@@ -36,7 +36,8 @@ const DRAWING_CONTENT_TYPE: &str = "application/vnd.ms-office.drawingml.diagramD
 const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 /// Where the groups around a saved shape put what it draws: their composed
-/// matrix (frame coordinates), and whether their flips together mirror it.
+/// matrix (frame coordinates), and whether their flips, with the host's
+/// mirror around the frame, together mirror it.
 #[derive(Clone, Copy)]
 struct Placed {
     matrix: [f64; 6],
@@ -190,13 +191,17 @@ impl DiagramFallback {
     /// Items are relative to the frame's top-left corner and keep working
     /// when the host moves them: a turned shape is an [`Item::Styled`] group
     /// at the frame's corner whose transform is in frame coordinates, and
-    /// every link stays on the top level. Warnings (soft effects left out,
-    /// font substitutions) go to `warnings`.
+    /// every link stays on the top level. `mirrored` says whether the host
+    /// mirrors what the frame draws (a slide frame's flips and its groups'
+    /// together); the text counts that mirror with the drawing's own flips,
+    /// so it is never drawn mirrored. Warnings (soft effects left out, font
+    /// substitutions) go to `warnings`.
     pub fn render(
         &self,
         host: &dyn DiagramHost,
         width: f64,
         height: f64,
+        mirrored: bool,
         warnings: &mut Vec<Warning>,
     ) -> Result<Vec<Positioned>> {
         let frame = Xfrm {
@@ -208,7 +213,7 @@ impl DiagramFallback {
         let mut out = Vec::new();
         let placed = Placed {
             matrix: IDENTITY,
-            mirrored: false,
+            mirrored,
         };
         self.render_elems(host, &self.elems, placed, frame, &mut out, warnings)?;
         Ok(out)

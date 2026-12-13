@@ -1420,7 +1420,8 @@ fn record_diagram(
     scripts: &mut ScriptScan,
 ) {
     let mut warnings = Vec::new();
-    match diagram.render(host, width, height, &mut warnings) {
+    // A mirror changes no refusal or warning.
+    match diagram.render(host, width, height, false, &mut warnings) {
         Ok(_) => {}
         Err(OfficeError::Unsupported { code, detail }) => profile.add_reason_deduped(code, detail),
         Err(OfficeError::Font(detail)) => {

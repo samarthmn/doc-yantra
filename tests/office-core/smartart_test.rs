@@ -13,7 +13,8 @@ use office_core::layout::{Item, Page, PathCommand, WordDoc, layout_docx};
 use office_core::opc::Package;
 use office_core::pptx::{PptxDoc, render_pptx};
 use office_core::testkit::{
-    SmartArtLink, smartart_drawing, smartart_header_docx, smartart_package, zip_package,
+    SMARTART_EXTENT_EMU, SmartArtLink, smartart_drawing, smartart_header_docx, smartart_package,
+    zip_package,
 };
 use office_core::{ConvertOptions, OfficeError, OfficeFormat, UnsupportedCode, convert, profile};
 
@@ -1804,27 +1805,48 @@ fn check_flipped_text(
 ) {
     for format in FORMATS {
         let bytes = smartart_package(format, drawing, SmartArtLink::Host);
-        converts(format, &bytes, &format!("{format:?} {label}"));
-        let scene = render_scene(format, &bytes);
-        let runs: Vec<&TextRec> = scene
-            .texts
-            .iter()
-            .filter(|run| run.text.contains("Flipped"))
-            .collect();
-        assert!(!runs.is_empty(), "{format:?} {label}: the text is drawn");
-        for run in runs {
-            let [a, b, c, d, _, _] = run.transform.0;
-            assert_eq!(
-                [a, b, c, d].map(|value| value.round()),
-                turn,
-                "{format:?} {label}: the text is not mirrored"
-            );
-            let moved = run.transform.apply(from);
-            assert!(
-                near(moved.0, to.0, 1e-6) && near(moved.1, to.1, 1e-6),
-                "{format:?} {label}: the text box lands at {moved:?}, not {to:?}"
-            );
-        }
+        check_flipped_runs(
+            &format!("{format:?} {label}"),
+            format,
+            &bytes,
+            turn,
+            from,
+            to,
+        );
+    }
+}
+
+/// Asserts that the `format` file `bytes` converts and draws the text
+/// "Flipped" with the linear part `turn`, its transform taking `from` (page
+/// points) to `to`.
+fn check_flipped_runs(
+    label: &str,
+    format: OfficeFormat,
+    bytes: &[u8],
+    turn: [f64; 4],
+    from: (f64, f64),
+    to: (f64, f64),
+) {
+    converts(format, bytes, label);
+    let scene = render_scene(format, bytes);
+    let runs: Vec<&TextRec> = scene
+        .texts
+        .iter()
+        .filter(|run| run.text.contains("Flipped"))
+        .collect();
+    assert!(!runs.is_empty(), "{label}: the text is drawn");
+    for run in runs {
+        let [a, b, c, d, _, _] = run.transform.0;
+        assert_eq!(
+            [a, b, c, d].map(|value| value.round()),
+            turn,
+            "{label}: the text is not mirrored"
+        );
+        let moved = run.transform.apply(from);
+        assert!(
+            near(moved.0, to.0, 1e-6) && near(moved.1, to.1, 1e-6),
+            "{label}: the text box lands at {moved:?}, not {to:?}"
+        );
     }
 }
 
@@ -2001,4 +2023,104 @@ fn text_in_flipped_smartart_groups_is_never_mirrored() {
         box_centre,
         mirrored_about_centre(box_centre, true, true),
     );
+}
+
+/// A deck whose SmartArt frame draws `drawing`, with `frame_flip` on the
+/// frame's `p:xfrm` and, given `group_flip`, in a slide group flipped by it
+/// whose box and child space are both the frame's.
+fn flipped_frame_deck(drawing: &str, frame_flip: &str, group_flip: Option<&str>) -> Vec<u8> {
+    let (cx, cy) = SMARTART_EXTENT_EMU;
+    let slide = "ppt/slides/slide1.xml";
+    let deck = smartart_package(OfficeFormat::Pptx, drawing, SmartArtLink::Host);
+    edited(&deck, |entries| {
+        if !frame_flip.is_empty() {
+            replace_in(
+                entries,
+                slide,
+                "<p:xfrm>",
+                &format!("<p:xfrm {frame_flip}>"),
+            );
+        }
+        if let Some(flip) = group_flip {
+            let group = format!(
+                r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="Group 10"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm {flip}><a:off x="914400" y="914400"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="914400" y="914400"/><a:chExt cx="{cx}" cy="{cy}"/></a:xfrm></p:grpSpPr><p:graphicFrame>"#
+            );
+            replace_in(entries, slide, "<p:graphicFrame>", &group);
+            replace_in(
+                entries,
+                slide,
+                "</p:graphicFrame>",
+                "</p:graphicFrame></p:grpSp>",
+            );
+        }
+    })
+}
+
+#[test]
+fn text_in_flipped_frames_and_slide_groups_is_never_mirrored() {
+    // On a slide the SmartArt frame's flips, and those of the groups around
+    // it, turn everything the drawing draws. They count with the drawing's
+    // own flips, so the text is still never mirrored: a horizontal mirror
+    // only moves it, and a vertical one turns it half a turn. Word frames
+    // have neither.
+    let (flip_h, flip_v, both) = (r#"flipH="1""#, r#"flipV="1""#, r#"flipH="1" flipV="1""#);
+    let (cx, cy) = SMARTART_EXTENT_EMU;
+    // The frame's centre on the page; the group shares the frame's box.
+    let frame_centre = (ORIGIN.0 + pt(cx) / 2.0, ORIGIN.1 + pt(cy) / 2.0);
+    let about_frame = |(x, y): (f64, f64), (flip_h, flip_v): (bool, bool)| {
+        (
+            if flip_h { 2.0 * frame_centre.0 - x } else { x },
+            if flip_v { 2.0 * frame_centre.1 - y } else { y },
+        )
+    };
+    // The saved text box: the box's top-left quarter, centre (194, 169).
+    let quarter = (914_400, 914_400, 1_270_000, 635_000);
+    let box_centre = (194.0, 169.0);
+    let (x, y, w, h) = preset_text_rect("rtTriangle", 200.0, 100.0);
+    let rect_centre = (ORIGIN.0 + 72.0 + x + w / 2.0, ORIGIN.1 + 72.0 + y + h / 2.0);
+    let placements = [
+        // label, frame flip, slide group flip, what they flip together (h, v)
+        ("flipH frame", flip_h, None, (true, false)),
+        ("flipV frame", flip_v, None, (false, true)),
+        ("flipH and flipV frame", both, None, (true, true)),
+        ("frame in a flipH group", "", Some(flip_h), (true, false)),
+        (
+            "flipH frame in a flipH group",
+            flip_h,
+            Some(flip_h),
+            (false, false),
+        ),
+    ];
+    let shapes = [
+        // label, shape flip, text box, the text's centre, the shape's flips
+        // that move the text (h, v)
+        ("flipH shape", flip_h, None, rect_centre, (true, false)),
+        (
+            "plain shape, text box",
+            "",
+            Some(quarter),
+            box_centre,
+            (false, false),
+        ),
+        ("plain shape", "", None, rect_centre, (false, false)),
+    ];
+    for (placement, frame_flip, group_flip, outer) in placements {
+        for (shape, shape_flip, text_box, from, own) in shapes {
+            // All the flips together turn the text half a turn exactly when
+            // they include a vertical one.
+            let turn = if own.1 != outer.1 { HALF_TURN } else { UPRIGHT };
+            check_flipped_runs(
+                &format!("{placement}, {shape}"),
+                OfficeFormat::Pptx,
+                &flipped_frame_deck(
+                    &smartart_drawing(&flipped_triangle(shape_flip, text_box)),
+                    frame_flip,
+                    group_flip,
+                ),
+                turn,
+                from,
+                about_frame(mirrored_about_centre(from, own.0, own.1), outer),
+            );
+        }
+    }
 }

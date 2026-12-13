@@ -2278,8 +2278,9 @@ fn flatten_run(
                         .diagram(rels, rel_id)
                         .map_err(|(code, detail)| OfficeError::unsupported(code, detail))?;
                     let mut drawn = Vec::new();
-                    let items =
-                        diagram.render(&super::assemble::WordDiagramHost(doc), w, h, &mut drawn)?;
+                    // A Word SmartArt frame has no flips.
+                    let host = super::assemble::WordDiagramHost(doc);
+                    let items = diagram.render(&host, w, h, false, &mut drawn)?;
                     for warning in drawn {
                         if !warnings.contains(&warning) {
                             warnings.push(warning);
