@@ -1542,13 +1542,7 @@ pub(crate) fn decode_bounded(
     for (filter, params) in filters.into_iter().zip(params) {
         data = match filter {
             b"FlateDecode" | b"Fl" => unpredict(inflate(&data)?, params)?,
-            b"LZWDecode" | b"LZW" => {
-                let early_change = params
-                    .and_then(|params| params.get(b"EarlyChange").ok())
-                    .and_then(|value| value.as_i64().ok())
-                    .unwrap_or(1);
-                unpredict(lzw(&data, early_change != 0)?, params)?
-            }
+            b"LZWDecode" | b"LZW" => unpredict(lzw(&data, early_change(doc, params)?)?, params)?,
             b"ASCII85Decode" | b"A85" => ascii85(&data)?,
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data)?,
             b"RunLengthDecode" | b"RL" => run_length(&data)?,
@@ -1561,6 +1555,26 @@ pub(crate) fn decode_bounded(
         };
     }
     Ok(data)
+}
+
+/// Whether LZW code sizes change one code early (`/EarlyChange 1`, the
+/// default) or as late as possible (`0`). A value in an object of its own is
+/// followed; any other value is refused, never read as the default.
+fn early_change(
+    doc: &Document,
+    params: Option<&Dictionary>,
+) -> std::result::Result<bool, DecodeError> {
+    let Some(value) = params.and_then(|params| params.get(b"EarlyChange").ok()) else {
+        return Ok(true);
+    };
+    match followed(doc, value) {
+        Some(Object::Null) => Ok(true),
+        Some(Object::Integer(1)) => Ok(true),
+        Some(Object::Integer(0)) => Ok(false),
+        _ => Err(DecodeError::Unsupported(
+            "an unsupported /EarlyChange".into(),
+        )),
+    }
 }
 
 /// A TIFF (2) or PNG (10 to 15) predictor with the sample layout it works on.
@@ -1670,37 +1684,43 @@ fn unpredict(
 }
 
 /// Undoes a PNG predictor: every row starts with a tag naming its filter.
+/// Nothing is sized from `/Columns`: a row (its tag byte and its samples)
+/// longer than the data is refused, and the row above is read back from the
+/// output, which is never longer than the data.
 fn png_unpredict(
     data: &[u8],
     row_bytes: usize,
     pixel_bytes: usize,
 ) -> std::result::Result<Vec<u8>, DecodeError> {
+    let damaged = || DecodeError::Unsupported("damaged predictor data".into());
+    if !data.is_empty() && row_bytes >= data.len() {
+        return Err(damaged());
+    }
     let mut out = Vec::with_capacity(data.len());
-    let mut previous = vec![0u8; row_bytes];
     for chunk in data.chunks(row_bytes + 1) {
         let Some((&tag, raw)) = chunk.split_first() else {
             continue;
         };
         let start = out.len();
+        // Every row before this one is whole, so the row above starts
+        // `row_bytes` earlier; the first row has zeros above it.
+        let above = start.checked_sub(row_bytes);
         for (index, &byte) in raw.iter().enumerate() {
-            let left = match index.checked_sub(pixel_bytes) {
-                Some(before) => out[start + before],
-                None => 0,
-            };
-            let up = previous[index];
-            let up_left = index
-                .checked_sub(pixel_bytes)
-                .map_or(0, |before| previous[before]);
+            let before = index.checked_sub(pixel_bytes);
+            let left = before.map_or(0, |before| out[start + before]);
+            let up = above.map_or(0, |above| out[above + index]);
+            let up_left = above
+                .zip(before)
+                .map_or(0, |(above, before)| out[above + before]);
             out.push(match tag {
                 0 => byte,
                 1 => byte.wrapping_add(left),
                 2 => byte.wrapping_add(up),
                 3 => byte.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
                 4 => byte.wrapping_add(paeth(left, up, up_left)),
-                _ => return Err(DecodeError::Unsupported("damaged predictor data".into())),
+                _ => return Err(damaged()),
             });
         }
-        previous[..raw.len()].copy_from_slice(&out[start..]);
     }
     Ok(out)
 }
@@ -2120,6 +2140,96 @@ mod tests {
     fn lzw_encode(data: &[u8]) -> Vec<u8> {
         let mut encoder = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
         encoder.encode(data).expect("LZW encode")
+    }
+
+    /// `data` LZW-compressed with code sizes changed as late as possible
+    /// (`/EarlyChange 0`).
+    fn lzw_encode_late(data: &[u8]) -> Vec<u8> {
+        let mut encoder = weezl::encode::Encoder::new(weezl::BitOrder::Msb, 8);
+        encoder.encode(data).expect("LZW encode")
+    }
+
+    /// Bytes that rarely repeat, so LZW passes every code size and fills its
+    /// table more than once.
+    fn varied(length: u32) -> Vec<u8> {
+        (0..length)
+            .map(|index| (index.wrapping_mul(2_654_435_761) >> 24) as u8)
+            .collect()
+    }
+
+    #[test]
+    fn a_predictor_row_longer_than_the_data_is_refused() {
+        // A few bytes that claim rows of 100,000,000 bytes: nothing is sized
+        // from /Columns before the data is seen, and a first row (its tag
+        // byte and its samples) the data cannot hold is refused.
+        let claims = |columns: i64, content: Vec<u8>| {
+            stream(
+                dictionary! {
+                    "Filter" => "FlateDecode",
+                    "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => columns },
+                },
+                content,
+            )
+        };
+        let one_row = zlib(&[2, 1, 2, 3]);
+        assert!(refused(&claims(100_000_000, one_row.clone())));
+        assert!(refused(&claims(4, one_row.clone())));
+        // A row the data holds decodes (Up from the zero row above it).
+        assert_eq!(decoded(&claims(3, one_row)), Some(vec![1, 2, 3]));
+        // No data, no rows.
+        assert_eq!(decoded(&claims(100_000_000, zlib(&[]))), Some(Vec::new()));
+    }
+
+    #[test]
+    fn lzw_early_change_is_followed_and_must_be_0_or_1() {
+        let data = varied(6_000);
+        let mut doc = Document::new();
+        let zero = doc.add_object(0);
+        let lzw = |early_change: Option<Object>, content: Vec<u8>| {
+            let mut dict = dictionary! { "Filter" => "LZWDecode" };
+            if let Some(value) = early_change {
+                dict.set("DecodeParms", dictionary! { "EarlyChange" => value });
+            }
+            stream(dict, content)
+        };
+        // /EarlyChange 0, written in place or in an object of its own.
+        for value in [Object::Integer(0), Object::Reference(zero)] {
+            let label = format!("{value:?}");
+            let late = lzw(Some(value), lzw_encode_late(&data));
+            assert_eq!(
+                decode_bounded(&doc, &late).ok(),
+                Some(data.clone()),
+                "{label}"
+            );
+        }
+        // Without it, or null, code sizes change one code early (1).
+        for value in [None, Some(Object::Null), Some(Object::Integer(1))] {
+            let label = format!("{value:?}");
+            let early = lzw(value, lzw_encode(&data));
+            assert_eq!(
+                decode_bounded(&doc, &early).ok(),
+                Some(data.clone()),
+                "{label}"
+            );
+        }
+        // Anything else is refused, never read as the default.
+        for value in [
+            Object::Integer(2),
+            Object::Integer(-1),
+            Object::Real(1.0),
+            Object::Name(b"One".to_vec()),
+            Object::Reference((99, 0)),
+        ] {
+            let label = format!("{value:?}");
+            let early = lzw(Some(value), lzw_encode(&data));
+            assert!(
+                matches!(
+                    decode_bounded(&doc, &early),
+                    Err(DecodeError::Unsupported(_))
+                ),
+                "{label}"
+            );
+        }
     }
 
     #[test]

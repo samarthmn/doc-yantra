@@ -31,7 +31,7 @@ packages:
     resolution: {integrity: sha512-TWlYGD7jmL07Cw40+UmYL64YDifxBfRRHlrJBfot6pIty0sBXRDxVhEHACkS8nyfhq5VgQCIKtLqVCA5uQmPNw==}
 
   '@samarthmn/doc-yantra@0.0.28':
-    resolution: {integrity: sha512-hGTvSGe4JSSC4z7zpiqDzQnLwsjc49Cep7OjMc/9Le9YWcy0jOB2b0JYK+bLlK+Z2drJTX3BL4CSZGMlAbKYZA==}
+    resolution: {integrity: sha512-xJk0dJ2xSizAuaLW3lDF/SYgvkREW1i+tVL1PJFMQ15qonvyB/da5r76G/srLqOQTcxWIm98OKhB3hxrVOWAOA==}
 
   '@types/node@20.19.43':
     resolution: {integrity: sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==}
