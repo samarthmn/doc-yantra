@@ -1,8 +1,8 @@
 {
   "target": "office",
-  "sourceHash": "dce702b3e901e6c8358f2ddb8660ff3c0ed046764d55e4637937d8e22cc5ad72",
+  "sourceHash": "616b6cb6088fdc874783bb8017129fe907a975d51abe71aace31525c9dbce5b6",
   "fileCount": 133,
-  "artifactHash": "806d1b97f99f57721b0c1c436d5b74f04d1836b9b99d696d36fabd83b7a66cf5",
+  "artifactHash": "4134e2bc49cc0b302c88392eb15e50d03e4d518b70e4df8fb3604330b326f8d5",
   "artifactFileCount": 33,
   "artifacts": [
     {
@@ -82,8 +82,8 @@
     },
     {
       "path": "office_core_wasm_bg.wasm",
-      "sha256": "c55ba62b1f3f4d2ccdb78033b55739d7fc6f06ff5bcab628817f715e373b1f56",
-      "byteLength": 5885109
+      "sha256": "26b4280de2207bbac85b9aa0991d1a209ed7a1d27b24d8235a03724b4cd91638",
+      "byteLength": 5885680
     },
     {
       "path": "office_core_wasm_bg.wasm.d.ts",

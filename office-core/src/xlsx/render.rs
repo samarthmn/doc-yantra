@@ -283,20 +283,6 @@ fn render_sheet(
         .into_iter()
         .map(|height| excel_web_logical_row_height(height, scale))
         .collect();
-    let drawing_row_heights: Vec<f64> = row_heights
-        .iter()
-        .enumerate()
-        .map(|(row, height)| {
-            // DrawingML cell markers address the authored worksheet grid, not
-            // the Excel-web print line box used to paint automatic text rows.
-            // Preserve the declared default for anchors while explicit row
-            // heights remain authoritative in both coordinate models.
-            ws.row_heights
-                .get(&(row as u32))
-                .copied()
-                .unwrap_or_else(|| height.max(ws.default_row_height))
-        })
-        .collect();
     let content_w = geometry.content_w / scale;
     let content_h = excel_web_content_height(geometry.content_h, scale);
     let sheet_left = excel_web_sheet_left(geometry.left, scale);
@@ -355,6 +341,7 @@ fn render_sheet(
                     y += title_h;
                 }
             }
+            let rows_top = y;
             while r <= max_row {
                 if ws.hidden_rows.contains(&r) {
                     r += 1;
@@ -387,6 +374,15 @@ fn render_sheet(
                 r += 1;
             }
             let page_row_end = r.saturating_sub(1).max(page_row_start);
+            let grid = CellGrid {
+                left: band_body_left(ws, band, &col_w, sheet_left),
+                top: rows_top,
+                first_col: band.0,
+                first_row: page_row_start,
+                col_widths: &col_w,
+                row_heights: &row_heights,
+                hidden_rows: &ws.hidden_rows,
+            };
             render_drawings(
                 doc,
                 drawings,
@@ -395,8 +391,8 @@ fn render_sheet(
                 page_row_end,
                 min_col,
                 min_row,
-                &col_w,
-                &drawing_row_heights,
+                &grid,
+                sheet_left,
                 geometry,
                 content_w,
                 content_h,
@@ -447,35 +443,24 @@ fn render_paginated_row(
     page: &mut Page,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
-    let mut body_x = x0;
-    if let Some((title_first, title_last)) = ws.print_title_cols
-        && band.0 > title_last
-    {
-        let title_band = (
-            title_first,
-            title_last.min(col_w.len().saturating_sub(1) as u32),
-        );
-        if title_band.0 <= title_band.1 {
-            render_row(
-                doc,
-                ws,
-                cells,
-                &title_band,
-                col_w,
-                row_heights,
-                row,
-                x0,
-                y,
-                h,
-                print_scale,
-                page,
-                warnings,
-            )?;
-            body_x += col_w[title_band.0 as usize..=title_band.1 as usize]
-                .iter()
-                .sum::<f64>();
-        }
+    if let Some(title_band) = title_columns(ws, band, col_w) {
+        render_row(
+            doc,
+            ws,
+            cells,
+            &title_band,
+            col_w,
+            row_heights,
+            row,
+            x0,
+            y,
+            h,
+            print_scale,
+            page,
+            warnings,
+        )?;
     }
+    let body_x = band_body_left(ws, band, col_w, x0);
     render_row(
         doc,
         ws,
@@ -502,8 +487,8 @@ fn render_drawings(
     page_row_end: u32,
     min_col: u32,
     min_row: u32,
-    col_widths: &[f64],
-    row_heights: &[f64],
+    grid: &CellGrid,
+    sheet_left: f64,
     geometry: PageGeometry,
     content_w: f64,
     content_h: f64,
@@ -523,15 +508,14 @@ fn render_drawings(
             page_row_end,
             min_col,
             min_row,
-            col_widths,
-            row_heights,
-            geometry,
+            grid,
         ) else {
             continue;
         };
-        if x < geometry.left
+        // The cell grid starts at `sheet_left`; its bands fit `content_w`.
+        if x < sheet_left
             || y < geometry.top
-            || x + width > geometry.left + content_w + 0.01
+            || x + width > sheet_left + content_w + 0.01
             || y + height > geometry.top + content_h + 0.01
         {
             return Err(OfficeError::unsupported(
@@ -700,7 +684,60 @@ fn render_drawings(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Where a page's cells are drawn: the left edge of the band's first column,
+/// the top of the page's first data row (below any repeated title rows and
+/// the continuation offset), and the column widths, row heights and hidden
+/// rows the cells use. Drawings anchored to cells land on exactly this grid.
+struct CellGrid<'a> {
+    left: f64,
+    top: f64,
+    first_col: u32,
+    first_row: u32,
+    col_widths: &'a [f64],
+    row_heights: &'a [f64],
+    hidden_rows: &'a std::collections::HashSet<u32>,
+}
+
+impl CellGrid<'_> {
+    /// A cell marker's page position: the marked cell's top-left corner as
+    /// the cells are drawn, plus the marker's offsets. Hidden rows take no
+    /// height, as when the cells are drawn.
+    fn point(&self, marker: DrawingMarker) -> (f64, f64) {
+        let columns: f64 = (self.first_col..marker.col)
+            .map(|col| self.col_widths.get(col as usize).copied().unwrap_or(0.0))
+            .sum();
+        let rows: f64 = (self.first_row..marker.row)
+            .filter(|row| !self.hidden_rows.contains(row))
+            .map(|row| self.row_heights.get(row as usize).copied().unwrap_or(0.0))
+            .sum();
+        (
+            self.left + columns + marker.col_off_pt,
+            self.top + rows + marker.row_off_pt,
+        )
+    }
+}
+
+/// The repeated title columns drawn before a band, if any.
+fn title_columns(ws: &Worksheet, band: &(u32, u32), col_w: &[f64]) -> Option<(u32, u32)> {
+    let (first, last) = ws.print_title_cols?;
+    if band.0 <= last {
+        return None;
+    }
+    let last = last.min(col_w.len().saturating_sub(1) as u32);
+    (first <= last).then_some((first, last))
+}
+
+/// The left edge of a band's first column: `sheet_left`, after the repeated
+/// title columns when the band comes after them.
+fn band_body_left(ws: &Worksheet, band: &(u32, u32), col_w: &[f64], sheet_left: f64) -> f64 {
+    match title_columns(ws, band, col_w) {
+        Some((first, last)) => {
+            sheet_left + col_w[first as usize..=last as usize].iter().sum::<f64>()
+        }
+        None => sheet_left,
+    }
+}
+
 fn drawing_page_rect(
     anchor: DrawingAnchor,
     band: &(u32, u32),
@@ -708,17 +745,23 @@ fn drawing_page_rect(
     page_row_end: u32,
     min_col: u32,
     min_row: u32,
-    col_widths: &[f64],
-    row_heights: &[f64],
-    geometry: PageGeometry,
+    grid: &CellGrid,
 ) -> Option<(f64, f64, f64, f64)> {
-    let (sheet_x, sheet_y, width, height) = anchor_rect(anchor, col_widths, row_heights);
     let Some((start_col, start_row)) = anchor_start(anchor) else {
+        let DrawingAnchor::Absolute {
+            x_pt,
+            y_pt,
+            width_pt,
+            height_pt,
+        } = anchor
+        else {
+            return None;
+        };
         return (band.0 == min_col && page_row_start == min_row).then_some((
-            geometry.left + sheet_x,
-            geometry.top + sheet_y,
-            width,
-            height,
+            grid.left + x_pt,
+            grid.top + y_pt,
+            width_pt.max(0.1),
+            height_pt.max(0.1),
         ));
     };
     if !(band.0..=band.1).contains(&start_col)
@@ -726,12 +769,22 @@ fn drawing_page_rect(
     {
         return None;
     }
-    Some((
-        geometry.left + sheet_x - cumulative_columns(col_widths, band.0),
-        geometry.top + sheet_y - cumulative_rows(row_heights, page_row_start),
-        width,
-        height,
-    ))
+    match anchor {
+        DrawingAnchor::TwoCell { from, to } => {
+            let (x, y) = grid.point(from);
+            let (right, bottom) = grid.point(to);
+            Some((x, y, (right - x).max(0.1), (bottom - y).max(0.1)))
+        }
+        DrawingAnchor::OneCell {
+            from,
+            width_pt,
+            height_pt,
+        } => {
+            let (x, y) = grid.point(from);
+            Some((x, y, width_pt.max(0.1), height_pt.max(0.1)))
+        }
+        DrawingAnchor::Absolute { .. } => None,
+    }
 }
 
 fn fill_shape_contours(contours: &[Contour], x: f64, y: f64, color: Rgba, page: &mut Page) {
@@ -878,49 +931,6 @@ fn drawing_last_marker(drawing: &XlsxDrawing) -> Option<(u32, u32)> {
             DrawingAnchor::Absolute { .. } => None,
         },
     }
-}
-
-fn anchor_rect(
-    anchor: DrawingAnchor,
-    col_widths: &[f64],
-    row_heights: &[f64],
-) -> (f64, f64, f64, f64) {
-    match anchor {
-        DrawingAnchor::TwoCell { from, to } => {
-            let (x, y) = marker_position(from, col_widths, row_heights);
-            let (right, bottom) = marker_position(to, col_widths, row_heights);
-            (x, y, (right - x).max(0.1), (bottom - y).max(0.1))
-        }
-        DrawingAnchor::OneCell {
-            from,
-            width_pt,
-            height_pt,
-        } => {
-            let (x, y) = marker_position(from, col_widths, row_heights);
-            (x, y, width_pt.max(0.1), height_pt.max(0.1))
-        }
-        DrawingAnchor::Absolute {
-            x_pt,
-            y_pt,
-            width_pt,
-            height_pt,
-        } => (x_pt, y_pt, width_pt.max(0.1), height_pt.max(0.1)),
-    }
-}
-
-fn marker_position(marker: DrawingMarker, col_widths: &[f64], row_heights: &[f64]) -> (f64, f64) {
-    (
-        cumulative_columns(col_widths, marker.col) + marker.col_off_pt,
-        cumulative_rows(row_heights, marker.row) + marker.row_off_pt,
-    )
-}
-
-fn cumulative_columns(widths: &[f64], before: u32) -> f64 {
-    widths.iter().take(before as usize).sum()
-}
-
-fn cumulative_rows(heights: &[f64], before: u32) -> f64 {
-    heights.iter().take(before as usize).sum()
 }
 
 /// Expands Excel's printable header/footer subset. We intentionally use the
