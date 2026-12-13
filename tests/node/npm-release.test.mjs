@@ -114,22 +114,122 @@ function expectedStage(name) {
   return ["npm", "stage", "publish", tarballName(name), "--registry", NPM_REGISTRY, "--access", "public"];
 }
 
-test("publish workflow uses trusted publishing", () => {
-  const workflow = read(".github/workflows/publish-npm.yml");
-  assert.equal(workflow.match(/^\s*permissions:/gmu)?.length, 1, "exactly one permissions block");
-  const permissions = workflow
-    .match(/^permissions:[ \t]*\n((?:[ \t]+\S.*\n)+)/mu)?.[1]
+// The release workflow's jobs: job id -> the job's lines, without comment lines.
+function workflowJobs(workflow) {
+  const jobs = new Map();
+  let current;
+  for (const line of workflow.slice(workflow.search(/^jobs:[ \t]*$/mu)).split("\n").slice(1)) {
+    const id = /^ {2}([\w-]+):[ \t]*$/u.exec(line)?.[1];
+    if (id) {
+      current = id;
+      jobs.set(id, "");
+    } else if (/^\S/u.test(line)) {
+      break;
+    } else if (current && line.startsWith("    ") && !line.trim().startsWith("#")) {
+      jobs.set(current, `${jobs.get(current)}${line}\n`);
+    }
+  }
+  return jobs;
+}
+
+function jobPermissions(job) {
+  return job
+    .match(/^ {4}permissions:[ \t]*\n((?: {6}\S.*\n)+)/mu)?.[1]
     .split("\n")
-    .map((line) => line.trim())
+    .map((line) => line.replace(/#.*/u, "").trim())
     .filter(Boolean)
     .sort();
-  assert.deepEqual(permissions, ["contents: write", "id-token: write"]);
+}
+
+const RELEASE_JOB_IF =
+  "if: ${{ startsWith(github.ref, 'refs/tags/0.0.') && github.actor == github.repository_owner }}";
+
+test("publish workflow uses trusted publishing", () => {
+  const workflow = read(".github/workflows/publish-npm.yml");
+  const jobs = workflowJobs(workflow);
+  assert.deepEqual([...jobs.keys()], ["verify", "stage"]);
+  // Nothing by default; each job asks for what it needs.
+  assert.match(workflow, /^permissions: \{\}$/mu);
+  assert.equal(workflow.match(/^\s*permissions:/gmu)?.length, 1 + jobs.size, "one permissions block per job");
+  assert.deepEqual(jobPermissions(jobs.get("verify")), ["contents: read"]);
+  assert.deepEqual(jobPermissions(jobs.get("stage")), ["contents: write", "id-token: write"]);
+  assert.equal(workflow.match(/id-token:\s*write/gu)?.length, 1, "only the staging job can ask for the OIDC token");
   assert.doesNotMatch(workflow, /packages:\s*write/u);
   assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN/u);
   assert.doesNotMatch(workflow, /secrets\./u);
   assert.deepEqual(
+    [...jobs.get("stage").matchAll(/registry-url:\s*(\S+)/gu)].map((match) => match[1]),
+    [NPM_REGISTRY],
+  );
+  assert.deepEqual(
     [...workflow.matchAll(/registry-url:\s*(\S+)/gu)].map((match) => match[1]),
     [NPM_REGISTRY],
+    "the verify job needs no publishing registry",
+  );
+});
+
+test("the job that can publish installs and builds nothing but the pinned npm", () => {
+  const jobs = workflowJobs(read(".github/workflows/publish-npm.yml"));
+  assert.deepEqual([...jobs.keys()], ["verify", "stage"]);
+  const verify = jobs.get("verify");
+  const stage = jobs.get("stage");
+  // Both jobs run only for an owner-pushed 0.0.x tag, and staging only after verify passed.
+  assert.ok(verify.includes(`    ${RELEASE_JOB_IF}\n`), "verify job: owner and tag check");
+  assert.ok(stage.includes(`    ${RELEASE_JOB_IF}\n`), "stage job: owner and tag check");
+  assert.match(stage, /^ {4}needs: verify$/mu);
+  for (const [name, job] of jobs) {
+    assert.match(job, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/u, `${name}: commit-on-main check`);
+    assert.match(job, /manifest\.version !== version/u, `${name}: tag and lockstep version check`);
+  }
+
+  // Third-party code that is installed or built fresh runs only in the verify job.
+  for (const step of [
+    "rustup toolchain install 1.89.0",
+    "cargo install --locked --features cli cargo-about@0.9.2",
+    "scripts/generate-rust-license-notices.sh --check",
+    "node scripts/source-fingerprint.mjs pdf --verify pdf-core/wasm/pkg/build-fingerprint.json",
+    "node scripts/source-fingerprint.mjs office --verify office-core/wasm/pkg/build-fingerprint.json",
+    "node scripts/source-fingerprint.mjs adapter --verify packages/dockosha-provider/build-fingerprint.json",
+    "node scripts/wasm-version.mjs verify pdf-core/wasm/Cargo.toml pdf-core/wasm/pkg",
+    "node scripts/wasm-version.mjs verify office-core/wasm/Cargo.toml office-core/wasm/pkg",
+    "node scripts/package-audit.mjs",
+    "node scripts/verify-font-cdn.mjs",
+    "node scripts/create-release-assets.mjs",
+    "node scripts/verify-release-assets.mjs",
+  ]) {
+    assert.ok(verify.includes(step), `verify job is missing: ${step}`);
+  }
+  assert.match(
+    verify,
+    /run: \|\n\s+scripts\/build-adapter\.sh\n\s+git diff --exit-code -- packages\/dockosha-provider\/dist packages\/dockosha-provider\/build-fingerprint\.json\n/u,
+  );
+  const stageRuns = stage.replace("npm install --global npm@11.15.0", "");
+  assert.doesNotMatch(
+    stageRuns,
+    /build-adapter|\bcargo\b|\brustup\b|verify-release-assets|\bnpm (?:install|i|ci|exec|run|update)\b|\bnpx\b|\bpnpm\b|\byarn\b|\bpip\b|\bcurl\b|\bwget\b|\btsc\b/u,
+    "the staging job runs only the pinned npm, git, gh, zip and the repository's own scripts",
+  );
+  assert.deepEqual(
+    [...stage.matchAll(/uses:\s*(\S+)/gu)].map((match) => match[1]),
+    [
+      "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
+      "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
+    ],
+  );
+  assert.match(stage, /npm install --global npm@11\.15\.0/u);
+
+  // The staging job rebuilds the release downloads with first-party code and
+  // uploads them only if they match the ones the verify job installed and ran.
+  assert.match(verify, /^ {6}assets: \$\{\{ steps\.assets\.outputs\.digest \}\}$/mu);
+  assert.match(verify, /^ {8}id: assets$/mu);
+  assert.match(verify, /echo "digest=\$DIGEST" >> "\$GITHUB_OUTPUT"/u);
+  assert.match(stage, /VERIFIED_ASSETS: \$\{\{ needs\.verify\.outputs\.assets \}\}/u);
+  assert.match(stage, /"\$DIGEST" != "\$VERIFIED_ASSETS"/u);
+  const digest = /DIGEST="\$\(.*\)"$/mu;
+  assert.equal(verify.match(digest)?.[0], stage.match(digest)?.[0], "both jobs compute the digest the same way");
+  assert.ok(
+    stage.indexOf("node scripts/create-release-assets.mjs") < stage.indexOf("run: node scripts/publish-npm.mjs"),
+    "the downloads are checked before anything is staged",
   );
 });
 
@@ -245,16 +345,18 @@ test("the adapter lock resolves engines from npmjs.com only", () => {
 
 test("a 0.0.x tag stages the lockstep release on npmjs.com and creates a GitHub release", () => {
   const workflow = read(".github/workflows/publish-npm.yml");
-  const timeoutMinutes = Number(workflow.match(/timeout-minutes:\s*(\d+)/u)?.[1]);
-  assert.ok(timeoutMinutes >= 60, `release job timeout must cover cold Rust builds, found ${timeoutMinutes} minutes`);
+  const jobs = workflowJobs(workflow);
+  const timeoutMinutes = Number(jobs.get("verify")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]);
+  assert.ok(timeoutMinutes >= 60, `verify job timeout must cover cold Rust builds, found ${timeoutMinutes} minutes`);
+  assert.ok(Number(jobs.get("stage")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]) > 0, "stage job timeout");
   assert.match(workflow, /push:\s*\n\s+tags:\s*\n\s+- ["']0\.0\.\*["']/u);
-  assert.match(workflow, /run: node scripts\/publish-npm\.mjs$/mu);
+  assert.match(jobs.get("stage"), /run: node scripts\/publish-npm\.mjs$/mu);
   assert.doesNotMatch(workflow, /node --test|cargo test/u, "test suites run outside publishing");
-  assert.match(workflow, /gh release (?:create|upload)/u);
-  assert.match(workflow, /GH_TOKEN:\s*\$\{\{ github\.token \}\}/u);
-  assert.match(workflow, /run: \|\n\s+scripts\/build-adapter\.sh\n/u);
+  assert.match(jobs.get("stage"), /gh release (?:create|upload)/u);
+  assert.match(jobs.get("stage"), /GH_TOKEN:\s*\$\{\{ github\.token \}\}/u);
+  assert.match(jobs.get("verify"), /run: \|\n\s+scripts\/build-adapter\.sh\n/u);
   assert.match(
-    workflow,
+    jobs.get("verify"),
     /git diff --exit-code -- packages\/dockosha-provider\/dist packages\/dockosha-provider\/build-fingerprint\.json/u,
   );
   assert.doesNotMatch(

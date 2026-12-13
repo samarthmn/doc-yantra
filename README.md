@@ -12,7 +12,7 @@ This repo is DocKosha's **PDF engine** and its distributable
 | `packages/dockosha-provider/`        | The **`@samarthmn/dockosha-provider-docyantra`** TypeScript adapter. Its committed `dist/` and exact engine pins release in lockstep with both wasm engines.                                                                                                                                   |
 | `packages/doc-yantra-fonts/`         | The optional **`@samarthmn/doc-yantra-fonts`** offline pack. It owns the one canonical copy of all 17 hash-pinned distribution fonts and their licences; neither engine package contains font binaries.                                                                                        |
 | `.github/workflows/publish-wasm.yml` | PR/manual readiness checks: rebuilds and audits the four lockstep packages without publishing.                                                                                                                                                                                                 |
-| `.github/workflows/publish-npm.yml`  | Tag-triggered staging of the four packages on npmjs.com (trusted publishing) and GitHub release creation after immutable version and tarball checks; the owner approves each staged package.                                                                                                  |
+| `.github/workflows/publish-npm.yml`  | Tag-triggered staging of the four packages on npmjs.com (trusted publishing) and GitHub release creation after immutable version and tarball checks; the owner approves each staged package. A `verify` job without publish rights runs the checks and builds; only the `stage` job after it can publish.                         |
 | `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/`, `image-core/` and `fidelity/` (Rust integration tests), `failure-list/` (the Office failure list and its `--check`), and `fixtures/` (shared documents, the fidelity corpus and the Office probe files). See [`tests/README.md`](tests/README.md). |
 
 The first-party source and wrapper code is licensed under the AGPL-3.0-or-later
@@ -157,6 +157,17 @@ npmjs.com, and stages all four audited tarballs with `npm stage publish`.
 Nothing is live until the owner approves each one with
 `npm stage approve <stage-id>` and a second factor; the workflow prints every
 stage id with its tarball integrity.
+
+The workflow has two jobs. `verify` can read the repository but cannot
+publish: it checks the tag, the versions and the licence notices, verifies the
+fingerprints, rebuilds the adapter (its `npm install` and `tsc` run here) and
+fails if `dist/` would change, audits the packages, and installs the two
+release downloads into a clean project to try them. `stage` starts only after
+`verify` passes and is the only job that can ask for the trusted-publishing
+token. It installs nothing but the pinned npm and runs only git, gh, zip and
+this repository's own scripts: it checks the tag and versions again, rebuilds
+the downloads and refuses them unless their package checksums match the ones
+`verify` tried, stages the packages and creates the GitHub release.
 
 The release script runs package-integrity and smoke checks before publishing
 the release tag. Full test suites run in the PR/manual readiness workflow.
