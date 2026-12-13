@@ -478,15 +478,22 @@ pub enum StampPosition {
     TopLeft,
 }
 
+/// Longest stamp template accepted, in characters.
+pub const MAX_STAMP_TEMPLATE_CHARS: usize = 256;
+/// Longest Bates prefix or suffix accepted, in characters.
+pub const MAX_BATES_AFFIX_CHARS: usize = 64;
+
 /// Stamps per-page labels (page numbers / Bates numbering) onto `pdf`.
 /// `template` supports `{page}` and `{total}` placeholders; `start_at` offsets
 /// the printed page number (Bates-style sequences use e.g. "DK-{page:06}",
 /// pad width capped at 16 digits).
 ///
-/// Page `/Rotate` is deliberately NOT compensated: labels are placed in
-/// unrotated page space, exactly like DocYantra's pdf-lib implementation
-/// (spec parity), so on a /Rotate 90 page the label appears rotated along
-/// an unexpected edge.
+/// Labels are drawn upright at `position` on the page as displayed: page
+/// `/Rotate` is compensated and the visible box (CropBox within MediaBox) is
+/// used. WinAnsi text uses Helvetica; any other text uses the registered
+/// fonts, and a character no registered font covers fails with
+/// `missing_glyph` rather than printing `?`. Control characters are refused,
+/// and so are protected files (`password_protected`).
 pub fn stamp_page_numbers(
     pdf: &[u8],
     template: &str,
@@ -494,64 +501,276 @@ pub fn stamp_page_numbers(
     font_size_pt: f64,
     start_at: u32,
 ) -> Result<Vec<u8>> {
-    let mut doc = Document::load_mem(pdf)?;
-    crate::meta::guard_object_count(&doc)?;
+    validate_stamp_text(template, "template", MAX_STAMP_TEMPLATE_CHARS)?;
+    if template.is_empty() {
+        return Err(PdfCoreError::InvalidInput(
+            "template must not be empty".to_string(),
+        ));
+    }
+    let mut doc = crate::meta::load_for_write(pdf)?;
     let size = clamp_or(font_size_pt, 4.0, 144.0, 10.0);
     const MARGIN: f64 = 36.0;
 
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
-        "Encoding" => "WinAnsiEncoding",
-    });
-
     let page_ids: Vec<ObjectId> = doc.get_pages().values().copied().collect();
     let total = page_ids.len();
-    for (index, page_id) in page_ids.into_iter().enumerate() {
-        let display = u64::from(start_at) + index as u64;
-        let label = expand_template(template, display, total);
-        let (bx, by, w, h) = page_box(&doc, page_id)?;
-        let font_name = free_resource_name(&doc, page_id, "Font", FONT_RES)?;
-        let text_width = StandardFont::Helvetica.text_width_pt(&label, size);
 
-        let x = bx
-            + match position {
-                StampPosition::BottomLeft | StampPosition::TopLeft => MARGIN,
-                StampPosition::BottomCenter | StampPosition::TopCenter => (w - text_width) / 2.0,
-                StampPosition::BottomRight | StampPosition::TopRight => w - MARGIN - text_width,
-            };
-        let y = by
-            + match position {
-                StampPosition::BottomLeft
-                | StampPosition::BottomCenter
-                | StampPosition::BottomRight => MARGIN,
-                StampPosition::TopLeft | StampPosition::TopCenter | StampPosition::TopRight => {
-                    h - MARGIN
+    // Resolve every label first so one font session covers all pages.
+    struct Label {
+        width: f64,
+        shown: Vec<u8>,
+        glyphs: Option<Vec<EncodedGlyph>>,
+        actual_text: Option<String>,
+    }
+    let mut session = FontSession::new()?;
+    let mut labels = Vec::with_capacity(total);
+    for index in 0..total {
+        let text = expand_template(template, u64::from(start_at) + index as u64, total);
+        let choice = session.resolve(&text)?;
+        let width = choice.text_width_pt(&text, StandardFont::Helvetica, size)?;
+        labels.push(match choice {
+            FontChoice::Standard => Label {
+                width,
+                shown: escape_pdf_text(&text),
+                glyphs: None,
+                actual_text: None,
+            },
+            FontChoice::Embedded(choice) => {
+                let encoded = session.encode(&choice, &text)?;
+                let actual_text = encoded.directional_actual_text().or_else(|| {
+                    text.chars()
+                        .all(|ch| u32::from(ch) <= 0xFFFF)
+                        .then(|| pdfium_actual_text(&text))
+                });
+                Label {
+                    width,
+                    shown: Vec::new(),
+                    glyphs: Some(encoded.glyphs),
+                    actual_text,
                 }
-            };
+            }
+        });
+    }
+    let embedded_fonts = session.finish()?;
+    let standard_font_id = labels.iter().any(|label| label.glyphs.is_none()).then(|| {
+        doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        })
+    });
+    let mut embedded_font_ids = Vec::with_capacity(embedded_fonts.len());
+    for font in &embedded_fonts {
+        embedded_font_ids.push(font.add_to_lopdf(&mut doc)?);
+    }
+
+    for (page_id, label) in page_ids.iter().copied().zip(&labels) {
+        let (bx, by, w, h) = visible_box(&doc, page_id)?;
+        let rotation = page_rotation(&doc, page_id)?;
+        // Displayed size, and the stored-page point and axes of the displayed
+        // page's lower-left corner (the page is shown turned clockwise).
+        let (dw, dh) = if rotation % 180 == 0 { (w, h) } else { (h, w) };
+        let ((ox, oy), (ux, uy), (vx, vy)) = match rotation {
+            90 => ((bx + w, by), (0.0, 1.0), (-1.0, 0.0)),
+            180 => ((bx + w, by + h), (-1.0, 0.0), (0.0, -1.0)),
+            270 => ((bx, by + h), (0.0, -1.0), (1.0, 0.0)),
+            _ => ((bx, by), (1.0, 0.0), (0.0, 1.0)),
+        };
+        let to_page = |u: f64, v: f64| (ox + u * ux + v * vx, oy + u * uy + v * vy);
+        let u = match position {
+            StampPosition::BottomLeft | StampPosition::TopLeft => MARGIN,
+            StampPosition::BottomCenter | StampPosition::TopCenter => (dw - label.width) / 2.0,
+            StampPosition::BottomRight | StampPosition::TopRight => dw - MARGIN - label.width,
+        };
+        let v = match position {
+            StampPosition::BottomLeft
+            | StampPosition::BottomCenter
+            | StampPosition::BottomRight => MARGIN,
+            StampPosition::TopLeft | StampPosition::TopCenter | StampPosition::TopRight => {
+                dh - MARGIN
+            }
+        };
+        let matrix = |u: f64, v: f64| {
+            let (x, y) = to_page(u, v);
+            format!(
+                "{} {} {} {} {} {} Tm\n",
+                fnum(ux),
+                fnum(uy),
+                fnum(vx),
+                fnum(vy),
+                fnum(x),
+                fnum(y)
+            )
+        };
 
         let mut ops: Vec<u8> = Vec::new();
-        push_ops(
-            &mut ops,
-            &format!(
-                "q\nBT\n/{font_name} {} Tf\n0 0 0 rg\n1 0 0 1 {} {} Tm\n",
-                fnum(size),
-                fnum(x),
-                fnum(y),
-            ),
-        );
-        ops.push(b'(');
-        ops.extend_from_slice(&escape_pdf_text(&label));
-        push_ops(&mut ops, ") Tj\nET\nQ\n");
-
-        attach_resources(&mut doc, page_id, &[("Font", font_name.as_str(), font_id)])?;
+        let mut entries: Vec<(String, ObjectId)> = Vec::new();
+        match &label.glyphs {
+            None => {
+                let font_name = free_resource_name(&doc, page_id, "Font", FONT_RES)?;
+                push_ops(
+                    &mut ops,
+                    &format!(
+                        "q\nBT\n/{font_name} {} Tf\n0 0 0 rg\n{}",
+                        fnum(size),
+                        matrix(u, v)
+                    ),
+                );
+                ops.push(b'(');
+                ops.extend_from_slice(&label.shown);
+                push_ops(&mut ops, ") Tj\nET\nQ\n");
+                if let Some(id) = standard_font_id {
+                    entries.push((font_name, id));
+                }
+            }
+            Some(glyphs) => {
+                let mut names = Vec::with_capacity(embedded_font_ids.len());
+                for index in 0..embedded_font_ids.len() {
+                    names.push(free_resource_name(
+                        &doc,
+                        page_id,
+                        "Font",
+                        &format!("DKpnU{}_", index + 1),
+                    )?);
+                }
+                push_ops(&mut ops, "q\n");
+                if let Some(actual_text) = &label.actual_text {
+                    push_ops(&mut ops, "/Span << /ActualText ");
+                    push_utf16be_hex_string(&mut ops, actual_text);
+                    push_ops(&mut ops, " >> BDC\n");
+                }
+                push_ops(&mut ops, "BT\n0 0 0 rg\n");
+                let mut cursor = 0.0;
+                for glyph in glyphs {
+                    let scale = size / glyph.units_per_em;
+                    push_ops(
+                        &mut ops,
+                        &format!(
+                            "/{} {} Tf\n{}",
+                            names[glyph.resource_index],
+                            fnum(size),
+                            matrix(
+                                u + cursor + f64::from(glyph.x_offset) * scale,
+                                v + f64::from(glyph.y_offset) * scale,
+                            )
+                        ),
+                    );
+                    push_hex_string(&mut ops, &glyph.cid.to_be_bytes());
+                    push_ops(&mut ops, " Tj\n");
+                    cursor += f64::from(glyph.x_advance) * scale;
+                }
+                push_ops(&mut ops, "ET\n");
+                if label.actual_text.is_some() {
+                    push_ops(&mut ops, "EMC\n");
+                }
+                push_ops(&mut ops, "Q\n");
+                let used: std::collections::BTreeSet<usize> =
+                    glyphs.iter().map(|glyph| glyph.resource_index).collect();
+                for index in used {
+                    entries.push((names[index].clone(), embedded_font_ids[index]));
+                }
+            }
+        }
+        let entries: Vec<(&str, &str, ObjectId)> = entries
+            .iter()
+            .map(|(name, id)| ("Font", name.as_str(), *id))
+            .collect();
+        attach_resources(&mut doc, page_id, &entries)?;
         wrap_page_content(&mut doc, page_id, ops)?;
     }
 
     let mut out = Vec::new();
     doc.save_to(&mut out)?;
+    crate::assembly::validate_output_pdf(&out, total, "stamp")?;
     Ok(out)
+}
+
+/// Stamps Bates numbers: `<prefix><number padded to digits><suffix>` with
+/// the number counting from `start_at`. Numbers wider than `digits` print in
+/// full. `digits` must be 1 to 16; the prefix and suffix may not contain `{`
+/// or `}` (they would read as placeholders) or control characters.
+pub fn stamp_bates(
+    pdf: &[u8],
+    prefix: &str,
+    suffix: &str,
+    digits: u32,
+    start_at: u32,
+    position: StampPosition,
+    font_size_pt: f64,
+) -> Result<Vec<u8>> {
+    if !(1..=MAX_PAGE_PAD as u32).contains(&digits) {
+        return Err(PdfCoreError::InvalidInput(format!(
+            "digits must be 1 to {MAX_PAGE_PAD}, got {digits}"
+        )));
+    }
+    for (value, what) in [(prefix, "prefix"), (suffix, "suffix")] {
+        validate_stamp_text(value, what, MAX_BATES_AFFIX_CHARS)?;
+        if value.contains(['{', '}']) {
+            return Err(PdfCoreError::InvalidInput(format!(
+                "{what} must not contain {{ or }}"
+            )));
+        }
+    }
+    let template = format!("{prefix}{{page:0{digits}}}{suffix}");
+    stamp_page_numbers(pdf, &template, position, font_size_pt, start_at)
+}
+
+fn validate_stamp_text(text: &str, what: &str, max_chars: usize) -> Result<()> {
+    if text.chars().count() > max_chars {
+        return Err(PdfCoreError::InvalidInput(format!(
+            "{what} is longer than {max_chars} characters"
+        )));
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PdfCoreError::InvalidInput(format!(
+            "{what} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
+/// The page's `/Rotate` (inherited if absent) as 0, 90, 180 or 270; values
+/// that are not multiples of 90 count as 0, as viewers treat them.
+fn page_rotation(doc: &Document, page_id: ObjectId) -> Result<i64> {
+    let rotate = match find_inherited(doc, page_id, b"Rotate")? {
+        Some(Object::Integer(value)) => *value,
+        Some(Object::Real(value)) if value.fract() == 0.0 => *value as i64,
+        _ => 0,
+    };
+    let rotate = rotate.rem_euclid(360);
+    Ok(if rotate % 90 == 0 { rotate } else { 0 })
+}
+
+/// The visible page area: the CropBox clipped to the MediaBox (the MediaBox
+/// alone when there is no usable CropBox), as `(x0, y0, width, height)`.
+fn visible_box(doc: &Document, page_id: ObjectId) -> Result<(f64, f64, f64, f64)> {
+    let media = page_box(doc, page_id)?;
+    let Some(crop) = find_inherited(doc, page_id, b"CropBox")? else {
+        return Ok(media);
+    };
+    let Ok(values) = crop.as_array() else {
+        return Ok(media);
+    };
+    let mut numbers = Vec::with_capacity(4);
+    for value in values {
+        match deref(doc, value)? {
+            Object::Integer(v) => numbers.push(*v as f64),
+            Object::Real(v) => numbers.push(f64::from(*v)),
+            _ => return Ok(media),
+        }
+    }
+    if numbers.len() != 4 {
+        return Ok(media);
+    }
+    let (mx0, my0, mw, mh) = media;
+    let x0 = numbers[0].min(numbers[2]).max(mx0);
+    let y0 = numbers[1].min(numbers[3]).max(my0);
+    let x1 = numbers[0].max(numbers[2]).min(mx0 + mw);
+    let y1 = numbers[1].max(numbers[3]).min(my0 + mh);
+    if x1 - x0 < 1.0 || y1 - y0 < 1.0 {
+        return Ok(media);
+    }
+    Ok((x0, y0, x1 - x0, y1 - y0))
 }
 
 // ---------------------------------------------------------------------------

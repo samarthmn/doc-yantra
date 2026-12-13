@@ -12,6 +12,33 @@ export function apply_watermark(pdf: Uint8Array, watermark_json: string, waterma
  */
 export function csv_to_pdf(csv: Uint8Array): Uint8Array;
 
+/**
+ * A new PDF without `{"pages": [2]}`, rebuilt from the kept pages only.
+ */
+export function delete_pages(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * A new PDF with only `{"pages": [1, 3]}`, in that order, rebuilt from those
+ * pages only.
+ */
+export function extract_pages(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * Reads metadata (options `{}`): `{"title", "author", "subject",
+ * "keywords", "creator", "producer", "hasXmp"}`, missing fields as `null`.
+ * Files that open without a password are read.
+ */
+export function get_metadata(pdf: Uint8Array, options_json: string): any;
+
+/**
+ * One picture per page (PNG, JPEG, WebP, GIF, TIFF), taken the way
+ * `merge_pdfs` takes PDFs. Options: `{"pageSize": "letter" |
+ * "letterLandscape" | "a4", "marginPt": number}`, each optional. More than
+ * 1,000 pictures, a picture over 50 megapixels, or a PDF over 200 MiB fail
+ * with `resource_limit`.
+ */
+export function images_to_pdf(images: Uint8Array[], options_json: string): Uint8Array;
+
 export function init(): void;
 
 /**
@@ -54,6 +81,44 @@ export function redact_pdf_with_report(pdf: Uint8Array, areas_json: string): any
  * this Rust check is defense in depth for direct wasm callers.
  */
 export function register_font(bytes: Uint8Array): void;
+
+/**
+ * Reorders pages to `{"order": [3, 1, 2]}` (every page exactly once).
+ */
+export function reorder_pages(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * Turns `{"pages": [2], "degrees": 90 | 180 | 270}` clockwise.
+ */
+export function rotate_pages(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * Writes metadata `{"title", "author", "subject", "keywords", "creator",
+ * "producer"}`: a string sets, `null` clears, a missing key keeps. An
+ * existing XMP packet is kept in step with the Info dictionary.
+ */
+export function set_metadata(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * Splits a PDF into one PDF per page (options `{}`); returns an array of
+ * byte arrays. More than 1,000 pages, or parts adding up to more than
+ * 200 MiB, fail with `resource_limit`.
+ */
+export function split_pdf(pdf: Uint8Array, options_json: string): any;
+
+/**
+ * Stamps Bates numbers `<prefix><number><suffix>`. Options: `{"prefix",
+ * "suffix", "digits": 1..16, "startAt", "position", "fontSizePt"}`, each
+ * optional (defaults "", "", 6, 1, bottom-right, 10).
+ */
+export function stamp_bates(pdf: Uint8Array, options_json: string): Uint8Array;
+
+/**
+ * Stamps page numbers. Options: `{"template": "Page {page} of {total}",
+ * "position": "bottom-right", "fontSizePt": 6..72, "startAt": 1}`, each
+ * optional (defaults `{page}`, bottom-right, 10, 1).
+ */
+export function stamp_page_numbers(pdf: Uint8Array, options_json: string): Uint8Array;
 
 /**
  * Plain text → PDF.

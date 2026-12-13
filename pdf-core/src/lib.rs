@@ -20,6 +20,7 @@ pub mod meta;
 pub mod output_limit;
 #[cfg(feature = "pdfium")]
 pub mod pdfium;
+pub(crate) mod prune;
 #[cfg(feature = "pdfium")]
 pub mod raster;
 #[cfg(feature = "pdfium")]

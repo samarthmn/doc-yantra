@@ -1256,16 +1256,19 @@ name = "pdf-core"
 version = "0.0.28"
 dependencies = [
  "csv",
+ "flate2",
  "image",
  "image-core",
  "lopdf",
  "pdf-writer",
  "pdfium-render",
  "pulldown-cmark",
+ "roxmltree",
  "subsetter",
  "text-core",
  "thiserror",
  "ttf-parser",
+ "weezl",
 ]
 
 [[package]]

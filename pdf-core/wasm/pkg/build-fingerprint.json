@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "0a571cc016c12648df66612c9bae3e56f3be9965a30e7f2004f0fdf5045ff7d2",
-  "fileCount": 48,
-  "artifactHash": "505a6c2576f542b58b392ed82cf6809b4091dd69adcb77c494b9c0417a0d9f6e",
+  "sourceHash": "936e786d84f7982358380e5f473a75a84ce21d0022e5295c302a2a897aa0b733",
+  "fileCount": 49,
+  "artifactHash": "f08e8ebe3617beca3597d23bbcb0a82596cea0751958bd171ae918f2618f9415",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -22,8 +22,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "248a53eec69c3c76418bd7a040523cf2926332bf471ce79f4c77e8af9e9466c9",
-      "byteLength": 4605
+      "sha256": "1f8b30fc1fd5d1bc853b9f07de35684d5afaadf10d4f2bd0bfe43838e085507a",
+      "byteLength": 4805
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -32,8 +32,8 @@
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",
-      "sha256": "08772b443b86af50badb8619c87fa40bdc4eb1b8b84b0fff10344b2400e4da26",
-      "byteLength": 316329
+      "sha256": "c187315df0557725f83df5a9eb13c35531c544576e172fc613e4819fb1f7eee5",
+      "byteLength": 316392
     },
     {
       "path": "font-manifest.json",
@@ -57,23 +57,23 @@
     },
     {
       "path": "pdf_core_wasm.d.ts",
-      "sha256": "bad618d8139ed3a03e7ba1b2557451dd7ea7ab90318ee8c2b9727d13bb9f008d",
-      "byteLength": 2435
+      "sha256": "1cfcf390bfb5dd8ef095999b63e82088a1da9f51e5d40bf7522621020331d420",
+      "byteLength": 4927
     },
     {
       "path": "pdf_core_wasm.js",
-      "sha256": "7a933c7c689ff68f27f8b1e9f0b19dc54e5db788fa02e4cf0b33d6da4c116b59",
-      "byteLength": 18309
+      "sha256": "5dceae0748902f4bd039e5f2b785e89a284e8aff496ba63862f19bc95abd9a2d",
+      "byteLength": 27481
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "5d0f3764c41d34d876dac073142ebd1a1c67d147cd86b7f8489d0e1c739e1ba1",
-      "byteLength": 6045659
+      "sha256": "b7e1c888c06f3cf8268fa298b16a80d8dadeb8cb6b49efa29dc79123badd36ab",
+      "byteLength": 6643386
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "71cc75aac8324728af86ae65ca2e870526136f9f2440e38a247b6171f49eedc0",
-      "byteLength": 1633
+      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
+      "byteLength": 2712
     },
     {
       "path": "web/package.json",
@@ -82,18 +82,18 @@
     },
     {
       "path": "web/pdf_core_wasm.d.ts",
-      "sha256": "6710de3734587ab47663a706147d9c222227f6e756e0567291b49ce9c3d675c2",
-      "byteLength": 5011
+      "sha256": "80443b4b5c56359660177d800cfb08a4771a334faa7152624af0730484492865",
+      "byteLength": 8582
     },
     {
       "path": "web/pdf_core_wasm.js",
-      "sha256": "e978bd720ea04b4aef9c40f968228e084b7a66275ca864e31e7712a544d4a95b",
-      "byteLength": 21170
+      "sha256": "5c14976e683b8a62921c8b86d9485706efb717b8aada79db3ff140eea605329c",
+      "byteLength": 30032
     },
     {
       "path": "web/pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "71cc75aac8324728af86ae65ca2e870526136f9f2440e38a247b6171f49eedc0",
-      "byteLength": 1633
+      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
+      "byteLength": 2712
     },
     {
       "path": "worker-client.cjs",
@@ -107,18 +107,18 @@
     },
     {
       "path": "worker-ops.cjs",
-      "sha256": "deda86114ce5141ca70a21fc2bde7dbabc2c01fff8bcf0350ab0904e1c22dd16",
-      "byteLength": 1035
+      "sha256": "ca9fac9a446d0becf1f32943fb55e780cedd642ecfe772e394ad605fb0726ff9",
+      "byteLength": 1869
     },
     {
       "path": "worker.d.ts",
-      "sha256": "a236083c5824e37240ddb7a5483d02b2de39d1086a380a8574a34489f981e690",
-      "byteLength": 4760
+      "sha256": "6dd174d373c434d826bf7f62d23b02865675404fc0a9fe565e4f866bc88d5dff",
+      "byteLength": 7775
     },
     {
       "path": "worker.js",
-      "sha256": "c85f108d34aa46e2f82962c715d45609c1d9c22e014a735de361a299e204c863",
-      "byteLength": 16962
+      "sha256": "4277b3d08c821249a88da794ef244625def1e2d9a5dbda7568942c2c1e77dd1b",
+      "byteLength": 20698
     }
   ]
 }

@@ -10,7 +10,7 @@ use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
-use pdf_core::watermark::{Pattern, WatermarkImage, WatermarkSpec};
+use pdf_core::watermark::{Pattern, StampPosition, WatermarkImage, WatermarkSpec};
 use pdf_core::{PdfCoreError, redact_types::RedactArea};
 
 const DEFAULT_COLOR: [u8; 3] = [0x4B, 0x55, 0x63];
@@ -549,6 +549,384 @@ pub fn validate_pdf(pdf: &[u8]) -> Result<String, JsError> {
         serde_json::to_string(&info.version).map_err(internal_err)?,
         info.encrypted
     ))
+}
+
+// ---------------------------------------------------------------------------
+// DK-23: page tools, stamps, metadata and images to PDF. Each PDF export
+// takes `(pdf, options_json)` like `redact_pdf`; page numbers are 1-based.
+// ---------------------------------------------------------------------------
+
+/// Largest options JSON the page-tool exports accept.
+const MAX_OPTIONS_JSON_BYTES: usize = 1024 * 1024;
+/// Most parts `split_pdf` makes and most pictures `images_to_pdf` takes.
+const MAX_PARTS_OR_PICTURES: usize = 1_000;
+/// Longest page list `extract_pages`, `delete_pages`, `reorder_pages` and
+/// `rotate_pages` accept.
+const MAX_PAGE_LIST: usize = 10_000;
+
+fn parse_options<T: serde::de::DeserializeOwned>(
+    pdf_len: usize,
+    options_json: &str,
+    what: &str,
+) -> Result<T, JsError> {
+    guard_input_size(pdf_len, MAX_INPUT_BYTES, "PDF")?;
+    guard_input_size(
+        options_json.len(),
+        MAX_OPTIONS_JSON_BYTES,
+        &format!("{what} options"),
+    )?;
+    serde_json::from_str(options_json).map_err(|e| invalid(&format!("invalid {what} options: {e}")))
+}
+
+fn guard_page_list(len: usize) -> Result<(), JsError> {
+    if len > MAX_PAGE_LIST {
+        return Err(envelope(
+            "resource_limit",
+            &format!("page list has {len} entries, over the {MAX_PAGE_LIST} limit"),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "kebab-case")]
+enum PositionPayload {
+    BottomRight,
+    BottomCenter,
+    BottomLeft,
+    TopRight,
+    TopCenter,
+    TopLeft,
+}
+
+impl From<PositionPayload> for StampPosition {
+    fn from(position: PositionPayload) -> Self {
+        match position {
+            PositionPayload::BottomRight => StampPosition::BottomRight,
+            PositionPayload::BottomCenter => StampPosition::BottomCenter,
+            PositionPayload::BottomLeft => StampPosition::BottomLeft,
+            PositionPayload::TopRight => StampPosition::TopRight,
+            PositionPayload::TopCenter => StampPosition::TopCenter,
+            PositionPayload::TopLeft => StampPosition::TopLeft,
+        }
+    }
+}
+
+const DEFAULT_STAMP_SIZE_PT: f64 = 10.0;
+
+fn stamp_size(font_size_pt: Option<f64>) -> Result<f64, JsError> {
+    let size = font_size_pt.unwrap_or(DEFAULT_STAMP_SIZE_PT);
+    if !size.is_finite() || !(6.0..=72.0).contains(&size) {
+        return Err(invalid("fontSizePt must be between 6 and 72"));
+    }
+    Ok(size)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StampOptions {
+    #[serde(default)]
+    template: Option<String>,
+    #[serde(default)]
+    position: Option<PositionPayload>,
+    #[serde(default)]
+    font_size_pt: Option<f64>,
+    #[serde(default)]
+    start_at: Option<u32>,
+}
+
+/// Stamps page numbers. Options: `{"template": "Page {page} of {total}",
+/// "position": "bottom-right", "fontSizePt": 6..72, "startAt": 1}`, each
+/// optional (defaults `{page}`, bottom-right, 10, 1).
+#[wasm_bindgen]
+pub fn stamp_page_numbers(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: StampOptions = parse_options(pdf.len(), options_json, "stamp")?;
+    let size = stamp_size(options.font_size_pt)?;
+    pdf_core::watermark::stamp_page_numbers(
+        pdf,
+        options.template.as_deref().unwrap_or("{page}"),
+        options.position.map(Into::into).unwrap_or_default(),
+        size,
+        options.start_at.unwrap_or(1),
+    )
+    .map_err(core_err)
+    .and_then(guard_output)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BatesOptions {
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    suffix: Option<String>,
+    #[serde(default)]
+    digits: Option<u32>,
+    #[serde(default)]
+    start_at: Option<u32>,
+    #[serde(default)]
+    position: Option<PositionPayload>,
+    #[serde(default)]
+    font_size_pt: Option<f64>,
+}
+
+/// Stamps Bates numbers `<prefix><number><suffix>`. Options: `{"prefix",
+/// "suffix", "digits": 1..16, "startAt", "position", "fontSizePt"}`, each
+/// optional (defaults "", "", 6, 1, bottom-right, 10).
+#[wasm_bindgen]
+pub fn stamp_bates(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: BatesOptions = parse_options(pdf.len(), options_json, "Bates")?;
+    let size = stamp_size(options.font_size_pt)?;
+    pdf_core::watermark::stamp_bates(
+        pdf,
+        options.prefix.as_deref().unwrap_or(""),
+        options.suffix.as_deref().unwrap_or(""),
+        options.digits.unwrap_or(6),
+        options.start_at.unwrap_or(1),
+        options.position.map(Into::into).unwrap_or_default(),
+        size,
+    )
+    .map_err(core_err)
+    .and_then(guard_output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PagesOptions {
+    pages: Vec<u32>,
+}
+
+/// A new PDF with only `{"pages": [1, 3]}`, in that order, rebuilt from those
+/// pages only.
+#[wasm_bindgen]
+pub fn extract_pages(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: PagesOptions = parse_options(pdf.len(), options_json, "extract")?;
+    guard_page_list(options.pages.len())?;
+    pdf_core::assembly::extract_pages(pdf, &options.pages)
+        .map_err(core_err)
+        .and_then(guard_output)
+}
+
+/// A new PDF without `{"pages": [2]}`, rebuilt from the kept pages only.
+#[wasm_bindgen]
+pub fn delete_pages(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: PagesOptions = parse_options(pdf.len(), options_json, "delete")?;
+    guard_page_list(options.pages.len())?;
+    pdf_core::assembly::delete_pages(pdf, &options.pages)
+        .map_err(core_err)
+        .and_then(guard_output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrderOptions {
+    order: Vec<u32>,
+}
+
+/// Reorders pages to `{"order": [3, 1, 2]}` (every page exactly once).
+#[wasm_bindgen]
+pub fn reorder_pages(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: OrderOptions = parse_options(pdf.len(), options_json, "reorder")?;
+    guard_page_list(options.order.len())?;
+    pdf_core::assembly::reorder_pages(pdf, &options.order)
+        .map_err(core_err)
+        .and_then(guard_output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateOptions {
+    pages: Vec<u32>,
+    degrees: i32,
+}
+
+/// Turns `{"pages": [2], "degrees": 90 | 180 | 270}` clockwise.
+#[wasm_bindgen]
+pub fn rotate_pages(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: RotateOptions = parse_options(pdf.len(), options_json, "rotate")?;
+    guard_page_list(options.pages.len())?;
+    if !matches!(options.degrees, 90 | 180 | 270) {
+        return Err(invalid("degrees must be 90, 180 or 270"));
+    }
+    pdf_core::assembly::rotate_pages(pdf, Some(&options.pages), options.degrees)
+        .map_err(core_err)
+        .and_then(guard_output)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoOptions {}
+
+/// Splits a PDF into one PDF per page (options `{}`); returns an array of
+/// byte arrays. More than 1,000 pages, or parts adding up to more than
+/// 200 MiB, fail with `resource_limit`.
+#[wasm_bindgen]
+pub fn split_pdf(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
+    let _: NoOptions = parse_options(pdf.len(), options_json, "split")?;
+    let parts =
+        pdf_core::assembly::split_limited(pdf, MAX_PARTS_OR_PICTURES, MAX_MERGE_TOTAL_BYTES)
+            .map_err(core_err)?;
+    let array = Array::new();
+    for part in parts {
+        array.push(&Uint8Array::from(part.as_slice()).into());
+    }
+    Ok(array.into())
+}
+
+/// Reads metadata (options `{}`): `{"title", "author", "subject",
+/// "keywords", "creator", "producer", "hasXmp"}`, missing fields as `null`.
+/// Files that open without a password are read.
+#[wasm_bindgen]
+pub fn get_metadata(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
+    let _: NoOptions = parse_options(pdf.len(), options_json, "metadata")?;
+    let report = pdf_core::meta::read_metadata(pdf).map_err(core_err)?;
+    let out = Object::new();
+    let metadata = &report.metadata;
+    for (key, value) in [
+        ("title", &metadata.title),
+        ("author", &metadata.author),
+        ("subject", &metadata.subject),
+        ("keywords", &metadata.keywords),
+        ("creator", &metadata.creator),
+        ("producer", &metadata.producer),
+    ] {
+        let value = value.as_deref().map_or(JsValue::NULL, JsValue::from_str);
+        Reflect::set(&out, &JsValue::from_str(key), &value)
+            .map_err(|_| JsError::new("could not construct metadata"))?;
+    }
+    Reflect::set(
+        &out,
+        &JsValue::from_str("hasXmp"),
+        &JsValue::from_bool(report.has_xmp),
+    )
+    .map_err(|_| JsError::new("could not construct metadata"))?;
+    Ok(out.into())
+}
+
+/// A string sets the field, `null` clears it, a missing key leaves it alone.
+fn field_update<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<pdf_core::meta::FieldUpdate, D::Error> {
+    Ok(match Option::<String>::deserialize(deserializer)? {
+        Some(value) => pdf_core::meta::FieldUpdate::Set(value),
+        None => pdf_core::meta::FieldUpdate::Clear,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MetadataOptions {
+    #[serde(default, deserialize_with = "field_update")]
+    title: pdf_core::meta::FieldUpdate,
+    #[serde(default, deserialize_with = "field_update")]
+    author: pdf_core::meta::FieldUpdate,
+    #[serde(default, deserialize_with = "field_update")]
+    subject: pdf_core::meta::FieldUpdate,
+    #[serde(default, deserialize_with = "field_update")]
+    keywords: pdf_core::meta::FieldUpdate,
+    #[serde(default, deserialize_with = "field_update")]
+    creator: pdf_core::meta::FieldUpdate,
+    #[serde(default, deserialize_with = "field_update")]
+    producer: pdf_core::meta::FieldUpdate,
+}
+
+/// Writes metadata `{"title", "author", "subject", "keywords", "creator",
+/// "producer"}`: a string sets, `null` clears, a missing key keeps. An
+/// existing XMP packet is kept in step with the Info dictionary.
+#[wasm_bindgen]
+pub fn set_metadata(pdf: &[u8], options_json: &str) -> Result<Vec<u8>, JsError> {
+    let options: MetadataOptions = parse_options(pdf.len(), options_json, "metadata")?;
+    let update = pdf_core::meta::MetadataUpdate {
+        title: options.title,
+        author: options.author,
+        subject: options.subject,
+        keywords: options.keywords,
+        creator: options.creator,
+        producer: options.producer,
+    };
+    pdf_core::meta::update_metadata(pdf, &update)
+        .map_err(core_err)
+        .and_then(guard_output)
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "camelCase")]
+enum PageSizePayload {
+    Letter,
+    LetterLandscape,
+    A4,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PictureOptions {
+    #[serde(default)]
+    page_size: Option<PageSizePayload>,
+    #[serde(default)]
+    margin_pt: Option<f64>,
+}
+
+/// One picture per page (PNG, JPEG, WebP, GIF, TIFF), taken the way
+/// `merge_pdfs` takes PDFs. Options: `{"pageSize": "letter" |
+/// "letterLandscape" | "a4", "marginPt": number}`, each optional. More than
+/// 1,000 pictures, a picture over 50 megapixels, or a PDF over 200 MiB fail
+/// with `resource_limit`.
+#[wasm_bindgen]
+pub fn images_to_pdf(
+    images: Vec<js_sys::Uint8Array>,
+    options_json: &str,
+) -> Result<Vec<u8>, JsError> {
+    if images.is_empty() {
+        return Err(invalid("At least one picture is required"));
+    }
+    if images.len() > MAX_PARTS_OR_PICTURES {
+        return Err(envelope(
+            "resource_limit",
+            &format!(
+                "{} pictures, over the {MAX_PARTS_OR_PICTURES} picture limit",
+                images.len()
+            ),
+            None,
+        ));
+    }
+    // Size-check BEFORE copying into linear memory (Y-6).
+    let total: usize = images.iter().map(|p| p.length() as usize).sum();
+    guard_input_size(total, MAX_MERGE_TOTAL_BYTES, "picture set")?;
+    for (index, picture) in images.iter().enumerate() {
+        guard_input_size(
+            picture.length() as usize,
+            MAX_INPUT_BYTES,
+            &format!("picture {}", index + 1),
+        )?;
+    }
+    guard_input_size(
+        options_json.len(),
+        MAX_OPTIONS_JSON_BYTES,
+        "picture options",
+    )?;
+    let options: PictureOptions = serde_json::from_str(options_json)
+        .map_err(|e| invalid(&format!("invalid picture options: {e}")))?;
+    let defaults = pdf_core::generate::DocOptions::default();
+    let opts = pdf_core::generate::DocOptions {
+        page_size: match options.page_size {
+            Some(PageSizePayload::LetterLandscape) => pdf_core::generate::PageSize::LetterLandscape,
+            Some(PageSizePayload::A4) => pdf_core::generate::PageSize::A4,
+            Some(PageSizePayload::Letter) | None => pdf_core::generate::PageSize::Letter,
+        },
+        margin_pt: options.margin_pt.unwrap_or(defaults.margin_pt),
+        ..defaults
+    };
+    let buffers: Vec<Vec<u8>> = images.iter().map(|p| p.to_vec()).collect();
+    let refs: Vec<&[u8]> = buffers.iter().map(Vec::as_slice).collect();
+    pdf_core::generate::images_to_pdf_limited(
+        &refs,
+        &opts,
+        MAX_PARTS_OR_PICTURES,
+        MAX_MERGE_TOTAL_BYTES,
+    )
+    .map_err(core_err)
+    .and_then(guard_output)
 }
 
 #[cfg(test)]

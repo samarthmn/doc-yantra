@@ -143,9 +143,77 @@ with `image_decode_failure`, and a picture over 50 million pixels with
 is reserved. See
 [`office-core/README.md`](office-core/README.md#gif-and-tiff-pictures).
 
+### Page tools, stamps, metadata and images to PDF
+
+The Node and browser builds export these; the worker offers the same as
+`stampPageNumbers`, `stampBates`, `extractPages`, `deletePages`,
+`reorderPages`, `rotatePages`, `splitPdf`, `getMetadata`, `setMetadata` and
+`imagesToPdf` (input `{ pdf, optionsJson }`, or `{ images, optionsJson }`).
+Each PDF export takes `(pdf, options_json)` like `redact_pdf`, where
+`options_json` is a JSON object; unknown keys are refused. Page numbers are
+1-based.
+
+| Export | Options | Returns |
+| --- | --- | --- |
+| `stamp_page_numbers` | `template` (`{page}`, `{total}`, `{page:0N}`; default `{page}`, at most 256 characters), `position` (`bottom-right` default, `bottom-center`, `bottom-left`, `top-right`, `top-center`, `top-left`), `fontSizePt` (6 to 72, default 10), `startAt` (default 1) | PDF bytes |
+| `stamp_bates` | `prefix`, `suffix` (at most 64 characters each, no `{` or `}`), `digits` (1 to 16, default 6; wider numbers print in full), `startAt`, `position`, `fontSizePt` | PDF bytes |
+| `extract_pages` | `pages`: `[1, 3]` in output order; a repeated page becomes a second copy | PDF bytes |
+| `delete_pages` | `pages`: `[2]`; deleting every page is refused | PDF bytes |
+| `reorder_pages` | `order`: `[3, 1, 2]`, every page exactly once | PDF bytes |
+| `rotate_pages` | `pages`: `[2]` (not empty), `degrees`: `90`, `180` or `270` clockwise | PDF bytes |
+| `split_pdf` | `{}` | array of single-page PDFs |
+| `get_metadata` | `{}` | `{ title, author, subject, keywords, creator, producer, hasXmp }`, missing fields `null` |
+| `set_metadata` | `title`, `author`, `subject`, `keywords`, `creator`, `producer`: a string sets, `null` clears, a missing key keeps | PDF bytes |
+| `images_to_pdf(images, options_json)` | `images`: an array of PNG, JPEG, WebP, GIF or TIFF byte arrays, taken the way `merge_pdfs` takes PDFs; options `pageSize` (`letter` default, `letterLandscape`, `a4`), `marginPt` | PDF bytes |
+
+Stamps draw upright where the page is seen: `/Rotate` is allowed for and the
+visible box (CropBox within MediaBox) is used. Latin text is set in Helvetica;
+any other text uses the registered fonts (the worker registers the ones the
+text needs), and a character no font covers fails with `missing_glyph`, never
+`?`. Control characters are refused.
+
+Extract, delete and split rebuild the output from the kept pages only:
+outline items, named destinations, links and the opening action that point at
+a dropped page are removed (kept children of a removed outline item move up),
+page labels are renumbered, form fields keep only widgets on kept pages, and
+resource dictionaries keep only what each kept page draws, so text, pictures
+and forms of dropped pages are gone from every stream, compressed ones
+included. The structure tree, document scripts, attachments and article
+threads are not carried over. Content that uses a filter the page tools cannot
+read refuses with `unsupported_feature`.
+
+`set_metadata` writes the Info dictionary and keeps an existing XMP packet in
+step (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`,
+`pdf:Keywords`, `pdf:Producer`, `xmp:CreatorTool`); other XMP is kept. A file
+without XMP gets none, and a packet that cannot be read is replaced by a new
+one. Values are limited to 32 KiB each.
+
+Limits and errors:
+
+- Inputs: each PDF or picture at most 100 MiB, options JSON at most 1 MiB,
+  page lists at most 10,000 entries; more gives `resource_limit`.
+- `split_pdf` refuses more than 1,000 pages, and `images_to_pdf` more than
+  1,000 pictures, a picture set over 200 MiB, a picture over 50 million pixels
+  or a PDF over 200 MiB (checked from the picture headers before decoding), all
+  with `resource_limit`.
+- Bad input gives `invalid_input`: not a PDF, bad JSON or options, an empty
+  selection, page 0 or past the end, a repeated page in `order`, deleting every
+  page, bad degrees, position or size.
+- Write operations refuse files protected against opening or against changes
+  (owner password only) with `password_protected`; `get_metadata` reads any
+  file that opens without a password.
+- A damaged PDF gives `malformed_container`.
+
+There is no text export: read a PDF's text with pdf.js.
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.
+Its `createPdfTools(engine)` wraps a PDF worker's page tools, stamps, metadata
+and images to PDF as `(input, options) => Promise<…>` functions; each returns
+`{ ok: true, … }` or a failure in the provider's engine-error shape (stamps
+report the `watermark` operation, page tools and metadata `merge`, and images
+to PDF `conversion`).
 
 ```js
 const pdf = require("@samarthmn/doc-yantra");

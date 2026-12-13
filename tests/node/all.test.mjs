@@ -8,6 +8,7 @@ import "./font-cdn-tools.test.mjs";
 import "./npm-release.test.mjs";
 import "./license-metadata.test.mjs";
 import "./redact-package.test.mjs";
+import "./pdf-exports.test.mjs";
 import "./worker-pdf.test.mjs";
 import "./worker-office.test.mjs";
 import "./worker-client-contract.test.mjs";

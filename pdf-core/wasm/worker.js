@@ -23,6 +23,8 @@ const MAX_JSON_ITEMS = 100_000;
 const MAX_PAGE_COUNT = 10_000;
 const MAX_RANGE_COUNT = 10_000;
 const MAX_FONT_BYTES = 32 * 1024 * 1024;
+const MAX_OPTIONS_JSON_BYTES = 1024 * 1024;
+const MAX_PICTURE_COUNT = 1_000;
 const FONT_ORDER = fontManifest.fonts.map(({ file }) => file);
 const FONT_ENTRIES = new Map(fontManifest.fonts.map((entry) => [entry.file, entry]));
 const LIBERATION_STYLE_FONTS = [
@@ -301,6 +303,26 @@ function parseBoundedJson(value, label, maxBytes, invocation, expected) {
   return parsed;
 }
 
+/** `{ pdf, optionsJson }` for the page-tool operations; `optionsJson` must be
+ * a JSON object (it may be omitted where every option is optional). */
+function validatePdfOptions(invocation, snapshot, optionsOptional) {
+  const { pdf } = snapshot;
+  cap(binaryLength(pdf, 'pdf'), MAX_INPUT_BYTES, 'PDF');
+  const optionsJson = snapshot.optionsJson === undefined && optionsOptional ? '{}' : snapshot.optionsJson;
+  parseBoundedJson(optionsJson, 'optionsJson', MAX_OPTIONS_JSON_BYTES, invocation, 'object');
+  return { pdf, optionsJson };
+}
+
+/** The text a stamp will draw, for choosing which fonts to register. */
+function stampText(optionsJson, keys) {
+  try {
+    const options = JSON.parse(optionsJson);
+    return keys.map((key) => (typeof options[key] === 'string' ? options[key] : '')).join('');
+  } catch {
+    return '';
+  }
+}
+
 function clientDeadlineCheck(invocation) {
   if (Date.now() >= invocation.deadlineAt) {
     throw operationDeadlineError(invocation);
@@ -428,6 +450,65 @@ function createPdfEngineWorker(options = {}) {
       const { pdf } = snapshot;
       cap(binaryLength(pdf, 'pdf'), MAX_INPUT_BYTES, 'PDF');
       return { pdf };
+      });
+    },
+    stampPageNumbers(input) {
+      return invokeWithFonts(client, fontProvider, resolvedFonts, 'stampPageNumbers', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true),
+        (snapshot) => stampText(snapshot.optionsJson ?? '{}', ['template']));
+    },
+    stampBates(input) {
+      return invokeWithFonts(client, fontProvider, resolvedFonts, 'stampBates', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true),
+        (snapshot) => stampText(snapshot.optionsJson ?? '{}', ['prefix', 'suffix']));
+    },
+    extractPages(input) {
+      return invokeValidated(client, 'extractPages', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    deletePages(input) {
+      return invokeValidated(client, 'deletePages', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    reorderPages(input) {
+      return invokeValidated(client, 'reorderPages', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    rotatePages(input) {
+      return invokeValidated(client, 'rotatePages', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    splitPdf(input) {
+      return invokeValidated(client, 'splitPdf', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true));
+    },
+    getMetadata(input) {
+      return invokeValidated(client, 'getMetadata', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true));
+    },
+    setMetadata(input) {
+      return invokeValidated(client, 'setMetadata', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    imagesToPdf(input) {
+      return invokeValidated(client, 'imagesToPdf', input, (invocation, snapshot) => {
+      const images = requireDataArray(snapshot.images, 'images');
+      if (images.length === 0) {
+        throw errorFor('invalid_input', 'images must be a non-empty array');
+      }
+      if (images.length > MAX_PICTURE_COUNT) {
+        throw errorFor('resource_limit', `images has ${images.length} pictures, over the ${MAX_PICTURE_COUNT} picture limit`);
+      }
+      let total = 0;
+      for (let index = 0; index < images.length; index++) {
+        const length = binaryLength(images[index], `images[${index}]`);
+        cap(length, MAX_INPUT_BYTES, `picture ${index + 1}`);
+        total += length;
+      }
+      cap(total, MAX_MERGE_TOTAL_BYTES, 'picture set');
+      const optionsJson = snapshot.optionsJson === undefined ? '{}' : snapshot.optionsJson;
+      parseBoundedJson(optionsJson, 'optionsJson', MAX_OPTIONS_JSON_BYTES, invocation, 'object');
+      return { images, optionsJson };
       });
     },
     close: () => client.close(),

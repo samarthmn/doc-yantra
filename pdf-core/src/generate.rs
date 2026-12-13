@@ -2502,6 +2502,66 @@ fn render_code_block(eng: &mut LayoutEngine, code: &str, base: f64, indent: f64)
 // images_to_pdf
 // ---------------------------------------------------------------------------
 
+/// [`images_to_pdf`] with limits: more than `max_images` pictures, a picture
+/// over 50 megapixels, or a PDF over `max_output_bytes` fail with
+/// [`PdfCoreError::ResourceLimit`]. Sizes are checked from the picture
+/// headers before anything is decoded (pages hold raw RGB, three bytes per
+/// pixel), and the finished PDF is checked again.
+pub fn images_to_pdf_limited(
+    images: &[&[u8]],
+    opts: &DocOptions,
+    max_images: usize,
+    max_output_bytes: usize,
+) -> Result<Vec<u8>> {
+    if images.len() > max_images {
+        return Err(PdfCoreError::ResourceLimit(format!(
+            "{} pictures; the limit is {max_images}",
+            images.len()
+        )));
+    }
+    let mut projected: u64 = 0;
+    for (index, bytes) in images.iter().enumerate() {
+        let Some((width, height)) = picture_dimensions(bytes) else {
+            continue;
+        };
+        let pixels = u64::from(width) * u64::from(height);
+        if pixels > image_core::MAX_PICTURE_PIXELS {
+            return Err(PdfCoreError::ResourceLimit(format!(
+                "picture {} is {width}x{height}, over the 50-megapixel limit",
+                index + 1
+            )));
+        }
+        projected = projected.saturating_add(pixels * 3);
+        if projected > max_output_bytes as u64 {
+            return Err(PdfCoreError::ResourceLimit(format!(
+                "the pictures would make a PDF over the {max_output_bytes}-byte limit"
+            )));
+        }
+    }
+    let output = images_to_pdf(images, opts)?;
+    if output.len() > max_output_bytes {
+        return Err(PdfCoreError::ResourceLimit(format!(
+            "the PDF is {} bytes, over the {max_output_bytes}-byte limit",
+            output.len()
+        )));
+    }
+    Ok(output)
+}
+
+/// Picture dimensions read from the header alone, when they can be read.
+fn picture_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    match image_core::sniff(bytes) {
+        Some(image_core::PictureKind::Gif | image_core::PictureKind::Tiff) => {
+            image_core::picture_size(bytes).ok()
+        }
+        _ => image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok(),
+    }
+}
+
 /// One image per page, scaled to fit within the page margins while
 /// preserving aspect ratio. Accepts PNG/JPEG/WebP bytes, and GIF (first
 /// frame) and TIFF (page 1) bytes through `image-core`; the bytes, not a

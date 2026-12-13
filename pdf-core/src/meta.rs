@@ -97,80 +97,152 @@ pub fn page_sizes(pdf: &[u8]) -> Result<Vec<(f64, f64)>> {
 }
 
 /// Reads the document information dictionary.
+///
+/// Files that open without a password (including owner-locked files with an
+/// empty user password) are read; files protected against opening are
+/// refused with [`PdfCoreError::PasswordProtected`].
 pub fn get_metadata(pdf: &[u8]) -> Result<PdfMetadata> {
-    let doc = load_doc(pdf)?;
-    ensure_not_encrypted(pdf, &doc, false)?;
-    let mut meta = PdfMetadata::default();
+    read_metadata(pdf).map(|report| report.metadata)
+}
 
-    let info = match doc.trailer.get(b"Info") {
-        Ok(obj) => match doc.dereference(obj) {
-            Ok((_, Object::Dictionary(dict))) => Some(dict),
-            _ => None,
-        },
-        Err(_) => None,
-    };
+/// One metadata field in a [`MetadataUpdate`]: left alone, removed, or set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FieldUpdate {
+    #[default]
+    Keep,
+    Clear,
+    Set(String),
+}
 
-    if let Some(info) = info {
-        meta.title = read_text_value(&doc, info, b"Title");
-        meta.author = read_text_value(&doc, info, b"Author");
-        meta.subject = read_text_value(&doc, info, b"Subject");
-        meta.keywords = read_text_value(&doc, info, b"Keywords");
-        meta.creator = read_text_value(&doc, info, b"Creator");
-        meta.producer = read_text_value(&doc, info, b"Producer");
+impl FieldUpdate {
+    fn from_value(value: &Option<String>) -> Self {
+        match value {
+            Some(text) => FieldUpdate::Set(text.clone()),
+            None => FieldUpdate::Clear,
+        }
     }
+}
 
-    Ok(meta)
+/// A metadata edit: each field is kept, cleared or set independently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MetadataUpdate {
+    pub title: FieldUpdate,
+    pub author: FieldUpdate,
+    pub subject: FieldUpdate,
+    pub keywords: FieldUpdate,
+    pub creator: FieldUpdate,
+    pub producer: FieldUpdate,
+}
+
+impl MetadataUpdate {
+    fn fields(&self) -> [(&'static str, &FieldUpdate); 6] {
+        [
+            ("Title", &self.title),
+            ("Author", &self.author),
+            ("Subject", &self.subject),
+            ("Keywords", &self.keywords),
+            ("Creator", &self.creator),
+            ("Producer", &self.producer),
+        ]
+    }
+}
+
+/// The Info-dictionary fields plus whether the catalog carries an XMP packet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MetadataReport {
+    pub metadata: PdfMetadata,
+    pub has_xmp: bool,
+}
+
+/// Longest metadata value accepted, in UTF-8 bytes.
+pub const MAX_METADATA_VALUE_BYTES: usize = 32 * 1024;
+
+/// Reads the Info dictionary and reports whether an XMP packet exists.
+pub fn read_metadata(pdf: &[u8]) -> Result<MetadataReport> {
+    let doc = load_for_read(pdf)?;
+    Ok(MetadataReport {
+        metadata: info_metadata(&doc),
+        has_xmp: xmp_stream_id(&doc).is_some(),
+    })
 }
 
 /// Writes the document information dictionary (None fields are removed).
 ///
-/// Errors with [`PdfCoreError::Unsupported`] on encrypted input (any flavor,
-/// including owner-locked files with an empty user password): re-saving via
-/// lopdf would either destroy the document or silently strip its encryption.
+/// Errors with [`PdfCoreError::PasswordProtected`] on encrypted input (any
+/// flavor, including owner-locked files with an empty user password):
+/// re-saving via lopdf would either destroy the document or silently strip
+/// its encryption. An existing XMP packet is updated to match.
 pub fn set_metadata(pdf: &[u8], metadata: &PdfMetadata) -> Result<Vec<u8>> {
-    let mut doc = load_doc(pdf)?;
-    ensure_never_encrypted(pdf, &doc, true)?;
+    update_metadata(
+        pdf,
+        &MetadataUpdate {
+            title: FieldUpdate::from_value(&metadata.title),
+            author: FieldUpdate::from_value(&metadata.author),
+            subject: FieldUpdate::from_value(&metadata.subject),
+            keywords: FieldUpdate::from_value(&metadata.keywords),
+            creator: FieldUpdate::from_value(&metadata.creator),
+            producer: FieldUpdate::from_value(&metadata.producer),
+        },
+    )
+}
+
+/// Applies `update` to the Info dictionary and keeps an existing XMP packet in
+/// step (title, author, subject, keywords, creator tool and producer). A file
+/// without XMP gets none; a packet that cannot be parsed is replaced by a
+/// fresh one holding the resulting Info values.
+pub fn update_metadata(pdf: &[u8], update: &MetadataUpdate) -> Result<Vec<u8>> {
+    for (key, field) in update.fields() {
+        if let FieldUpdate::Set(text) = field
+            && text.len() > MAX_METADATA_VALUE_BYTES
+        {
+            return Err(PdfCoreError::InvalidInput(format!(
+                "{key} is longer than {MAX_METADATA_VALUE_BYTES} bytes"
+            )));
+        }
+    }
+    let mut doc = load_for_write(pdf)?;
 
     // Locate the existing Info dictionary (reference or inline) if any.
     let info_ref = match doc.trailer.get(b"Info") {
         Ok(Object::Reference(id)) => Some(*id),
         _ => None,
     };
-
     if let Some(id) = info_ref {
         match doc.objects.get_mut(&id) {
-            Some(Object::Dictionary(dict)) => apply_metadata(dict, metadata),
+            Some(Object::Dictionary(dict)) => apply_update(dict, update),
             _ => {
                 // Dangling or non-dictionary target: replace with a fresh dict.
                 let mut dict = Dictionary::new();
-                apply_metadata(&mut dict, metadata);
+                apply_update(&mut dict, update);
                 doc.objects.insert(id, Object::Dictionary(dict));
             }
         }
     } else if matches!(doc.trailer.get(b"Info"), Ok(Object::Dictionary(_))) {
         if let Ok(Object::Dictionary(dict)) = doc.trailer.get_mut(b"Info") {
-            apply_metadata(dict, metadata);
+            apply_update(dict, update);
         }
     } else {
         let mut dict = Dictionary::new();
-        apply_metadata(&mut dict, metadata);
+        apply_update(&mut dict, update);
         let id = doc.add_object(Object::Dictionary(dict));
         doc.trailer.set("Info", Object::Reference(id));
     }
 
+    let resulting = info_metadata(&doc);
+    sync_xmp(&mut doc, &resulting)?;
     save_doc(&mut doc)
 }
 
 /// Recompresses streams and prunes unreferenced objects. Returns bytes that
 /// are typically smaller than the input (never corrupted, occasionally equal).
 ///
-/// Errors with [`PdfCoreError::Unsupported`] on encrypted input (any flavor,
-/// including owner-locked files with an empty user password): pruning an
+/// Errors with [`PdfCoreError::PasswordProtected`] on encrypted input (any
+/// flavor, including owner-locked files with an empty user password): pruning an
 /// undecrypted object table would discard every page, and re-saving a
 /// transparently-decrypted one would strip its encryption.
 pub fn compress(pdf: &[u8]) -> Result<Vec<u8>> {
     let mut doc = load_doc(pdf)?;
-    ensure_never_encrypted(pdf, &doc, true)?;
+    ensure_never_encrypted(pdf, &doc)?;
     // Flate-compress stream contents (lopdf only applies the filter when the
     // compressed form is actually smaller).
     doc.compress();
@@ -220,6 +292,65 @@ pub fn encrypt(pdf: &[u8], user_pw: &str, owner_pw: &str) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// The Info-dictionary fields of a loaded document.
+fn info_metadata(doc: &Document) -> PdfMetadata {
+    let mut meta = PdfMetadata::default();
+    let info = match doc.trailer.get(b"Info") {
+        Ok(obj) => match doc.dereference(obj) {
+            Ok((_, Object::Dictionary(dict))) => Some(dict),
+            _ => None,
+        },
+        Err(_) => None,
+    };
+    if let Some(info) = info {
+        meta.title = read_text_value(doc, info, b"Title");
+        meta.author = read_text_value(doc, info, b"Author");
+        meta.subject = read_text_value(doc, info, b"Subject");
+        meta.keywords = read_text_value(doc, info, b"Keywords");
+        meta.creator = read_text_value(doc, info, b"Creator");
+        meta.producer = read_text_value(doc, info, b"Producer");
+    }
+    meta
+}
+
+const ENCRYPTED_MSG: &str = "encrypted PDF; decrypt before processing";
+
+/// Refuses empty input and bytes without a `%PDF-` header anywhere (the same
+/// rule lopdf's reader uses) with [`PdfCoreError::InvalidInput`], so callers
+/// can tell "not a PDF" apart from a damaged PDF.
+pub(crate) fn ensure_pdf_header(pdf: &[u8]) -> Result<()> {
+    if pdf.is_empty() {
+        return Err(PdfCoreError::InvalidInput("empty input".to_string()));
+    }
+    if find(pdf, b"%PDF-").is_none() {
+        return Err(PdfCoreError::InvalidInput("input is not a PDF".to_string()));
+    }
+    Ok(())
+}
+
+/// Loads a PDF that a write operation will rewrite. Files protected against
+/// opening or against changes (owner password only) are refused with
+/// [`PdfCoreError::PasswordProtected`].
+pub(crate) fn load_for_write(pdf: &[u8]) -> Result<Document> {
+    ensure_pdf_header(pdf)?;
+    let doc = load_doc(pdf)?;
+    ensure_never_encrypted(pdf, &doc)?;
+    Ok(doc)
+}
+
+/// Loads a PDF for reading: files that open without a password are read
+/// (owner-locked files included); files protected against opening are refused
+/// with [`PdfCoreError::PasswordProtected`].
+pub(crate) fn load_for_read(pdf: &[u8]) -> Result<Document> {
+    ensure_pdf_header(pdf)?;
+    let doc = load_doc(pdf)?;
+    let empty_user_password_decrypted = doc.was_encrypted() && !doc.is_encrypted();
+    if is_encrypted_doc(pdf, &doc) && !empty_user_password_decrypted {
+        return Err(PdfCoreError::PasswordProtected(ENCRYPTED_MSG.to_string()));
+    }
+    Ok(doc)
+}
 
 /// Loads `pdf` with lopdf, retrying once on parse failure with the buffer
 /// truncated to just after the LAST `%%EOF` marker. Real-world files gain
@@ -276,14 +407,12 @@ pub(crate) fn ensure_not_encrypted(pdf: &[u8], doc: &Document, write_op: bool) -
     Ok(())
 }
 
-fn ensure_never_encrypted(pdf: &[u8], doc: &Document, write_op: bool) -> Result<()> {
-    const MSG: &str = "encrypted PDF; decrypt before processing";
+/// Refuses any encrypted input, owner-locked files included, with
+/// [`PdfCoreError::PasswordProtected`]: rewriting would either destroy the
+/// document or silently strip its protection.
+pub(crate) fn ensure_never_encrypted(pdf: &[u8], doc: &Document) -> Result<()> {
     if is_encrypted_doc(pdf, doc) {
-        return Err(if write_op {
-            PdfCoreError::Unsupported(MSG.to_string())
-        } else {
-            PdfCoreError::InvalidInput(MSG.to_string())
-        });
+        return Err(PdfCoreError::PasswordProtected(ENCRYPTED_MSG.to_string()));
     }
     Ok(())
 }
@@ -465,22 +594,240 @@ fn pdf_doc_char(b: u8) -> char {
     }
 }
 
-fn apply_metadata(dict: &mut Dictionary, metadata: &PdfMetadata) {
-    apply_field(dict, "Title", &metadata.title);
-    apply_field(dict, "Author", &metadata.author);
-    apply_field(dict, "Subject", &metadata.subject);
-    apply_field(dict, "Keywords", &metadata.keywords);
-    apply_field(dict, "Creator", &metadata.creator);
-    apply_field(dict, "Producer", &metadata.producer);
-}
-
-fn apply_field(dict: &mut Dictionary, key: &str, value: &Option<String>) {
-    match value {
-        Some(text) => dict.set(key, encode_pdf_text(text)),
-        None => {
-            dict.remove(key.as_bytes());
+fn apply_update(dict: &mut Dictionary, update: &MetadataUpdate) {
+    for (key, field) in update.fields() {
+        match field {
+            FieldUpdate::Keep => {}
+            FieldUpdate::Clear => {
+                dict.remove(key.as_bytes());
+            }
+            FieldUpdate::Set(text) => dict.set(key, encode_pdf_text(text)),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// XMP packets
+// ---------------------------------------------------------------------------
+
+const RDF_NS: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
+const DC_NS: &str = "http://purl.org/dc/elements/1.1/";
+const PDF_NS: &str = "http://ns.adobe.com/pdf/1.3/";
+const XMP_NS: &str = "http://ns.adobe.com/xap/1.0/";
+/// Largest XMP packet read back for patching (decoded bytes).
+const MAX_XMP_BYTES: usize = 16 * 1024 * 1024;
+
+/// The XMP properties that mirror Info fields; every other property is kept.
+const MANAGED_XMP: [(&str, &str); 7] = [
+    (DC_NS, "title"),
+    (DC_NS, "creator"),
+    (DC_NS, "description"),
+    (DC_NS, "subject"),
+    (PDF_NS, "Keywords"),
+    (PDF_NS, "Producer"),
+    (XMP_NS, "CreatorTool"),
+];
+
+fn xmp_stream_id(doc: &Document) -> Option<lopdf::ObjectId> {
+    let catalog = doc.catalog().ok()?;
+    let id = catalog.get(b"Metadata").ok()?.as_reference().ok()?;
+    matches!(doc.get_object(id), Ok(Object::Stream(_))).then_some(id)
+}
+
+/// Rewrites the catalog's XMP packet (if any) so its managed properties match
+/// `meta`.
+fn sync_xmp(doc: &mut Document, meta: &PdfMetadata) -> Result<()> {
+    let Some(id) = xmp_stream_id(doc) else {
+        return Ok(());
+    };
+    let packet = match doc.get_object(id) {
+        Ok(Object::Stream(stream)) => decode_xmp(stream),
+        _ => None,
+    };
+    let rewritten = packet
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .and_then(|text| patch_xmp(&text, meta))
+        .unwrap_or_else(|| fresh_xmp(meta));
+    if let Ok(Object::Stream(stream)) = doc.get_object_mut(id) {
+        stream.dict.remove(b"Filter");
+        stream.dict.remove(b"DecodeParms");
+        stream.set_content(rewritten.into_bytes());
+        // Metadata stays readable to tools that scan files for packets.
+        stream.allows_compression = false;
+    }
+    Ok(())
+}
+
+/// The packet bytes, or `None` when they cannot be read within the budget.
+fn decode_xmp(stream: &lopdf::Stream) -> Option<Vec<u8>> {
+    use std::io::Read;
+    match stream.dict.get(b"Filter") {
+        Err(_) => (stream.content.len() <= MAX_XMP_BYTES).then(|| stream.content.clone()),
+        Ok(filter) => {
+            let name = match filter {
+                Object::Name(name) => Some(name.as_slice()),
+                Object::Array(items) if items.len() == 1 => items[0].as_name().ok(),
+                _ => None,
+            }?;
+            if name != b"FlateDecode" || stream.dict.get(b"DecodeParms").is_ok() {
+                return None;
+            }
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(stream.content.as_slice())
+                .take(MAX_XMP_BYTES as u64 + 1)
+                .read_to_end(&mut out)
+                .ok()?;
+            (out.len() <= MAX_XMP_BYTES).then_some(out)
+        }
+    }
+}
+
+fn is_managed(namespace: Option<&str>, name: &str) -> bool {
+    MANAGED_XMP
+        .iter()
+        .any(|(ns, local)| namespace == Some(*ns) && *local == name)
+}
+
+/// Removes the managed properties (element and attribute forms) from every
+/// top-level `rdf:Description` and adds one Description holding `meta`.
+/// Returns `None` when the packet is not well-formed XMP.
+fn patch_xmp(text: &str, meta: &PdfMetadata) -> Option<String> {
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let rdf = doc
+        .descendants()
+        .find(|node| node.has_tag_name((RDF_NS, "RDF")))?;
+    let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut about: Option<String> = None;
+    for description in rdf
+        .children()
+        .filter(|node| node.has_tag_name((RDF_NS, "Description")))
+    {
+        if about.is_none() {
+            about = description.attribute((RDF_NS, "about")).map(str::to_string);
+        }
+        for attribute in description.attributes() {
+            if is_managed(attribute.namespace(), attribute.name()) {
+                cuts.push(attribute.range());
+            }
+        }
+        for property in description.children().filter(|node| node.is_element()) {
+            let tag = property.tag_name();
+            if is_managed(tag.namespace(), tag.name()) {
+                cuts.push(property.range());
+            }
+        }
+    }
+    // Insert just before the closing `</…RDF>` tag.
+    let rdf_range = rdf.range();
+    let close = text[rdf_range.clone()].rfind("</")? + rdf_range.start;
+    cuts.sort_by_key(|range| range.start);
+    let mut out = String::with_capacity(text.len() + 1024);
+    let mut cursor = 0;
+    for cut in cuts {
+        if cut.start < cursor {
+            return None;
+        }
+        out.push_str(&text[cursor..cut.start]);
+        cursor = cut.end;
+    }
+    if close < cursor {
+        return None;
+    }
+    out.push_str(&text[cursor..close]);
+    out.push_str(&xmp_description(about.as_deref().unwrap_or(""), meta));
+    out.push_str(&text[close..]);
+    Some(out)
+}
+
+fn fresh_xmp(meta: &PdfMetadata) -> String {
+    format!(
+        "<?xpacket begin=\"\u{FEFF}\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>\n\
+         <x:xmpmeta xmlns:x=\"adobe:ns:meta/\">\n\
+         <rdf:RDF xmlns:rdf=\"{RDF_NS}\">\n{}</rdf:RDF>\n\
+         </x:xmpmeta>\n\
+         <?xpacket end=\"w\"?>",
+        xmp_description("", meta)
+    )
+}
+
+/// One `rdf:Description` holding the managed properties that have values.
+fn xmp_description(about: &str, meta: &PdfMetadata) -> String {
+    let mut body = String::new();
+    if let Some(title) = &meta.title {
+        body.push_str(&format!(
+            "<dc:title><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:title>\n",
+            xml_escape(title)
+        ));
+    }
+    if let Some(author) = &meta.author {
+        body.push_str(&format!(
+            "<dc:creator><rdf:Seq><rdf:li>{}</rdf:li></rdf:Seq></dc:creator>\n",
+            xml_escape(author)
+        ));
+    }
+    if let Some(subject) = &meta.subject {
+        body.push_str(&format!(
+            "<dc:description><rdf:Alt><rdf:li xml:lang=\"x-default\">{}</rdf:li></rdf:Alt></dc:description>\n",
+            xml_escape(subject)
+        ));
+    }
+    if let Some(keywords) = &meta.keywords {
+        body.push_str(&format!(
+            "<pdf:Keywords>{}</pdf:Keywords>\n",
+            xml_escape(keywords)
+        ));
+        let words: Vec<&str> = keywords
+            .split([',', ';'])
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .collect();
+        if !words.is_empty() {
+            body.push_str("<dc:subject><rdf:Bag>");
+            for word in words {
+                body.push_str(&format!("<rdf:li>{}</rdf:li>", xml_escape(word)));
+            }
+            body.push_str("</rdf:Bag></dc:subject>\n");
+        }
+    }
+    if let Some(creator) = &meta.creator {
+        body.push_str(&format!(
+            "<xmp:CreatorTool>{}</xmp:CreatorTool>\n",
+            xml_escape(creator)
+        ));
+    }
+    if let Some(producer) = &meta.producer {
+        body.push_str(&format!(
+            "<pdf:Producer>{}</pdf:Producer>\n",
+            xml_escape(producer)
+        ));
+    }
+    if body.is_empty() {
+        return String::new();
+    }
+    format!(
+        "<rdf:Description rdf:about=\"{}\" xmlns:rdf=\"{RDF_NS}\" xmlns:dc=\"{DC_NS}\" \
+         xmlns:pdf=\"{PDF_NS}\" xmlns:xmp=\"{XMP_NS}\">\n{body}</rdf:Description>\n",
+        xml_escape(about)
+    )
+}
+
+/// Escapes text for XML content and attribute values. Characters XML 1.0
+/// cannot carry (most C0 controls) are dropped.
+fn xml_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Encodes a metadata value as a PDF text string (ISO 32000-1 §7.9.2.2):

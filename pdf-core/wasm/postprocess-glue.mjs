@@ -9,14 +9,25 @@ const PDF_MARKER = "DOC_YANTRA_PDF_PRECOPY_GUARD_V1";
 const PDF_GUARD_CALL = "guardRedactPdfInput(pdf, areas_json);";
 const WEB_WASM_URL = "new URL('pdf_core_wasm_bg.wasm', import.meta.url)";
 const ROOT_WASM_URL = "new URL('../pdf_core_wasm_bg.wasm', import.meta.url)";
+const PDF_OPTIONS_GUARD_CALL = "guardPdfOptionsInput(pdf, options_json);";
 const INPUT_GUARDS = new Map([
   ["apply_watermark", "guardWatermarkInput(pdf, watermark_json, watermark_image);"],
   ["csv_to_pdf", "guardByteInput(csv, \"CSV\");"],
+  ["delete_pages", PDF_OPTIONS_GUARD_CALL],
+  ["extract_pages", PDF_OPTIONS_GUARD_CALL],
+  ["get_metadata", PDF_OPTIONS_GUARD_CALL],
+  ["images_to_pdf", "guardImagesInput(images, options_json);"],
   ["markdown_to_pdf", "guardStringInput(markdown, \"Markdown\");"],
   ["merge_pdfs", "guardMergeInput(pdfs, watermark_json, watermark_image);"],
   ["page_count", "guardByteInput(pdf, \"PDF\");"],
   ["redact_pdf", PDF_GUARD_CALL],
   ["redact_pdf_with_report", PDF_GUARD_CALL],
+  ["reorder_pages", PDF_OPTIONS_GUARD_CALL],
+  ["rotate_pages", PDF_OPTIONS_GUARD_CALL],
+  ["set_metadata", PDF_OPTIONS_GUARD_CALL],
+  ["split_pdf", PDF_OPTIONS_GUARD_CALL],
+  ["stamp_bates", PDF_OPTIONS_GUARD_CALL],
+  ["stamp_page_numbers", PDF_OPTIONS_GUARD_CALL],
   ["text_to_pdf", "guardStringInput(text, \"text\");"],
   ["validate_pdf", "guardByteInput(pdf, \"PDF\");"],
 ]);
@@ -89,6 +100,26 @@ function guardMergeInput(pdfs, watermark_json, watermark_image) {
     }
     if (watermark_json != null) guardStringInput(watermark_json, "watermark JSON");
     if (watermark_image != null) guardByteInput(watermark_image, "watermark image");
+}
+
+function guardPdfOptionsInput(pdf, options_json) {
+    guardByteInput(pdf, "PDF");
+    guardStringInput(options_json, "options JSON");
+}
+
+function guardImagesInput(images, options_json) {
+    if (images.length > 1000) {
+        throw dyResourceLimitError(\`\${images.length} pictures, over the 1000 picture limit\`);
+    }
+    let total = 0;
+    for (const image of images) {
+        guardByteInput(image, "picture");
+        total += image.byteLength;
+        if (total > DOC_YANTRA_MERGE_PRECOPY_LIMIT_V1) {
+            throw dyResourceLimitError("picture set is over the 200 MiB in-process limit");
+        }
+    }
+    guardStringInput(options_json, "options JSON");
 }
 
 function guardRedactPdfInput(pdf, areas_json) {
