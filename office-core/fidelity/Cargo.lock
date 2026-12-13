@@ -1268,7 +1268,6 @@ dependencies = [
  "text-core",
  "thiserror",
  "ttf-parser",
- "weezl",
 ]
 
 [[package]]
