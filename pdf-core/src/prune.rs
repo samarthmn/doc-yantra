@@ -560,7 +560,7 @@ impl<'a> Source<'a> {
     }
 
     fn decode(&self, stream: &Stream, id: ObjectId) -> Result<Vec<u8>> {
-        let decoded = decode_bounded(stream).map_err(|error| match error {
+        let decoded = decode_bounded(self.doc, stream).map_err(|error| match error {
             DecodeError::Limit => PdfCoreError::ResourceLimit(format!(
                 "content stream {} {} decodes past the {} MiB page-tool limit",
                 id.0,
@@ -1445,24 +1445,46 @@ pub(crate) enum DecodeError {
     Unsupported(String),
 }
 
+/// A stream dictionary value with references followed. A reference that
+/// leads nowhere gives `None`: it is malformed, never an absent entry.
+fn followed<'d>(doc: &'d Document, object: &'d Object) -> Option<&'d Object> {
+    let mut current = object;
+    for _ in 0..MAX_DEPTH {
+        match current {
+            Object::Reference(id) => current = doc.get_object(*id).ok()?,
+            _ => return Some(current),
+        }
+    }
+    None
+}
+
 /// The stream's filter names, in decoding order.
-fn stream_filters(stream: &Stream) -> std::result::Result<Vec<&[u8]>, DecodeError> {
+fn stream_filters<'d>(
+    doc: &'d Document,
+    stream: &'d Stream,
+) -> std::result::Result<Vec<&'d [u8]>, DecodeError> {
     let malformed = || DecodeError::Unsupported("a malformed /Filter".into());
-    match stream.dict.get(b"Filter") {
-        Err(_) => Ok(Vec::new()),
-        Ok(Object::Name(name)) => Ok(vec![name.as_slice()]),
-        Ok(Object::Array(items)) => items
+    let Ok(filter) = stream.dict.get(b"Filter") else {
+        return Ok(Vec::new());
+    };
+    match followed(doc, filter) {
+        Some(Object::Name(name)) => Ok(vec![name.as_slice()]),
+        Some(Object::Array(items)) => items
             .iter()
-            .map(|item| item.as_name().map_err(|_| malformed()))
+            .map(|item| {
+                followed(doc, item)
+                    .and_then(|item| item.as_name().ok())
+                    .ok_or_else(malformed)
+            })
             .collect(),
-        Ok(_) => Err(malformed()),
+        _ => Err(malformed()),
     }
 }
 
 /// True when the stream's last filter is an image codec (JPEG, JPEG 2000,
 /// JBIG2 or CCITT fax), so it decodes to pixels.
-pub(crate) fn ends_in_image_codec(stream: &Stream) -> bool {
-    stream_filters(stream).is_ok_and(|filters| {
+pub(crate) fn ends_in_image_codec(doc: &Document, stream: &Stream) -> bool {
+    stream_filters(doc, stream).is_ok_and(|filters| {
         filters.last().is_some_and(|filter| {
             matches!(
                 *filter,
@@ -1473,37 +1495,46 @@ pub(crate) fn ends_in_image_codec(stream: &Stream) -> bool {
 }
 
 /// Each filter's `/DecodeParms` dictionary, if it has one.
-fn filter_params(
-    stream: &Stream,
+fn filter_params<'d>(
+    doc: &'d Document,
+    stream: &'d Stream,
     filters: usize,
-) -> std::result::Result<Vec<Option<&Dictionary>>, DecodeError> {
+) -> std::result::Result<Vec<Option<&'d Dictionary>>, DecodeError> {
     let malformed = || DecodeError::Unsupported("a malformed /DecodeParms".into());
-    match stream.dict.get(b"DecodeParms") {
-        Err(_) | Ok(Object::Null) => Ok(vec![None; filters]),
+    let Ok(params) = stream.dict.get(b"DecodeParms") else {
+        return Ok(vec![None; filters]);
+    };
+    match followed(doc, params) {
+        Some(Object::Null) => Ok(vec![None; filters]),
         // One dictionary for several filters is ambiguous once it sets a
         // predictor.
-        Ok(Object::Dictionary(dict)) => {
+        Some(Object::Dictionary(dict)) => {
             if filters > 1 && Predictor::of(Some(dict))?.is_some() {
                 return Err(malformed());
             }
             Ok(vec![Some(dict); filters])
         }
-        Ok(Object::Array(items)) => (0..filters)
-            .map(|index| match items.get(index) {
-                None | Some(Object::Null) => Ok(None),
-                Some(Object::Dictionary(dict)) => Ok(Some(dict)),
-                Some(_) => Err(malformed()),
-            })
+        Some(Object::Array(items)) => (0..filters)
+            .map(
+                |index| match items.get(index).map(|item| followed(doc, item)) {
+                    None | Some(Some(Object::Null)) => Ok(None),
+                    Some(Some(Object::Dictionary(dict))) => Ok(Some(dict)),
+                    Some(_) => Err(malformed()),
+                },
+            )
             .collect(),
-        Ok(_) => Err(malformed()),
+        _ => Err(malformed()),
     }
 }
 
 /// Decodes every filter of `stream` within the size budget. A filter it
 /// cannot decode and damaged data are errors, never a partial result.
-pub(crate) fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
-    let filters = stream_filters(stream)?;
-    let params = filter_params(stream, filters.len())?;
+pub(crate) fn decode_bounded(
+    doc: &Document,
+    stream: &Stream,
+) -> std::result::Result<Vec<u8>, DecodeError> {
+    let filters = stream_filters(doc, stream)?;
+    let params = filter_params(doc, stream, filters.len())?;
     let mut data = stream.content.clone();
     if data.len() > MAX_STREAM_DECODED_BYTES {
         return Err(DecodeError::Limit);
@@ -1963,11 +1994,14 @@ mod tests {
     }
 
     fn decoded(stream: &Stream) -> Option<Vec<u8>> {
-        decode_bounded(stream).ok()
+        decode_bounded(&Document::new(), stream).ok()
     }
 
     fn refused(stream: &Stream) -> bool {
-        matches!(decode_bounded(stream), Err(DecodeError::Unsupported(_)))
+        matches!(
+            decode_bounded(&Document::new(), stream),
+            Err(DecodeError::Unsupported(_))
+        )
     }
 
     #[test]
@@ -2150,13 +2184,33 @@ mod tests {
             hex.clone(),
         );
         assert_eq!(decoded(&chained), Some(text.clone()));
+        // References are followed, from the stream and from inside its arrays.
+        let mut doc = Document::new();
+        let params_id = doc.add_object(params());
+        let flate_id = doc.add_object(Object::Name(b"FlateDecode".to_vec()));
+        for dict in [
+            dictionary! { "Filter" => flate_id, "DecodeParms" => params_id },
+            dictionary! {
+                "Filter" => vec![Object::Reference(flate_id)],
+                "DecodeParms" => vec![Object::Reference(params_id)],
+            },
+        ] {
+            let label = format!("{dict:?}");
+            let referenced = stream(dict, zlib(&predicted));
+            assert_eq!(
+                decode_bounded(&doc, &referenced).ok(),
+                Some(text.clone()),
+                "{label}"
+            );
+        }
         let refusals = [
             // One dictionary with a predictor for two filters is ambiguous.
             dictionary! {
                 "Filter" => vec!["ASCIIHexDecode".into(), "FlateDecode".into()],
                 "DecodeParms" => params(),
             },
-            // The decoder cannot follow references.
+            // A reference that leads nowhere is malformed, never "no
+            // parameters".
             dictionary! { "Filter" => "FlateDecode", "DecodeParms" => (7, 0) },
             dictionary! {
                 "Filter" => "FlateDecode",
@@ -2194,7 +2248,14 @@ mod tests {
 
     #[test]
     fn image_codecs_are_recognised_by_the_last_filter() {
-        let with = |filter: Object| stream(dictionary! { "Filter" => filter }, Vec::new());
+        let mut doc = Document::new();
+        let dct = doc.add_object(Object::Name(b"DCTDecode".to_vec()));
+        let codec = |filter: Object| {
+            ends_in_image_codec(
+                &doc,
+                &stream(dictionary! { "Filter" => filter }, Vec::new()),
+            )
+        };
         for name in [
             "DCTDecode",
             "DCT",
@@ -2203,15 +2264,19 @@ mod tests {
             "CCITTFaxDecode",
             "CCF",
         ] {
-            assert!(ends_in_image_codec(&with(name.into())), "{name}");
+            assert!(codec(name.into()), "{name}");
         }
-        assert!(ends_in_image_codec(&with(
-            vec!["FlateDecode".into(), "DCTDecode".into()].into()
-        )));
-        assert!(!ends_in_image_codec(&with(
+        assert!(codec(vec!["FlateDecode".into(), "DCTDecode".into()].into()));
+        assert!(codec(dct.into()), "a filter in its own object");
+        assert!(codec(vec!["FlateDecode".into(), dct.into()].into()));
+        assert!(!codec(
             vec!["DCTDecode".into(), "FlateDecode".into()].into()
-        )));
-        assert!(!ends_in_image_codec(&with("FlateDecode".into())));
-        assert!(!ends_in_image_codec(&stream(dictionary! {}, Vec::new())));
+        ));
+        assert!(!codec("FlateDecode".into()));
+        assert!(!codec((99, 0).into()), "a reference that leads nowhere");
+        assert!(!ends_in_image_codec(
+            &doc,
+            &stream(dictionary! {}, Vec::new())
+        ));
     }
 }

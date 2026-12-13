@@ -1056,6 +1056,42 @@ fn default_colour_spaces_stay_with_kept_pages() {
 }
 
 #[test]
+fn content_with_parameters_in_their_own_object_keeps_its_resources() {
+    // Page 1's content uses the PNG Sub predictor, and its /DecodeParms sit
+    // in an object of their own: the page tools follow the reference, read
+    // the names the content uses and keep the font it draws with.
+    let src = pages_pdf(3, |doc, _, dicts, _| {
+        let content = format!("BT /F1 24 Tf 72 720 Td ({}) Tj ET", marker(1));
+        let mut predicted = Vec::new();
+        for row in content.as_bytes().chunks(8) {
+            predicted.push(1);
+            let mut left = 0u8;
+            for &byte in row {
+                predicted.push(byte.wrapping_sub(left));
+                left = byte;
+            }
+        }
+        let params = doc.add_object(dictionary! { "Predictor" => 12, "Columns" => 8 });
+        let content = doc.add_object(flate_stream(
+            dictionary! { "DecodeParms" => params },
+            &predicted,
+        ));
+        dicts[0].set("Contents", content);
+    });
+    for (operation, output) in first_page_outputs(&src) {
+        let doc = Document::load_mem(&output).expect("output loads");
+        let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+        let resources = resolve(&doc, page.get(b"Resources").expect("resources"))
+            .as_dict()
+            .expect("resources dict");
+        let fonts = resolve(&doc, resources.get(b"Font").expect("fonts kept"))
+            .as_dict()
+            .expect("font dict");
+        assert!(fonts.has(b"F1"), "{operation}: /F1 kept");
+    }
+}
+
+#[test]
 fn name_destinations_keep_resolving_through_the_catalog() {
     // A name (not a string) destination is looked up in the catalog's
     // /Dests dictionary, so kept entries are written back there.

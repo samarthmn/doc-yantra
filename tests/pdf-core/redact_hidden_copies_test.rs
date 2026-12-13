@@ -821,6 +821,49 @@ fn streams_the_re_check_cannot_read_fail_closed() {
 }
 
 #[test]
+fn referenced_filters_and_parameters_are_followed() {
+    // A stream's filter or its parameters may sit in objects of their own;
+    // the re-check follows them, so it reads the copy and still skips
+    // picture data.
+    let script = format!("var hidden = '{SECRET}';");
+    let predicted = png_predicted(script.as_bytes(), 8, 1);
+    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+        let params = doc.add_object(dictionary! { "Predictor" => 12, "Columns" => 8 });
+        let script = doc.add_object(flate_stream(
+            dictionary! { "DecodeParms" => params },
+            &predicted,
+        ));
+        catalog.set(
+            "Names",
+            dictionary! {
+                "JavaScript" => dictionary! {
+                    "Names" => vec![
+                        Object::string_literal("init"),
+                        dictionary! { "S" => "JavaScript", "JS" => script }.into(),
+                    ],
+                },
+            },
+        );
+    });
+    assert_fails_closed(
+        redact_pure(&input, &[top_band()]),
+        "redacted text",
+        "parameters in their own object",
+    );
+
+    let mut picture = vec![0xFF, 0xD8, 0xFF, 0xFE];
+    picture.extend_from_slice(SECRET.as_bytes());
+    picture.extend_from_slice(&[0xFF, 0xD9]);
+    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+        let filter = doc.add_object(Object::Name(b"DCTDecode".to_vec()));
+        let stream = doc.add_object(Stream::new(dictionary! { "Filter" => filter }, picture));
+        catalog.set("DocYantraPicture", stream);
+    });
+    redact_pure(&input, &[top_band()])
+        .unwrap_or_else(|error| panic!("a picture filter in its own object: refused: {error:?}"));
+}
+
+#[test]
 fn image_codec_streams_are_neither_decoded_nor_refused() {
     // JPEG, JPEG 2000, JBIG2 and CCITT fax data decode to pixels, never to
     // text a reader shows; like image samples, the re-check skips them, even

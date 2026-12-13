@@ -876,6 +876,7 @@ pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[Stri
     };
     let scope = PageScope::of(document)?;
     let mut search = Search {
+        document,
         matcher,
         stream_budget: MAX_SEARCHED_STREAM_BYTES,
     };
@@ -1155,7 +1156,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
         let Ok(Object::Stream(content)) = document.get_object(stream) else {
             continue;
         };
-        let names = match decode_bounded(content) {
+        let names = match decode_bounded(document, content) {
             Ok(data) => {
                 budget = budget.checked_sub(data.len()).ok_or_else(too_much)?;
                 Some(scan_names(&data))
@@ -1390,7 +1391,9 @@ enum Place {
     Object(ObjectId),
 }
 
-struct Search {
+struct Search<'a> {
+    /// Where references in a stream's /Filter and /DecodeParms lead.
+    document: &'a Document,
     matcher: Matcher,
     stream_budget: usize,
 }
@@ -1409,7 +1412,7 @@ impl Place {
     }
 }
 
-impl Search {
+impl Search<'_> {
     fn hit(place: Place, key: &[u8]) -> PdfCoreError {
         PdfCoreError::Unsupported(format!(
             "redaction output verification found redacted text outside the page content ({}); redact or remove that content too",
@@ -1502,10 +1505,10 @@ impl Search {
         }
         // So is what a JPEG, JPEG 2000, JBIG2 or CCITT fax codec decodes: it
         // carries no text a reader decodes, wherever the stream sits.
-        if ends_in_image_codec(stream) {
+        if ends_in_image_codec(self.document, stream) {
             return Ok(());
         }
-        let data = match decode_bounded(stream) {
+        let data = match decode_bounded(self.document, stream) {
             Ok(data) => data,
             Err(DecodeError::Limit) => {
                 return Err(PdfCoreError::Unsupported(
@@ -1517,7 +1520,7 @@ impl Search {
             // reader decodes or anyone reads as stored, so it fails closed.
             Err(DecodeError::Unsupported(_)) => {
                 return Err(PdfCoreError::Unsupported(format!(
-                    "redaction output verification could not decode a stream outside the page content ({}), so it cannot check it for redacted text",
+                    "redaction output verification could not decode a stream outside the page content ({}), so it cannot check that stream",
                     place.describe(key)
                 )));
             }
