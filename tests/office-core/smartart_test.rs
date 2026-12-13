@@ -269,8 +269,24 @@ fn connector(rect: Emu4, points: &[(i64, i64)]) -> Sp {
     }
 }
 
+/// Office's `a:tint`: each channel mixed toward white in linear light (the
+/// visual check's ruling R34; it used to mix the sRGB bytes).
 fn tint((r, g, b): (u8, u8, u8), amount: f64) -> (u8, u8, u8) {
-    let channel = |c: u8| (c as f64 * amount + (1.0 - amount) * 255.0).round() as u8;
+    let channel = |c: u8| {
+        let encoded = c as f64 / 255.0;
+        let linear = if encoded <= 0.040_45 {
+            encoded / 12.92
+        } else {
+            ((encoded + 0.055) / 1.055).powf(2.4)
+        };
+        let mixed = linear * amount + (1.0 - amount);
+        let out = if mixed <= 0.003_130_8 {
+            12.92 * mixed
+        } else {
+            1.055 * mixed.powf(1.0 / 2.4) - 0.055
+        };
+        (out * 255.0).round() as u8
+    };
     (channel(r), channel(g), channel(b))
 }
 

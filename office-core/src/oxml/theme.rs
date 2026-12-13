@@ -279,9 +279,11 @@ pub enum ColorRef {
 /// A DrawingML color transform, applied in order of appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorTransform {
-    /// Lightens toward white: `c' = c·t + (1−t)·255`.
+    /// Lightens toward white in linear light: `c' = c·t + (1−t)` on each
+    /// channel's linear value.
     Tint(f64),
-    /// Darkens toward black: `c' = c·s`.
+    /// Darkens toward black in linear light: `c' = c·s` on each channel's
+    /// linear value.
     Shade(f64),
     /// Scales HSL lightness: `L' = L·m`.
     LumMod(f64),
@@ -302,8 +304,10 @@ pub enum ColorTransform {
 
 /// Resolves a base color plus its transforms into a concrete [`Rgba`].
 ///
-/// Transforms apply in listed order. `tint`/`shade` operate in sRGB;
-/// `lumMod`/`lumOff`/`satMod`/`hueOff`/`satOff` convert to HSL for that one
+/// Transforms apply in listed order. `tint`/`shade` decode each sRGB channel
+/// to linear light, mix there and encode back, as Office does (PowerPoint
+/// exports accent1 4472C4 with `shade 50000` as 2F528F, not the 223962 that
+/// halving the sRGB bytes gives); `lumMod`/`lumOff`/`satMod`/`hueOff`/`satOff` convert to HSL for that one
 /// op and back; `alpha` sets and `alphaOff` offsets opacity. An offset of
 /// zero changes nothing. An unresolved scheme color falls back to black.
 pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Theme) -> Rgba {
@@ -401,23 +405,38 @@ pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)
 fn scrgb_color(node: Node) -> Option<Rgb> {
     let channel = |name: &str| {
         let linear = parse_f64(attr(node, A, name)).filter(|value| value.is_finite())? / 100_000.0;
-        let linear = linear.clamp(0.0, 1.0);
-        let encoded = if linear <= 0.003_130_8 {
-            12.92 * linear
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        Some((encoded * 255.0).round().clamp(0.0, 255.0) as u8)
+        Some(encode_srgb(linear))
     };
     Some(Rgb::new(channel("r")?, channel("g")?, channel("b")?))
 }
 
+/// An sRGB channel byte as linear light (0.0–1.0).
+fn decode_srgb(c: u8) -> f64 {
+    let encoded = c as f64 / 255.0;
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light (clamped to 0.0–1.0) as an sRGB channel byte.
+fn encode_srgb(linear: f64) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let encoded = if linear <= 0.003_130_8 {
+        12.92 * linear
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 fn tint(c: u8, t: f64) -> u8 {
-    (c as f64 * t + (1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8
+    encode_srgb(decode_srgb(c) * t + (1.0 - t))
 }
 
 fn shade(c: u8, s: f64) -> u8 {
-    (c as f64 * s).round().clamp(0.0, 255.0) as u8
+    encode_srgb(decode_srgb(c) * s)
 }
 
 /// sRGB → HSL, all outputs in 0.0–1.0 (hue normalized to a fraction of a turn).
@@ -499,24 +518,59 @@ mod tests {
 
     #[test]
     fn shade_halves_channels() {
-        // 4472C4 shaded 50% → each channel halved: 22 39 62.
+        // 4472C4 shaded 50% → each channel halved in linear light: 2F 52 8F.
+        // This expectation used to be 22 39 62 (the sRGB bytes halved), which
+        // PowerPoint's own export proves wrong: its PDF strokes accent1 with
+        // shade 50000 as 2F528F (visual check ruling R34).
         let out = resolve_color(
             ColorRef::Srgb(Rgb::new(0x44, 0x72, 0xC4)),
             &[ColorTransform::Shade(0.5)],
             &Theme::default(),
         );
-        assert_eq!(out.rgb(), Rgb::new(0x22, 0x39, 0x62));
+        assert_eq!(out.rgb(), Rgb::new(0x2F, 0x52, 0x8F));
+    }
+
+    #[test]
+    fn office_shades_accent1_by_half_to_2f528f() {
+        // The style line of a shape inserted in PowerPoint: accent1 with
+        // shade 50000, which PowerPoint's PDF export paints as 2F528F.
+        let xml = r#"<a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="accent1"><a:shade val="50000"/></a:schemeClr>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let (base, transforms) = parse_color_element(doc.root_element()).unwrap();
+        let theme = theme_with("accent1", Rgb::new(0x44, 0x72, 0xC4));
+        let out = resolve_color(base, &transforms, &theme);
+        assert_eq!(out.rgb(), Rgb::new(0x2F, 0x52, 0x8F));
     }
 
     #[test]
     fn tint_lightens_toward_white() {
-        // 4472C4 tinted 60%: c*0.6 + 0.4*255 → 8F AA DC (rounded).
+        // 4472C4 tinted 60%: each channel mixed 60 % colour, 40 % white in
+        // linear light → B0 BC DE. This expectation used to be 8F AA DC (the
+        // sRGB bytes mixed); tint follows shade into linear light (R34).
         let out = resolve_color(
             ColorRef::Srgb(Rgb::new(0x44, 0x72, 0xC4)),
             &[ColorTransform::Tint(0.6)],
             &Theme::default(),
         );
-        assert_eq!(out.rgb(), Rgb::new(0x8F, 0xAA, 0xDC));
+        assert_eq!(out.rgb(), Rgb::new(0xB0, 0xBC, 0xDE));
+    }
+
+    #[test]
+    fn tint_and_shade_keep_their_end_points() {
+        let src = Rgb::new(0x44, 0x72, 0xC4);
+        let apply =
+            |transform| resolve_color(ColorRef::Srgb(src), &[transform], &Theme::default()).rgb();
+        assert_eq!(apply(ColorTransform::Shade(1.0)), src);
+        assert_eq!(apply(ColorTransform::Tint(1.0)), src);
+        assert_eq!(apply(ColorTransform::Shade(0.0)), Rgb::new(0, 0, 0));
+        assert_eq!(apply(ColorTransform::Tint(0.0)), Rgb::new(255, 255, 255));
+        // Black tinted 75 %: a quarter of white's linear light, 89 89 89.
+        let black = resolve_color(
+            ColorRef::Srgb(Rgb::new(0, 0, 0)),
+            &[ColorTransform::Tint(0.75)],
+            &Theme::default(),
+        );
+        assert_eq!(black.rgb(), Rgb::new(0x89, 0x89, 0x89));
     }
 
     #[test]
