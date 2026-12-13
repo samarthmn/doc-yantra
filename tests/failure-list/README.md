@@ -13,7 +13,8 @@ The 442 files:
   same bytes count once). Ten of them are the DK-31 corpus cases: squad-made
   charts, a shape, SmartArt, GIF and TIFF pictures that the owner opened in
   Microsoft Office for the web and exported to PDF (PowerPoint and Excel
-  re-saved theirs; the two Word files are the squad-made bytes). All 47 convert
+  re-saved theirs; the two Word files are the squad-made bytes). The owner
+  said, with the exports, that these files may be public. All 47 convert
   except the Word SmartArt case, which is refused with `unknown_element`.
 - **395 squad-made files**, written from scratch by `make-probe-files.py`
   (hand-written Office XML and pictures drawn by the script, no third-party

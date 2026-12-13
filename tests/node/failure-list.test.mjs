@@ -2,8 +2,9 @@
 // `node tests/failure-list/run-failure-list.mjs --check`, and the committed
 // probe set in tests/fixtures/office-probes/ (provenance, hashes, verdicts in
 // step with expected.json, and one conversion per probe with the built Office
-// engine, where profile() must agree with convert()). The full list (432 files,
-// made by the Python generator) runs with the runner's --check, not here.
+// engine, where profile() must agree with convert()). The full list (442 files:
+// 395 made by the Python generator and 47 real ones) runs with the runner's
+// --check, not here.
 import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
