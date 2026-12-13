@@ -18,13 +18,15 @@
 //! another page or outside the redacted areas. A Form XObject that resources
 //! list but nothing draws is not page content, so its content is searched.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
-use crate::prune::{DecodeError, decode_bounded, scan_names};
+use crate::prune::{
+    DEFAULT_COLOR_SPACES, DecodeError, RESOURCE_CATEGORIES, decode_bounded, ends_in_image_codec,
+    scan_names,
+};
 use crate::redact_types::{RedactionObjectKind, RedactionWarning, RedactionWarningCode};
 
 /// Deepest object nesting walked when removing or checking document data.
@@ -866,7 +868,8 @@ impl Matcher {
 }
 
 /// Fails closed when a redacted text of four or more characters appears in
-/// any decoded string or stream of `document` outside the page content.
+/// any decoded string or stream of `document` outside the page content, or
+/// when such a stream cannot be decoded.
 pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[String]) -> Result<()> {
     let Some(matcher) = Matcher::new(redacted_text)? else {
         return Ok(());
@@ -884,39 +887,92 @@ pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[Stri
         let page_node = scope.page_nodes.contains(id);
         search.object(object, Place::Object(*id), b"", page_node, 0)?;
     }
-    // A form the pages list but never draw is not page content.
-    for id in undrawn_forms(document)? {
-        if let Ok(Object::Stream(stream)) = document.get_object(id) {
-            search.stream_data(stream, Place::Object(id), b"")?;
+    // A resource the pages list but nothing uses is not page content, nor
+    // is what only it would draw.
+    let unused = unused_resources(document)?;
+    for id in &unused.objects {
+        if scope.content.contains(id)
+            && let Ok(object) = document.get_object(*id)
+        {
+            search.object(object, Place::Object(*id), b"", false, 0)?;
         }
+    }
+    for (holder, category, value) in &unused.direct {
+        search.object(value, Place::Object(*holder), category, false, 0)?;
     }
     Ok(())
 }
 
-/// The resource dictionary an object names with `/Resources`, if any.
-fn own_resources<'a>(document: &'a Document, dict: &'a Dictionary) -> Option<&'a Dictionary> {
-    resolve(document, dict.get(b"Resources").ok()?)
-        .as_dict()
-        .ok()
+/// A resource dictionary, or one category of it, with the indirect object
+/// that is it or holds it, to say where a hit sits.
+#[derive(Clone, Copy)]
+struct Resources<'a> {
+    dict: &'a Dictionary,
+    holder: ObjectId,
+}
+
+/// `object` with references followed, and the indirect object that is it,
+/// or `holder` when it is a direct object inside `holder`.
+fn resolve_held<'a>(
+    document: &'a Document,
+    object: &'a Object,
+    holder: ObjectId,
+) -> (&'a Object, ObjectId) {
+    let mut current = object;
+    let mut id = holder;
+    for _ in 0..32 {
+        match current {
+            Object::Reference(next) => match document.get_object(*next) {
+                Ok(object) => {
+                    current = object;
+                    id = *next;
+                }
+                Err(_) => return (&Object::Null, id),
+            },
+            _ => return (current, id),
+        }
+    }
+    (&Object::Null, id)
+}
+
+/// The resource dictionary `dict`, which sits in `holder`, names with
+/// `/Resources`, if any.
+fn own_resources<'a>(
+    document: &'a Document,
+    dict: &'a Dictionary,
+    holder: ObjectId,
+) -> Option<Resources<'a>> {
+    let (resources, holder) = resolve_held(document, dict.get(b"Resources").ok()?, holder);
+    Some(Resources {
+        dict: resources.as_dict().ok()?,
+        holder,
+    })
 }
 
 /// One category (`/XObject`, `/Font`, ...) of a resource dictionary.
 fn resource_category<'a>(
     document: &'a Document,
-    resources: &'a Dictionary,
+    resources: Resources<'a>,
     category: &[u8],
-) -> Option<&'a Dictionary> {
-    resolve(document, resources.get(category).ok()?)
-        .as_dict()
-        .ok()
+) -> Option<Resources<'a>> {
+    let (entries, holder) = resolve_held(
+        document,
+        resources.dict.get(category).ok()?,
+        resources.holder,
+    );
+    Some(Resources {
+        dict: entries.as_dict().ok()?,
+        holder,
+    })
 }
 
 /// The page's `/Resources`, inherited from the page tree when it has none.
-fn page_resources(document: &Document, page_id: ObjectId) -> Option<&Dictionary> {
+fn page_resources(document: &Document, page_id: ObjectId) -> Option<Resources<'_>> {
     let mut node = Some(page_id);
     for _ in 0..64 {
-        let dict = document.get_dictionary(node?).ok()?;
-        if let Some(resources) = own_resources(document, dict) {
+        let id = node?;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Some(resources) = own_resources(document, dict, id) {
             return Some(resources);
         }
         node = dict.get(b"Parent").and_then(Object::as_reference).ok();
@@ -945,18 +1001,91 @@ fn page_content_streams(document: &Document, page: &Dictionary) -> Vec<ObjectId>
     }
 }
 
-/// Form XObjects that a resource dictionary of the page content lists but
+/// A content stream to scan for the resource names it uses, with the
+/// resources it draws with.
+struct Scan<'a> {
+    stream: ObjectId,
+    resources: Option<Resources<'a>>,
+}
+
+/// What a resource draws when it is used: a form's or tiling pattern's own
+/// content, a Type 3 font's glyphs and a soft mask's group, each with the
+/// resources it draws with (its own, else `inherited`); and the shading of a
+/// shading pattern. `id` is the resource, or the object it sits in.
+fn drawn_parts<'a>(
+    document: &'a Document,
+    object: &'a Object,
+    id: ObjectId,
+    inherited: Option<Resources<'a>>,
+) -> (Vec<Scan<'a>>, Option<ObjectId>) {
+    let mut scans = Vec::new();
+    let mut shading = None;
+    match object {
+        Object::Stream(stream) => {
+            let dict = &stream.dict;
+            if dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form".as_slice())
+                || dict.get(b"PatternType").and_then(Object::as_i64).ok() == Some(1)
+            {
+                scans.push(Scan {
+                    stream: id,
+                    resources: own_resources(document, dict, id).or(inherited),
+                });
+            }
+        }
+        Object::Dictionary(dict) => {
+            if dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Type3".as_slice())
+                && let Some(procedures) = dict
+                    .get(b"CharProcs")
+                    .ok()
+                    .and_then(|procedures| resolve(document, procedures).as_dict().ok())
+            {
+                let resources = own_resources(document, dict, id).or(inherited);
+                for (_, procedure) in procedures.iter() {
+                    if let Ok(procedure) = procedure.as_reference() {
+                        scans.push(Scan {
+                            stream: procedure,
+                            resources,
+                        });
+                    }
+                }
+            }
+            if let Ok(mask) = dict.get(b"SMask")
+                && let Ok(mask) = resolve(document, mask).as_dict()
+                && let Ok(group) = mask.get(b"G").and_then(Object::as_reference)
+                && let Ok(Object::Stream(form)) = document.get_object(group)
+            {
+                scans.push(Scan {
+                    stream: group,
+                    resources: own_resources(document, &form.dict, group).or(inherited),
+                });
+            }
+            if dict.get(b"PatternType").and_then(Object::as_i64).ok() == Some(2) {
+                shading = dict.get(b"Shading").and_then(Object::as_reference).ok();
+            }
+        }
+        _ => {}
+    }
+    (scans, shading)
+}
+
+/// What no page content uses: indirect objects, and direct resource entries
+/// with the object they sit in, their category and their value.
+struct Unused<'a> {
+    objects: BTreeSet<ObjectId>,
+    direct: Vec<(ObjectId, &'a [u8], &'a Object)>,
+}
+
+/// Resource entries that a resource dictionary of the page content lists but
 /// that no page, form, tiling pattern, Type 3 glyph, soft mask or annotation
-/// appearance draws, and the forms listed only inside those. Their content
-/// is not page content, so it is searched like any other data.
-fn undrawn_forms(document: &Document) -> Result<Vec<ObjectId>> {
-    struct Scan<'a> {
-        stream: ObjectId,
-        resources: Option<&'a Dictionary>,
-    }
-    fn is_form(stream: &Stream) -> bool {
-        stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Form".as_slice())
-    }
+/// appearance uses, and what only they would draw: the content of forms and
+/// tiling patterns, Type 3 glyphs, soft-mask groups, the shading of a shading
+/// pattern, and the entries of their own resources. None of it is page
+/// content, so it is searched like any other data. What an entry only points
+/// at (a font program, a colour profile, a function) is not drawn content
+/// and stays with the page content, as for used entries.
+fn unused_resources(document: &Document) -> Result<Unused<'_>> {
+    /// A direct entry: the object it sits in, its category and its name.
+    type Entry<'a> = (ObjectId, &'a [u8], &'a [u8]);
     let too_much = || {
         PdfCoreError::Unsupported(
             "redaction output has too much page content to re-check".to_string(),
@@ -1001,7 +1130,7 @@ fn undrawn_forms(document: &Document) -> Result<Vec<ObjectId>> {
                         drawn.insert(id);
                         queue.push(Scan {
                             stream: id,
-                            resources: own_resources(document, &form.dict),
+                            resources: own_resources(document, &form.dict, id),
                         });
                     }
                 }
@@ -1011,7 +1140,9 @@ fn undrawn_forms(document: &Document) -> Result<Vec<ObjectId>> {
 
     // Follow every name a scanned stream uses into the resources it draws
     // with. A stream that cannot be decoded counts as using every name.
-    let mut listed: BTreeMap<ObjectId, Option<&Dictionary>> = BTreeMap::new();
+    let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut listed_direct: BTreeMap<Entry<'_>, &Object> = BTreeMap::new();
+    let mut used_direct: HashSet<Entry<'_>> = HashSet::new();
     let mut scanned: HashSet<ObjectId> = HashSet::new();
     let mut budget = MAX_SCANNED_CONTENT_BYTES;
     while let Some(Scan { stream, resources }) = queue.pop() {
@@ -1034,122 +1165,104 @@ fn undrawn_forms(document: &Document) -> Result<Vec<ObjectId>> {
         let Some(resources) = resources else {
             continue;
         };
-        let used = |name: &[u8]| names.as_ref().is_none_or(|names| names.contains(name));
-        if let Some(xobjects) = resource_category(document, resources, b"XObject") {
-            for (name, value) in xobjects.iter() {
-                let Ok(id) = value.as_reference() else {
-                    continue;
-                };
-                let Ok(Object::Stream(form)) = document.get_object(id) else {
-                    continue;
-                };
-                if !is_form(form) {
-                    continue;
-                }
-                let form_resources = own_resources(document, &form.dict).or(Some(resources));
-                listed.entry(id).or_insert(form_resources);
-                if used(name) {
-                    drawn.insert(id);
-                    queue.push(Scan {
-                        stream: id,
-                        resources: form_resources,
-                    });
-                }
-            }
-        }
-        if let Some(patterns) = resource_category(document, resources, b"Pattern") {
-            for (name, value) in patterns.iter() {
-                if used(name)
-                    && let Ok(id) = value.as_reference()
-                    && let Ok(Object::Stream(pattern)) = document.get_object(id)
-                {
-                    queue.push(Scan {
-                        stream: id,
-                        resources: own_resources(document, &pattern.dict).or(Some(resources)),
-                    });
-                }
-            }
-        }
-        if let Some(fonts) = resource_category(document, resources, b"Font") {
-            for (name, value) in fonts.iter() {
-                let Ok(font) = resolve(document, value).as_dict() else {
-                    continue;
-                };
-                if !used(name)
-                    || font.get(b"Subtype").and_then(Object::as_name).ok()
-                        != Some(b"Type3".as_slice())
-                {
-                    continue;
-                }
-                let font_resources = own_resources(document, font).or(Some(resources));
-                let Some(procedures) = font
-                    .get(b"CharProcs")
-                    .ok()
-                    .and_then(|procedures| resolve(document, procedures).as_dict().ok())
-                else {
-                    continue;
-                };
-                for (_, procedure) in procedures.iter() {
-                    if let Ok(id) = procedure.as_reference() {
-                        queue.push(Scan {
-                            stream: id,
-                            resources: font_resources,
-                        });
+        for category in RESOURCE_CATEGORIES {
+            let Some(entries) = resource_category(document, resources, category) else {
+                continue;
+            };
+            for (name, value) in entries.dict.iter() {
+                // A default colour space applies to device colours unnamed.
+                let used = names.as_ref().is_none_or(|names| names.contains(name))
+                    || (category == b"ColorSpace"
+                        && DEFAULT_COLOR_SPACES.contains(&name.as_slice()));
+                let (object, id) = resolve_held(document, value, entries.holder);
+                if value.as_reference().is_ok() {
+                    listed.insert(id);
+                    if !used {
+                        continue;
                     }
-                }
-            }
-        }
-        if let Some(states) = resource_category(document, resources, b"ExtGState") {
-            for (name, value) in states.iter() {
-                if used(name)
-                    && let Ok(state) = resolve(document, value).as_dict()
-                    && let Ok(mask) = state.get(b"SMask")
-                    && let Ok(mask) = resolve(document, mask).as_dict()
-                    && let Ok(id) = mask.get(b"G").and_then(Object::as_reference)
-                    && let Ok(Object::Stream(group)) = document.get_object(id)
-                {
                     drawn.insert(id);
-                    queue.push(Scan {
-                        stream: id,
-                        resources: own_resources(document, &group.dict).or(Some(resources)),
-                    });
+                } else {
+                    let entry = (entries.holder, category, name.as_slice());
+                    listed_direct.entry(entry).or_insert(value);
+                    if !used {
+                        continue;
+                    }
+                    used_direct.insert(entry);
                 }
+                let (scans, shading) = drawn_parts(document, object, id, Some(resources));
+                for scan in scans {
+                    drawn.insert(scan.stream);
+                    queue.push(scan);
+                }
+                drawn.extend(shading);
             }
         }
     }
 
-    // Forms listed only inside undrawn forms are undrawn too.
-    let mut undrawn: BTreeSet<ObjectId> = listed
-        .keys()
-        .copied()
+    // What only unused entries would draw is unused too, and so are the
+    // entries of its own resources that nothing uses.
+    let mut objects: BTreeSet<ObjectId> = listed
+        .into_iter()
         .filter(|id| !drawn.contains(id))
         .collect();
-    let mut pending: Vec<ObjectId> = undrawn.iter().copied().collect();
-    while let Some(id) = pending.pop() {
-        if undrawn.len() > MAX_SCANNED_STREAMS {
+    let mut direct = Vec::new();
+    let mut pending: Vec<(&Object, ObjectId)> = objects
+        .iter()
+        .filter_map(|id| Some((document.get_object(*id).ok()?, *id)))
+        .collect();
+    for (&(holder, category, name), &value) in &listed_direct {
+        if !used_direct.contains(&(holder, category, name)) {
+            direct.push((holder, category, value));
+            pending.push((value, holder));
+        }
+    }
+    let mut seen_direct: HashSet<Entry<'_>> = listed_direct.into_keys().collect();
+    let mut expanded: HashSet<*const Dictionary> = HashSet::new();
+    while let Some((object, id)) = pending.pop() {
+        if objects.len() + direct.len() > MAX_SCANNED_STREAMS {
             return Err(too_much());
         }
-        let Some(resources) = listed.get(&id).copied().flatten() else {
-            continue;
-        };
-        let Some(xobjects) = resource_category(document, resources, b"XObject") else {
-            continue;
-        };
-        for (_, value) in xobjects.iter() {
-            if let Ok(inner) = value.as_reference()
-                && !drawn.contains(&inner)
-                && let Ok(Object::Stream(form)) = document.get_object(inner)
-                && is_form(form)
-                && undrawn.insert(inner)
+        let (scans, shading) = drawn_parts(document, object, id, None);
+        if let Some(shading) = shading
+            && !drawn.contains(&shading)
+        {
+            objects.insert(shading);
+        }
+        for Scan { stream, resources } in scans {
+            if !drawn.contains(&stream)
+                && objects.insert(stream)
+                && let Ok(part) = document.get_object(stream)
             {
-                listed
-                    .entry(inner)
-                    .or_insert(own_resources(document, &form.dict).or(Some(resources)));
-                pending.push(inner);
+                pending.push((part, stream));
+            }
+            let Some(resources) = resources else {
+                continue;
+            };
+            if !expanded.insert(std::ptr::from_ref(resources.dict)) {
+                continue;
+            }
+            for category in RESOURCE_CATEGORIES {
+                let Some(entries) = resource_category(document, resources, category) else {
+                    continue;
+                };
+                for (name, value) in entries.dict.iter() {
+                    let (inner, inner_id) = resolve_held(document, value, entries.holder);
+                    if value.as_reference().is_ok() {
+                        if !drawn.contains(&inner_id) && objects.insert(inner_id) {
+                            pending.push((inner, inner_id));
+                        }
+                    } else {
+                        let entry = (entries.holder, category, name.as_slice());
+                        if !used_direct.contains(&entry) && seen_direct.insert(entry) {
+                            direct.push((entries.holder, category, value));
+                            pending.push((value, entries.holder));
+                        }
+                    }
+                }
             }
         }
     }
-    Ok(undrawn.into_iter().collect())
+    Ok(Unused { objects, direct })
 }
 
 /// The objects that make up the page content, which the search skips, and the
@@ -1282,19 +1395,25 @@ struct Search {
     stream_budget: usize,
 }
 
-impl Search {
-    fn hit(place: Place, key: &[u8]) -> PdfCoreError {
-        let place = match place {
+impl Place {
+    fn describe(self, key: &[u8]) -> String {
+        let place = match self {
             Place::Trailer => "the trailer".to_string(),
             Place::Object(id) => format!("object {} {}", id.0, id.1),
         };
-        let key = if key.is_empty() {
-            String::new()
+        if key.is_empty() {
+            place
         } else {
-            format!(", /{}", String::from_utf8_lossy(key))
-        };
+            format!("{place}, /{}", String::from_utf8_lossy(key))
+        }
+    }
+}
+
+impl Search {
+    fn hit(place: Place, key: &[u8]) -> PdfCoreError {
         PdfCoreError::Unsupported(format!(
-            "redaction output verification found redacted text outside the page content ({place}{key}); redact or remove that content too"
+            "redaction output verification found redacted text outside the page content ({}); redact or remove that content too",
+            place.describe(key)
         ))
     }
 
@@ -1381,16 +1500,27 @@ impl Search {
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image".as_slice()) {
             return Ok(());
         }
-        let data: Cow<'_, [u8]> = match decode_bounded(stream) {
-            Ok(data) => Cow::Owned(data),
+        // So is what a JPEG, JPEG 2000, JBIG2 or CCITT fax codec decodes: it
+        // carries no text a reader decodes, wherever the stream sits.
+        if ends_in_image_codec(stream) {
+            return Ok(());
+        }
+        let data = match decode_bounded(stream) {
+            Ok(data) => data,
             Err(DecodeError::Limit) => {
                 return Err(PdfCoreError::Unsupported(
                     "redaction output verification could not decode a stream within the size limit"
                         .to_string(),
                 ));
             }
-            // A filter the re-check cannot decode is searched as stored.
-            Err(DecodeError::Unsupported(_)) => Cow::Borrowed(&stream.content),
+            // Bytes the re-check cannot decode could still hold a copy that a
+            // reader decodes or anyone reads as stored, so it fails closed.
+            Err(DecodeError::Unsupported(_)) => {
+                return Err(PdfCoreError::Unsupported(format!(
+                    "redaction output verification could not decode a stream outside the page content ({}), so it cannot check it for redacted text",
+                    place.describe(key)
+                )));
+            }
         };
         self.stream_budget = self.stream_budget.checked_sub(data.len()).ok_or_else(|| {
             PdfCoreError::Unsupported(

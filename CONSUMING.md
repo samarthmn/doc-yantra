@@ -179,8 +179,9 @@ page labels are renumbered, form fields keep only widgets on kept pages, and
 resource dictionaries keep only what each kept page draws, so text, pictures
 and forms of dropped pages are gone from every stream, compressed ones
 included. The structure tree, document scripts, attachments and article
-threads are not carried over. Content that uses a filter the page tools cannot
-read refuses with `unsupported_feature`.
+threads are not carried over. Content compressed with a PNG or TIFF predictor
+is read; content that uses a filter the page tools cannot read, or whose
+compressed data is damaged, refuses with `unsupported_feature`.
 
 `set_metadata` writes the Info dictionary and keeps an existing XMP packet in
 step (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`,
@@ -250,14 +251,21 @@ its content is the attached files that redaction removes.
 Before it returns, redaction reloads its output and checks it again. None of
 the data above may be left, and no string or stream outside the page content
 may hold a redacted text of four or more characters, written in UTF-8, UTF-16
-or PDFDocEncoding; compressed streams are read too. Redacted texts are the
-words of the removed glyphs, as far as their fonts name them, and the text of
-removed comments and form fields. Page content (each page's drawing, its fonts
+or PDFDocEncoding; compressed streams are read too, PNG and TIFF predictors
+included. A stream outside the page content that the check cannot decode
+refuses the file, except picture data (JPEG, JPEG 2000, JBIG2 and CCITT fax),
+which decodes to pixels, not text. Redacted texts are the words of the removed
+glyphs, as far as their fonts name them, and the text of removed comments and
+form fields. A removed glyph whose font gives it no Unicode spelling cannot be
+spelled, so copies of such text elsewhere in the file are not looked for; the
+data above is removed either way. Page content (each page's drawing, its fonts
 and pictures, and the look of kept comments and fields) is not searched, so
-the same words may still show where they were not redacted; a form a page
-lists but never draws is not page content and is searched. Dates and pictures
-are not searched. A hit refuses the file with `unsupported_feature` instead of
-returning it, and the error never quotes the text.
+the same words may still show where they were not redacted. A resource a page
+lists but nothing uses (a form, pattern, shading, font, graphics state, colour
+space or marked-content property list), with what only it would draw, is not
+page content and is searched. Dates and pictures are not searched. A hit, or a
+stream the check cannot decode, refuses the file with `unsupported_feature`
+instead of returning it, and the error never quotes the text.
 
 Each warning is `{ code, page, kind, message }`. `over_redaction` (kind
 `text`, `inline_image`, `image_xobject`, `form_xobject`, `vector_path`,

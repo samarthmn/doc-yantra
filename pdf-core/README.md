@@ -115,9 +115,12 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   redacted text of four or more characters appears, in UTF-8, UTF-16 or
   PDFDocEncoding, in a string or decoded stream outside the page content
   (content streams, resources, appearance streams and `/DR` are page content,
-  except Form XObjects that resources list but nothing draws; images and date
-  strings are skipped). Text split by a gap wider than one em is searched as
-  separate runs.
+  except resource entries that nothing uses and what only they would draw;
+  images, image-codec streams and date strings are skipped). Flate and LZW
+  streams are decoded with their PNG or TIFF predictors; damaged data is an
+  error, and a stream outside the page content that cannot be decoded refuses
+  the output. Glyphs whose font gives no Unicode spelling cannot be searched
+  for. Text split by a gap wider than one em is searched as separate runs.
 - **Pure redaction fails closed:** unresolved content, geometry, fonts, or
   malformed streams return `Unsupported`. Intersecting image/vector content and
   annotations are removed, orphaned streams are pruned, and the saved output is

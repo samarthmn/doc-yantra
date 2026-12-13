@@ -720,6 +720,146 @@ fn hidden_copies_are_found_in_utf8_utf16_and_pdfdocencoding() {
     redact_pure(&clean, &[top_band()]).expect("no hidden copy, no refusal");
 }
 
+/// `data` in rows of `columns` bytes, each row led by the PNG predictor tag
+/// `tag` (0 none, 1 Sub, 2 Up) and encoded with it, as `/Predictor 12` reads.
+fn png_predicted(data: &[u8], columns: usize, tag: u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut previous = vec![0u8; columns];
+    for row in data.chunks(columns) {
+        out.push(tag);
+        for (index, &byte) in row.iter().enumerate() {
+            let left = if index > 0 { row[index - 1] } else { 0 };
+            out.push(match tag {
+                1 => byte.wrapping_sub(left),
+                2 => byte.wrapping_sub(previous[index]),
+                _ => byte,
+            });
+        }
+        previous[..row.len()].copy_from_slice(row);
+    }
+    out
+}
+
+/// `data` in rows of `columns` one-byte samples, each sample stored as the
+/// difference from the one before it, as `/Predictor 2` reads.
+fn tiff_predicted(data: &[u8], columns: usize) -> Vec<u8> {
+    data.chunks(columns)
+        .flat_map(|row| {
+            (0..row.len()).map(move |index| {
+                if index == 0 {
+                    row[0]
+                } else {
+                    row[index].wrapping_sub(row[index - 1])
+                }
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn streams_the_re_check_cannot_read_fail_closed() {
+    // Each stream holds a script that copies the redacted text, outside the
+    // page content. The re-check must either read it and find the copy, or
+    // refuse because it cannot read it; it never passes a stream unread.
+    let script = format!("var hidden = '{SECRET}';");
+    let png = flate_stream(
+        dictionary! { "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 8 } },
+        &png_predicted(script.as_bytes(), 8, 1),
+    );
+    let tiff = flate_stream(
+        dictionary! { "DecodeParms" => dictionary! { "Predictor" => 2, "Columns" => 8 } },
+        &tiff_predicted(script.as_bytes(), 8),
+    );
+    // Plain text labelled as compressed: no reader inflates it, but anyone can
+    // read the stored bytes.
+    let plain = Stream::new(
+        dictionary! { "Filter" => "FlateDecode" },
+        script.as_bytes().to_vec(),
+    );
+    // A valid zlib header and a short stored block, then a block type that
+    // does not exist, then the script in plain bytes.
+    let mut broken = vec![0x78, 0x9C, 0x00, 0x05, 0x00, 0xFA, 0xFF];
+    broken.extend_from_slice(b"hello");
+    broken.push(0x06);
+    broken.extend_from_slice(script.as_bytes());
+    let broken = Stream::new(dictionary! { "Filter" => "FlateDecode" }, broken);
+    // A filter no reader of this engine knows could decode to anything.
+    let unknown = Stream::new(
+        dictionary! { "Filter" => "DocYantraReversed" },
+        script.bytes().rev().collect(),
+    );
+    let cases = [
+        ("Flate with a PNG predictor", png, "redacted text"),
+        ("Flate with a TIFF predictor", tiff, "redacted text"),
+        ("plain text labelled Flate", plain, "could not decode"),
+        ("Flate data that breaks off", broken, "could not decode"),
+        ("an unknown filter", unknown, "could not decode"),
+    ];
+    for (label, stream, expected) in cases {
+        if expected == "redacted text" {
+            assert!(
+                !contains_any(&stream.content, &encodings(SECRET)),
+                "{label}: only decoding the stream finds the copy"
+            );
+        }
+        let input = custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, _, catalog| {
+            let script = doc.add_object(stream);
+            catalog.set(
+                "Names",
+                dictionary! {
+                    "JavaScript" => dictionary! {
+                        "Names" => vec![
+                            Object::string_literal("init"),
+                            dictionary! { "S" => "JavaScript", "JS" => script }.into(),
+                        ],
+                    },
+                },
+            );
+        });
+        assert_fails_closed(redact_pure(&input, &[top_band()]), expected, label);
+    }
+}
+
+#[test]
+fn image_codec_streams_are_neither_decoded_nor_refused() {
+    // JPEG, JPEG 2000, JBIG2 and CCITT fax data decode to pixels, never to
+    // text a reader shows; like image samples, the re-check skips them, even
+    // when their stored bytes happen to match the redacted text.
+    let mut picture = vec![0xFF, 0xD8, 0xFF, 0xFE];
+    picture.extend_from_slice(SECRET.as_bytes());
+    picture.extend_from_slice(&[0xFF, 0xD9]);
+    let filters: Vec<Object> = vec![
+        "DCTDecode".into(),
+        "JPXDecode".into(),
+        "JBIG2Decode".into(),
+        "CCITTFaxDecode".into(),
+        vec!["ASCIIHexDecode".into(), "DCTDecode".into()].into(),
+    ];
+    for filter in filters {
+        let label = format!("{filter:?}");
+        let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+            let data = match &filter {
+                Object::Array(_) => picture
+                    .iter()
+                    .flat_map(|byte| format!("{byte:02X}").into_bytes())
+                    .collect(),
+                _ => picture.clone(),
+            };
+            let stream = doc.add_object(Stream::new(
+                dictionary! { "Filter" => filter.clone() },
+                data,
+            ));
+            catalog.set("DocYantraPicture", stream);
+        });
+        let output = redact_pure(&input, &[top_band()])
+            .unwrap_or_else(|error| panic!("{label}: picture data refused: {error:?}"));
+        assert!(
+            !page_content_text(&output.pdf, 0).contains(SECRET),
+            "{label}: the page text is still redacted"
+        );
+    }
+}
+
 #[test]
 fn file_attachment_annotations_no_page_lists_are_removed_too() {
     // Reachable only through the structure tree, the annotation and its file
@@ -829,6 +969,208 @@ fn undrawn_form_with_the_redacted_text_fails_closed() {
             &format!("{case:?}"),
         );
     }
+}
+
+/// Lists `value` as `/{category} /{name}` in the page's own resources.
+fn list_resource(page: &mut Dictionary, category: &str, name: &str, value: Object) {
+    let resources = page
+        .get_mut(b"Resources")
+        .and_then(Object::as_dict_mut)
+        .expect("page resources");
+    let mut entries = resources
+        .get(category.as_bytes())
+        .and_then(Object::as_dict)
+        .cloned()
+        .unwrap_or_default();
+    entries.set(name, value);
+    resources.set(category, entries);
+}
+
+/// Resources holding the page's fonts, for a stream that shows text.
+fn page_fonts(page: &Dictionary) -> Dictionary {
+    let fonts = page
+        .get(b"Resources")
+        .and_then(Object::as_dict)
+        .and_then(|resources| resources.get(b"Font"))
+        .expect("page fonts")
+        .clone();
+    dictionary! { "Font" => fonts }
+}
+
+/// A tiling pattern whose cell shows `text`.
+fn text_pattern(doc: &mut Document, text: &[u8], resources: Dictionary) -> ObjectId {
+    doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "Pattern",
+            "PatternType" => 1,
+            "PaintType" => 1,
+            "TilingType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 300.into(), 40.into()],
+            "XStep" => 300,
+            "YStep" => 40,
+            "Resources" => resources,
+        },
+        Content {
+            operations: show_line(text, 12, 10, 10),
+        }
+        .encode()
+        .expect("encode pattern cell"),
+    ))
+}
+
+/// A mesh shading stream whose data holds `data`.
+fn mesh_shading(doc: &mut Document, data: &[u8]) -> ObjectId {
+    doc.add_object(Stream::new(
+        dictionary! {
+            "ShadingType" => 4,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerCoordinate" => 8,
+            "BitsPerComponent" => 8,
+            "BitsPerFlag" => 8,
+            "Decode" => vec![0.into(), 612.into(), 0.into(), 792.into(), 0.into(), 1.into()],
+        },
+        data.to_vec(),
+    ))
+}
+
+#[test]
+fn resources_no_page_content_uses_fail_closed_when_they_hold_the_text() {
+    // A resource the page lists but that no content, form, pattern, glyph,
+    // soft mask or appearance uses is not page content, so a copy of the
+    // redacted text in it is a hidden copy, like a form nothing draws.
+    let cases: Vec<(&str, Customize)> = vec![
+        (
+            "unused tiling pattern",
+            Box::new(|doc, _, page, _| {
+                let pattern = text_pattern(doc, SECRET.as_bytes(), page_fonts(page));
+                list_resource(page, "Pattern", "P0", pattern.into());
+            }),
+        ),
+        (
+            "unused shading",
+            Box::new(|doc, _, page, _| {
+                let shading = mesh_shading(doc, SECRET.as_bytes());
+                list_resource(page, "Shading", "Sh0", shading.into());
+            }),
+        ),
+        (
+            "shading of an unused shading pattern",
+            Box::new(|doc, _, page, _| {
+                let shading = mesh_shading(doc, SECRET.as_bytes());
+                let pattern = doc.add_object(dictionary! {
+                    "Type" => "Pattern",
+                    "PatternType" => 2,
+                    "Shading" => shading,
+                });
+                list_resource(page, "Pattern", "P1", pattern.into());
+            }),
+        ),
+        (
+            "unused property list",
+            Box::new(|doc, _, page, _| {
+                let properties =
+                    doc.add_object(dictionary! { "ActualText" => Object::string_literal(SECRET) });
+                list_resource(page, "Properties", "MC0", properties.into());
+            }),
+        ),
+        (
+            "unused property list held in the page",
+            Box::new(|_, _, page, _| {
+                list_resource(
+                    page,
+                    "Properties",
+                    "MC0",
+                    dictionary! { "ActualText" => Object::string_literal(SECRET) }.into(),
+                );
+            }),
+        ),
+        (
+            "soft mask of an unused graphics state",
+            Box::new(|doc, _, page, _| {
+                let group = text_form(doc, SECRET.as_bytes(), page_fonts(page));
+                list_resource(
+                    page,
+                    "ExtGState",
+                    "GS0",
+                    dictionary! {
+                        "Type" => "ExtGState",
+                        "SMask" => dictionary! { "Type" => "Mask", "S" => "Luminosity", "G" => group },
+                    }
+                    .into(),
+                );
+            }),
+        ),
+        (
+            "glyphs of an unused Type 3 font",
+            Box::new(|doc, _, page, _| {
+                let mut operations = vec![Operation::new("d0", vec![1000.into(), 0.into()])];
+                operations.extend(show_line(SECRET.as_bytes(), 12, 0, 0));
+                let glyph = doc.add_object(Stream::new(
+                    dictionary! {},
+                    Content { operations }.encode().expect("encode glyph"),
+                ));
+                let font = doc.add_object(dictionary! {
+                    "Type" => "Font",
+                    "Subtype" => "Type3",
+                    "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+                    "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+                    "CharProcs" => dictionary! { "a" => glyph },
+                    "Encoding" => dictionary! {
+                        "Type" => "Encoding",
+                        "Differences" => vec![97.into(), "a".into()],
+                    },
+                    "FirstChar" => 97,
+                    "LastChar" => 97,
+                    "Widths" => vec![1000.into()],
+                    "Resources" => page_fonts(page),
+                });
+                list_resource(page, "Font", "T3", font.into());
+            }),
+        ),
+    ];
+    for (label, customize) in cases {
+        let input = custom_pdf(
+            secret_page(SECRET.as_bytes()),
+            |doc, page_id, page, catalog| customize(doc, page_id, page, catalog),
+        );
+        assert_fails_closed(redact_pure(&input, &[top_band()]), "redacted text", label);
+    }
+}
+
+#[test]
+fn resources_page_content_uses_are_page_content() {
+    // Marked content outside the area names the property list, and a kept
+    // annotation's appearance paints with the pattern the page also lists:
+    // both are page content, like a drawn form.
+    let mut operations = show_line(SECRET.as_bytes(), 24, 72, 720);
+    operations.push(Operation::new("BDC", vec!["Span".into(), "MC0".into()]));
+    operations.extend(show_line(b"Kept line outside the redaction", 12, 72, 100));
+    operations.push(Operation::new("EMC", vec![]));
+    let input = custom_pdf(operations, |doc, _, page, _| {
+        let properties =
+            doc.add_object(dictionary! { "ActualText" => Object::string_literal(SECRET) });
+        list_resource(page, "Properties", "MC0", properties.into());
+        let pattern = text_pattern(doc, SECRET.as_bytes(), page_fonts(page));
+        list_resource(page, "Pattern", "P0", pattern.into());
+        let appearance = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                "Resources" => dictionary! { "Pattern" => dictionary! { "P0" => pattern } },
+            },
+            b"/Pattern cs /P0 scn 0 0 100 20 re f".to_vec(),
+        ));
+        let stamp = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Square",
+            "Rect" => vec![400.into(), 40.into(), 500.into(), 60.into()],
+            "AP" => dictionary! { "N" => appearance },
+        });
+        page.set("Annots", vec![stamp.into()]);
+    });
+    let output = redact_pure(&input, &[top_band()]).expect("used resources are page content");
+    assert!(!page_content_text(&output.pdf, 0).contains(SECRET));
 }
 
 #[test]

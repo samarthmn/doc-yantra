@@ -11,8 +11,9 @@
 //! text into the output. The structure tree, document scripts, attachments
 //! and article threads are not carried over.
 //!
-//! Content streams are decoded with fixed budgets to find the resource names
-//! they use; filters that cannot be decoded within the budget are refused.
+//! Content streams are decoded with fixed budgets, PNG and TIFF predictors
+//! included, to find the resource names they use; filters that cannot be
+//! decoded, damaged data and data past the budget are refused.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -35,7 +36,7 @@ const MAX_STREAM_DECODED_BYTES: usize = 128 * 1024 * 1024;
 /// Decoded bytes scanned for one source document, across all its outputs.
 const MAX_TOTAL_DECODED_BYTES: usize = 1024 * 1024 * 1024;
 
-const RESOURCE_CATEGORIES: [&[u8]; 7] = [
+pub(crate) const RESOURCE_CATEGORIES: [&[u8]; 7] = [
     b"XObject",
     b"Font",
     b"ExtGState",
@@ -44,6 +45,10 @@ const RESOURCE_CATEGORIES: [&[u8]; 7] = [
     b"ColorSpace",
     b"Properties",
 ];
+
+/// `/ColorSpace` resources that apply to device colours without content
+/// naming them.
+pub(crate) const DEFAULT_COLOR_SPACES: [&[u8]; 3] = [b"DefaultGray", b"DefaultRGB", b"DefaultCMYK"];
 
 /// Catalog entries carried into the rebuilt catalog unchanged.
 const KEPT_CATALOG_KEYS: [&[u8]; 9] = [
@@ -1356,46 +1361,79 @@ pub(crate) enum DecodeError {
     Unsupported(String),
 }
 
-pub(crate) fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
-    let filters: Vec<Vec<u8>> = match stream.dict.get(b"Filter") {
-        Err(_) => Vec::new(),
-        Ok(Object::Name(name)) => vec![name.clone()],
+/// The stream's filter names, in decoding order.
+fn stream_filters(stream: &Stream) -> std::result::Result<Vec<&[u8]>, DecodeError> {
+    let malformed = || DecodeError::Unsupported("a malformed /Filter".into());
+    match stream.dict.get(b"Filter") {
+        Err(_) => Ok(Vec::new()),
+        Ok(Object::Name(name)) => Ok(vec![name.as_slice()]),
         Ok(Object::Array(items)) => items
             .iter()
-            .map(|item| item.as_name().map(<[u8]>::to_vec))
-            .collect::<std::result::Result<_, _>>()
-            .map_err(|_| DecodeError::Unsupported("a malformed /Filter".into()))?,
-        Ok(_) => return Err(DecodeError::Unsupported("a malformed /Filter".into())),
-    };
-    if let Ok(params) = stream.dict.get(b"DecodeParms") {
-        let predictor =
-            |dict: &Dictionary| dict.get(b"Predictor").and_then(Object::as_i64).unwrap_or(1);
-        let uses_predictor = match params {
-            Object::Dictionary(dict) => predictor(dict) > 1,
-            Object::Array(items) => items
-                .iter()
-                .any(|item| item.as_dict().is_ok_and(|d| predictor(d) > 1)),
-            _ => false,
-        };
-        if uses_predictor {
-            return Err(DecodeError::Unsupported("a predictor".into()));
-        }
+            .map(|item| item.as_name().map_err(|_| malformed()))
+            .collect(),
+        Ok(_) => Err(malformed()),
     }
-    let early_change = match stream.dict.get(b"DecodeParms") {
-        Ok(Object::Dictionary(dict)) => dict
-            .get(b"EarlyChange")
-            .and_then(Object::as_i64)
-            .unwrap_or(1),
-        _ => 1,
-    };
+}
+
+/// True when the stream's last filter is an image codec (JPEG, JPEG 2000,
+/// JBIG2 or CCITT fax), so it decodes to pixels.
+pub(crate) fn ends_in_image_codec(stream: &Stream) -> bool {
+    stream_filters(stream).is_ok_and(|filters| {
+        filters.last().is_some_and(|filter| {
+            matches!(
+                *filter,
+                b"DCTDecode" | b"DCT" | b"JPXDecode" | b"JBIG2Decode" | b"CCITTFaxDecode" | b"CCF"
+            )
+        })
+    })
+}
+
+/// Each filter's `/DecodeParms` dictionary, if it has one.
+fn filter_params(
+    stream: &Stream,
+    filters: usize,
+) -> std::result::Result<Vec<Option<&Dictionary>>, DecodeError> {
+    let malformed = || DecodeError::Unsupported("a malformed /DecodeParms".into());
+    match stream.dict.get(b"DecodeParms") {
+        Err(_) | Ok(Object::Null) => Ok(vec![None; filters]),
+        // One dictionary for several filters is ambiguous once it sets a
+        // predictor.
+        Ok(Object::Dictionary(dict)) => {
+            if filters > 1 && Predictor::of(Some(dict))?.is_some() {
+                return Err(malformed());
+            }
+            Ok(vec![Some(dict); filters])
+        }
+        Ok(Object::Array(items)) => (0..filters)
+            .map(|index| match items.get(index) {
+                None | Some(Object::Null) => Ok(None),
+                Some(Object::Dictionary(dict)) => Ok(Some(dict)),
+                Some(_) => Err(malformed()),
+            })
+            .collect(),
+        Ok(_) => Err(malformed()),
+    }
+}
+
+/// Decodes every filter of `stream` within the size budget. A filter it
+/// cannot decode and damaged data are errors, never a partial result.
+pub(crate) fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
+    let filters = stream_filters(stream)?;
+    let params = filter_params(stream, filters.len())?;
     let mut data = stream.content.clone();
     if data.len() > MAX_STREAM_DECODED_BYTES {
         return Err(DecodeError::Limit);
     }
-    for filter in filters {
-        data = match filter.as_slice() {
-            b"FlateDecode" | b"Fl" => inflate(&data)?,
-            b"LZWDecode" | b"LZW" => lzw(&data, early_change != 0)?,
+    for (filter, params) in filters.into_iter().zip(params) {
+        data = match filter {
+            b"FlateDecode" | b"Fl" => unpredict(inflate(&data)?, params)?,
+            b"LZWDecode" | b"LZW" => {
+                let early_change = params
+                    .and_then(|params| params.get(b"EarlyChange").ok())
+                    .and_then(|value| value.as_i64().ok())
+                    .unwrap_or(1);
+                unpredict(lzw(&data, early_change != 0)?, params)?
+            }
             b"ASCII85Decode" | b"A85" => ascii85(&data)?,
             b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data)?,
             b"RunLengthDecode" | b"RL" => run_length(&data)?,
@@ -1410,18 +1448,181 @@ pub(crate) fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, De
     Ok(data)
 }
 
-/// Inflates zlib (or raw deflate) data; truncated data keeps what decoded,
-/// as viewers do.
-fn inflate(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
-    let mut out = Vec::new();
-    let zlib = flate2::read::ZlibDecoder::new(data)
-        .take(MAX_STREAM_DECODED_BYTES as u64 + 1)
-        .read_to_end(&mut out);
-    if zlib.is_err() && out.is_empty() {
-        let _ = flate2::read::DeflateDecoder::new(data)
-            .take(MAX_STREAM_DECODED_BYTES as u64 + 1)
-            .read_to_end(&mut out);
+/// A TIFF (2) or PNG (10 to 15) predictor with the sample layout it works on.
+struct Predictor {
+    png: bool,
+    colors: usize,
+    bits: usize,
+    /// Samples in one row.
+    samples: usize,
+    row_bytes: usize,
+    pixel_bytes: usize,
+}
+
+impl Predictor {
+    /// The predictor `params` set, if any.
+    fn of(params: Option<&Dictionary>) -> std::result::Result<Option<Self>, DecodeError> {
+        let unsupported = || DecodeError::Unsupported("an unsupported predictor".into());
+        let Some(params) = params else {
+            return Ok(None);
+        };
+        let png = match params.get(b"Predictor") {
+            Err(_) => return Ok(None),
+            Ok(Object::Integer(value)) if *value <= 1 => return Ok(None),
+            Ok(Object::Integer(2)) => false,
+            Ok(Object::Integer(10..=15)) => true,
+            Ok(_) => return Err(unsupported()),
+        };
+        let number = |key: &[u8], default: usize| match params.get(key) {
+            Err(_) => Ok(default),
+            Ok(Object::Integer(value)) => usize::try_from(*value).map_err(|_| unsupported()),
+            Ok(_) => Err(unsupported()),
+        };
+        let colors = number(b"Colors", 1)?;
+        let bits = number(b"BitsPerComponent", 8)?;
+        let columns = number(b"Columns", 1)?;
+        if colors == 0 || columns == 0 || !matches!(bits, 1 | 2 | 4 | 8 | 16) {
+            return Err(unsupported());
+        }
+        let samples = colors.checked_mul(columns).ok_or_else(unsupported)?;
+        let row_bytes = samples
+            .checked_mul(bits)
+            .ok_or_else(unsupported)?
+            .div_ceil(8);
+        if row_bytes > MAX_STREAM_DECODED_BYTES {
+            return Err(unsupported());
+        }
+        Ok(Some(Self {
+            png,
+            colors,
+            bits,
+            samples,
+            row_bytes,
+            pixel_bytes: (colors * bits).div_ceil(8),
+        }))
     }
+}
+
+/// Undoes the predictor `params` set for a Flate or LZW filter. The output
+/// is never longer than the input, so it stays within the decode budget.
+fn unpredict(
+    mut data: Vec<u8>,
+    params: Option<&Dictionary>,
+) -> std::result::Result<Vec<u8>, DecodeError> {
+    let Some(predictor) = Predictor::of(params)? else {
+        return Ok(data);
+    };
+    if predictor.png {
+        return png_unpredict(&data, predictor.row_bytes, predictor.pixel_bytes);
+    }
+    let Predictor {
+        colors,
+        bits,
+        samples,
+        row_bytes,
+        ..
+    } = predictor;
+    for row in data.chunks_mut(row_bytes) {
+        match bits {
+            8 => {
+                for index in colors..row.len() {
+                    row[index] = row[index].wrapping_add(row[index - colors]);
+                }
+            }
+            16 => {
+                for index in colors..row.len() / 2 {
+                    let before = 2 * (index - colors);
+                    let sum = u16::from_be_bytes([row[2 * index], row[2 * index + 1]])
+                        .wrapping_add(u16::from_be_bytes([row[before], row[before + 1]]));
+                    row[2 * index..2 * index + 2].copy_from_slice(&sum.to_be_bytes());
+                }
+            }
+            _ => {
+                // 1, 2 or 4 bits per sample, packed from the high bit down.
+                let mask = (1u8 << bits) - 1;
+                let shift = |index: usize| 8 - bits - index * bits % 8;
+                let sample =
+                    |row: &[u8], index: usize| (row[index * bits / 8] >> shift(index)) & mask;
+                for index in colors..samples.min(row.len() * 8 / bits) {
+                    let sum = sample(row, index).wrapping_add(sample(row, index - colors)) & mask;
+                    let byte = &mut row[index * bits / 8];
+                    *byte = (*byte & !(mask << shift(index))) | (sum << shift(index));
+                }
+            }
+        }
+    }
+    Ok(data)
+}
+
+/// Undoes a PNG predictor: every row starts with a tag naming its filter.
+fn png_unpredict(
+    data: &[u8],
+    row_bytes: usize,
+    pixel_bytes: usize,
+) -> std::result::Result<Vec<u8>, DecodeError> {
+    let mut out = Vec::with_capacity(data.len());
+    let mut previous = vec![0u8; row_bytes];
+    for chunk in data.chunks(row_bytes + 1) {
+        let Some((&tag, raw)) = chunk.split_first() else {
+            continue;
+        };
+        let start = out.len();
+        for (index, &byte) in raw.iter().enumerate() {
+            let left = match index.checked_sub(pixel_bytes) {
+                Some(before) => out[start + before],
+                None => 0,
+            };
+            let up = previous[index];
+            let up_left = index
+                .checked_sub(pixel_bytes)
+                .map_or(0, |before| previous[before]);
+            out.push(match tag {
+                0 => byte,
+                1 => byte.wrapping_add(left),
+                2 => byte.wrapping_add(up),
+                3 => byte.wrapping_add(((u16::from(left) + u16::from(up)) / 2) as u8),
+                4 => byte.wrapping_add(paeth(left, up, up_left)),
+                _ => return Err(DecodeError::Unsupported("damaged predictor data".into())),
+            });
+        }
+        previous[..raw.len()].copy_from_slice(&out[start..]);
+    }
+    Ok(out)
+}
+
+fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
+    let estimate = i16::from(left) + i16::from(up) - i16::from(up_left);
+    let distance = |value: u8| (estimate - i16::from(value)).abs();
+    if distance(left) <= distance(up) && distance(left) <= distance(up_left) {
+        left
+    } else if distance(up) <= distance(up_left) {
+        up
+    } else {
+        up_left
+    }
+}
+
+/// Inflates zlib data as viewers do: the two-byte header must be valid, the
+/// Adler-32 checksum is not checked, and data that ends early keeps what
+/// decoded. Damaged deflate data is an error, never a partial result.
+fn inflate(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
+    let damaged = || DecodeError::Unsupported("damaged /FlateDecode data".into());
+    let [method, flags, deflate @ ..] = data else {
+        return if data.is_empty() {
+            Ok(Vec::new())
+        } else {
+            Err(damaged())
+        };
+    };
+    let header = u16::from(*method) << 8 | u16::from(*flags);
+    if method & 0x0F != 8 || method >> 4 > 7 || header % 31 != 0 || flags & 0x20 != 0 {
+        return Err(damaged());
+    }
+    let mut out = Vec::new();
+    flate2::read::DeflateDecoder::new(deflate)
+        .take(MAX_STREAM_DECODED_BYTES as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|_| damaged())?;
     if out.len() > MAX_STREAM_DECODED_BYTES {
         return Err(DecodeError::Limit);
     }
@@ -1446,7 +1647,9 @@ fn lzw(data: &[u8], early_change: bool) -> std::result::Result<Vec<u8>, DecodeEr
         input = &input[result.consumed_in..];
         match result.status {
             Ok(weezl::LzwStatus::Ok) => {}
-            Ok(weezl::LzwStatus::Done) | Ok(weezl::LzwStatus::NoProgress) | Err(_) => break,
+            // The end code, or data that ends early: keep what decoded.
+            Ok(weezl::LzwStatus::Done) | Ok(weezl::LzwStatus::NoProgress) => break,
+            Err(_) => return Err(DecodeError::Unsupported("damaged /LZWDecode data".into())),
         }
     }
     Ok(out)
@@ -1471,7 +1674,13 @@ fn ascii85(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
                     count = 0;
                 }
             }
-            _ => {}
+            _ if is_space(byte) => {}
+            // Readers disagree on what other bytes mean, so none is guessed.
+            _ => {
+                return Err(DecodeError::Unsupported(
+                    "damaged /ASCII85Decode data".into(),
+                ));
+            }
         }
         if out.len() > MAX_STREAM_DECODED_BYTES {
             return Err(DecodeError::Limit);
@@ -1655,5 +1864,270 @@ mod tests {
             run_length(&[2, b'a', b'b', b'c', 254, b'z', 128]).ok(),
             Some(b"abczzz".to_vec())
         );
+    }
+
+    fn zlib(data: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(data).expect("compress");
+        encoder.finish().expect("finish")
+    }
+
+    fn stream(dict: Dictionary, content: Vec<u8>) -> Stream {
+        Stream::new(dict, content)
+    }
+
+    fn decoded(stream: &Stream) -> Option<Vec<u8>> {
+        decode_bounded(stream).ok()
+    }
+
+    fn refused(stream: &Stream) -> bool {
+        matches!(decode_bounded(stream), Err(DecodeError::Unsupported(_)))
+    }
+
+    #[test]
+    fn damaged_flate_data_is_an_error_not_a_partial_result() {
+        let text = b"BT /F1 12 Tf (Hello) Tj ET ".repeat(200);
+        let packed = zlib(&text);
+        let flate = |content: Vec<u8>| stream(dictionary! { "Filter" => "FlateDecode" }, content);
+        assert_eq!(decoded(&flate(packed.clone())), Some(text.clone()));
+        assert_eq!(decoded(&flate(Vec::new())), Some(Vec::new()));
+        // Viewers ignore the checksum and show what decodes before the data
+        // ends, so the re-check reads the same.
+        let mut wrong_checksum = packed.clone();
+        let last = wrong_checksum.len() - 1;
+        wrong_checksum[last] ^= 0xFF;
+        assert_eq!(decoded(&flate(wrong_checksum)), Some(text.clone()));
+        let cut = flate(packed[..packed.len() - 10].to_vec());
+        let partial = decoded(&cut).expect("data that ends early keeps what decoded");
+        assert!(text.starts_with(&partial) && !partial.is_empty());
+        // Damage is an error: plain bytes, a bad header, a preset
+        // dictionary, raw deflate without its header, a bad block.
+        let mut bad_block = vec![0x78, 0x9C, 0x00, 0x05, 0x00, 0xFA, 0xFF];
+        bad_block.extend_from_slice(b"hello");
+        bad_block.push(0x06);
+        bad_block.extend_from_slice(b"plain text after the damage");
+        for content in [
+            b"plain text".to_vec(),
+            vec![0x78],
+            vec![0x79, 0x9C, 0x00],
+            vec![0x78, 0xBB, 0x00, 0x00, 0x00, 0x01],
+            packed[2..].to_vec(),
+            bad_block,
+        ] {
+            assert!(refused(&flate(content.clone())), "{content:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_lzw_and_ascii85_data_are_errors() {
+        // Nine-bit codes: clear, "A", then a code no entry has yet.
+        let codes = [256u16, 65, 400];
+        let mut bits = 0u64;
+        for code in codes {
+            bits = bits << 9 | u64::from(code);
+        }
+        let packed = (bits << (40 - 27)).to_be_bytes()[3..].to_vec();
+        let lzw = stream(dictionary! { "Filter" => "LZWDecode" }, packed);
+        assert!(refused(&lzw));
+        assert!(matches!(
+            ascii85(b"87cUR{DZ~>"),
+            Err(DecodeError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ascii85(b"8z7cURDZ~>"),
+            Err(DecodeError::Unsupported(_))
+        ));
+        assert_eq!(ascii85(b"87 cU\nRDZ ~>").ok(), Some(b"Hello".to_vec()));
+    }
+
+    /// `rows` encoded with the PNG predictor `tag` per row.
+    fn png_encode(rows: &[&[u8]], pixel_bytes: usize, tags: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut previous = vec![0u8; rows[0].len()];
+        for (row, &tag) in rows.iter().zip(tags) {
+            out.push(tag);
+            for (index, &byte) in row.iter().enumerate() {
+                let left = index.checked_sub(pixel_bytes).map_or(0, |at| row[at]);
+                let up = previous[index];
+                let up_left = index.checked_sub(pixel_bytes).map_or(0, |at| previous[at]);
+                out.push(byte.wrapping_sub(match tag {
+                    1 => left,
+                    2 => up,
+                    3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                    4 => paeth(left, up, up_left),
+                    _ => 0,
+                }));
+            }
+            previous[..row.len()].copy_from_slice(row);
+        }
+        out
+    }
+
+    #[test]
+    fn png_predictors_decode_every_row_filter() {
+        // Two RGB pixels per row, so the left neighbour is three bytes back.
+        let rows: [&[u8]; 6] = [
+            b"Red Gr", b"een Bl", b"ue Yel", b"low Wh", b"ite Bl", b"ack.",
+        ];
+        let plain: Vec<u8> = rows.concat();
+        let predicted = png_encode(&rows, 3, &[0, 1, 2, 3, 4, 4]);
+        for filter in ["FlateDecode", "LZWDecode"] {
+            let content = if filter == "FlateDecode" {
+                zlib(&predicted)
+            } else {
+                lzw_encode(&predicted)
+            };
+            let params = dictionary! { "Predictor" => 15, "Colors" => 3, "Columns" => 2 };
+            let png = stream(
+                dictionary! { "Filter" => filter, "DecodeParms" => params },
+                content,
+            );
+            assert_eq!(decoded(&png).as_deref(), Some(plain.as_slice()), "{filter}");
+        }
+        let mut bad_tag = predicted.clone();
+        bad_tag[7] = 5;
+        let bad = stream(
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 12, "Colors" => 3, "Columns" => 2 },
+            },
+            zlib(&bad_tag),
+        );
+        assert!(refused(&bad));
+    }
+
+    /// `data` LZW-compressed as PDF writers do it (early change).
+    fn lzw_encode(data: &[u8]) -> Vec<u8> {
+        let mut encoder = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8);
+        encoder.encode(data).expect("LZW encode")
+    }
+
+    #[test]
+    fn tiff_predictors_decode_every_sample_size() {
+        let check = |bits: i64, colors: i64, columns: i64, predicted: &[u8], plain: &[u8]| {
+            let tiff = stream(
+                dictionary! {
+                    "Filter" => "FlateDecode",
+                    "DecodeParms" => dictionary! {
+                        "Predictor" => 2,
+                        "BitsPerComponent" => bits,
+                        "Colors" => colors,
+                        "Columns" => columns,
+                    },
+                },
+                zlib(predicted),
+            );
+            assert_eq!(decoded(&tiff).as_deref(), Some(plain), "{bits} bits");
+        };
+        // 8 bits, two colours: each sample adds the one two bytes back.
+        check(
+            8,
+            2,
+            3,
+            &[10, 20, 1, 2, 3, 4, 5, 6, 1, 1, 1, 1],
+            &[10, 20, 11, 22, 14, 26, 5, 6, 6, 7, 7, 8],
+        );
+        // 16 bits, one colour, big-endian samples.
+        check(
+            16,
+            1,
+            2,
+            &[0x01, 0x00, 0x00, 0xFF],
+            &[0x01, 0x00, 0x01, 0xFF],
+        );
+        // 4 bits, one colour: 0x1, +0x1, +0xF (wraps to 0x1), +0x2.
+        check(4, 1, 4, &[0x11, 0xF2], &[0x12, 0x13]);
+        // 1 bit, one colour, rows of 4 samples padded to a byte.
+        check(
+            1,
+            1,
+            4,
+            &[0b1110_0000, 0b0100_0000],
+            &[0b1011_0000, 0b0111_0000],
+        );
+    }
+
+    #[test]
+    fn decode_parameters_follow_their_filter() {
+        let text = b"Hello, predictor".to_vec();
+        let predicted = png_encode(&[&text[..8], &text[8..]], 1, &[1, 2]);
+        let hex: Vec<u8> = zlib(&predicted)
+            .iter()
+            .flat_map(|byte| format!("{byte:02X}").into_bytes())
+            .collect();
+        let params = || dictionary! { "Predictor" => 12, "Columns" => 8 };
+        let chained = stream(
+            dictionary! {
+                "Filter" => vec!["ASCIIHexDecode".into(), "FlateDecode".into()],
+                "DecodeParms" => vec![Object::Null, params().into()],
+            },
+            hex.clone(),
+        );
+        assert_eq!(decoded(&chained), Some(text.clone()));
+        let refusals = [
+            // One dictionary with a predictor for two filters is ambiguous.
+            dictionary! {
+                "Filter" => vec!["ASCIIHexDecode".into(), "FlateDecode".into()],
+                "DecodeParms" => params(),
+            },
+            // The decoder cannot follow references.
+            dictionary! { "Filter" => "FlateDecode", "DecodeParms" => (7, 0) },
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 3, "Columns" => 8 },
+            },
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 12, "BitsPerComponent" => 3 },
+            },
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 0 },
+            },
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 12, "Columns" => 1i64 << 40 },
+            },
+            dictionary! { "Filter" => (7, 0) },
+            dictionary! { "Filter" => "DocYantraUnknown" },
+        ];
+        for dict in refusals {
+            let label = format!("{dict:?}");
+            assert!(refused(&stream(dict, zlib(&predicted))), "{label}");
+        }
+        // Predictor 1 or less is no predictor.
+        let none = stream(
+            dictionary! {
+                "Filter" => "FlateDecode",
+                "DecodeParms" => dictionary! { "Predictor" => 1, "Columns" => 8 },
+            },
+            zlib(&text),
+        );
+        assert_eq!(decoded(&none), Some(text));
+    }
+
+    #[test]
+    fn image_codecs_are_recognised_by_the_last_filter() {
+        let with = |filter: Object| stream(dictionary! { "Filter" => filter }, Vec::new());
+        for name in [
+            "DCTDecode",
+            "DCT",
+            "JPXDecode",
+            "JBIG2Decode",
+            "CCITTFaxDecode",
+            "CCF",
+        ] {
+            assert!(ends_in_image_codec(&with(name.into())), "{name}");
+        }
+        assert!(ends_in_image_codec(&with(
+            vec!["FlateDecode".into(), "DCTDecode".into()].into()
+        )));
+        assert!(!ends_in_image_codec(&with(
+            vec!["DCTDecode".into(), "FlateDecode".into()].into()
+        )));
+        assert!(!ends_in_image_codec(&with("FlateDecode".into())));
+        assert!(!ends_in_image_codec(&stream(dictionary! {}, Vec::new())));
     }
 }
