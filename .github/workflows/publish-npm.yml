@@ -132,7 +132,7 @@ jobs:
           package-manager-cache: false
       # npm stage first shipped in npm 11.15.0; trusted publishing needs 11.5.1.
       - name: Install pinned npm
-        run: npm install --global npm@11.15.0
+        run: npm install --global --ignore-scripts npm@11.15.0
 
       - name: Validate tag, commit, and lockstep versions
         run: |

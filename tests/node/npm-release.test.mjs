@@ -203,7 +203,17 @@ test("the job that can publish installs and builds nothing but the pinned npm", 
     verify,
     /run: \|\n\s+scripts\/build-adapter\.sh\n\s+git diff --exit-code -- packages\/dockosha-provider\/dist packages\/dockosha-provider\/build-fingerprint\.json\n/u,
   );
-  const stageRuns = stage.replace("npm install --global npm@11.15.0", "");
+  // The pinned npm is the staging job's only install, and no install script
+  // runs during it.
+  const npmInstall = "run: npm install --global --ignore-scripts npm@11.15.0";
+  assert.deepEqual(
+    stage
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => /\bnpm (?:install|i)\b/u.test(line)),
+    [npmInstall],
+  );
+  const stageRuns = stage.replace(npmInstall, "");
   assert.doesNotMatch(
     stageRuns,
     /build-adapter|\bcargo\b|\brustup\b|verify-release-assets|\bnpm (?:install|i|ci|exec|run|update)\b|\bnpx\b|\bpnpm\b|\byarn\b|\bpip\b|\bcurl\b|\bwget\b|\btsc\b/u,
@@ -216,7 +226,6 @@ test("the job that can publish installs and builds nothing but the pinned npm", 
       "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
     ],
   );
-  assert.match(stage, /npm install --global npm@11\.15\.0/u);
 
   // The staging job rebuilds the release downloads with first-party code and
   // uploads them only if they match the ones the verify job installed and ran.
