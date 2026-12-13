@@ -48,12 +48,12 @@ subsetter = "0.2"
 thiserror = "2.0.18"
 ttf-parser = "0.25"
 text-core = { path = "../text-core" }
-# Bounded LZW decoding for page-tool content scanning; already in the tree via lopdf.
-weezl = "0.1.12"
 image-core = { path = "../image-core" }
 
 [dev-dependencies]
 serial_test = "3.5.0"
+# LZW test data for the stream decoder's tests; already in the tree via lopdf.
+weezl = "0.1.12"
 
 # pdfium raster work is unusably slow at opt-level 0; keep tests usable
 [profile.dev]

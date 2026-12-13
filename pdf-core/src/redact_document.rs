@@ -24,8 +24,8 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
 use crate::prune::{
-    DEFAULT_COLOR_SPACES, DecodeError, RESOURCE_CATEGORIES, decode_bounded, ends_in_image_codec,
-    scan_names,
+    DEFAULT_COLOR_SPACES, DecodeError, Leftovers, RESOURCE_CATEGORIES, decode_bounded,
+    ends_in_image_codec, scan_names,
 };
 use crate::redact_types::{RedactionObjectKind, RedactionWarning, RedactionWarningCode};
 
@@ -1156,7 +1156,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
         let Ok(Object::Stream(content)) = document.get_object(stream) else {
             continue;
         };
-        let names = match decode_bounded(document, content) {
+        let names = match decode_bounded(document, content, Leftovers::Skip) {
             Ok(data) => {
                 budget = budget.checked_sub(data.len()).ok_or_else(too_much)?;
                 Some(scan_names(&data))
@@ -1508,7 +1508,7 @@ impl Search<'_> {
         if ends_in_image_codec(self.document, stream) {
             return Ok(());
         }
-        let data = match decode_bounded(self.document, stream) {
+        let data = match decode_bounded(self.document, stream, Leftovers::Refuse) {
             Ok(data) => data,
             Err(DecodeError::Limit) => {
                 return Err(PdfCoreError::Unsupported(
@@ -1517,7 +1517,9 @@ impl Search<'_> {
                 ));
             }
             // Bytes the re-check cannot decode could still hold a copy that a
-            // reader decodes or anyone reads as stored, so it fails closed.
+            // reader decodes or anyone reads as stored, so it fails closed. So
+            // do stored bytes a filter leaves over (after its end marker, or
+            // what ASCIIHex would skip): only white space may be left.
             Err(DecodeError::Unsupported(_)) => {
                 return Err(PdfCoreError::Unsupported(format!(
                     "redaction output verification could not decode a stream outside the page content ({}), so it cannot check that stream",
@@ -1525,14 +1527,24 @@ impl Search<'_> {
                 )));
             }
         };
-        self.stream_budget = self.stream_budget.checked_sub(data.len()).ok_or_else(|| {
-            PdfCoreError::Unsupported(
-                "redaction output has too much stream data outside the page content to re-check"
-                    .to_string(),
-            )
-        })?;
-        if self.matcher.found_in(&data) {
-            return Err(Self::hit(place, key));
+        // The stored bytes are searched too: a filter can decode to other
+        // bytes while its stored characters spell the text.
+        let stored = stream.content.as_slice();
+        let searched: &[&[u8]] = if data == stored {
+            &[stored]
+        } else {
+            &[&data, stored]
+        };
+        for bytes in searched {
+            self.stream_budget = self.stream_budget.checked_sub(bytes.len()).ok_or_else(|| {
+                PdfCoreError::Unsupported(
+                    "redaction output has too much stream data outside the page content to re-check"
+                        .to_string(),
+                )
+            })?;
+            if self.matcher.found_in(bytes) {
+                return Err(Self::hit(place, key));
+            }
         }
         Ok(())
     }

@@ -119,8 +119,12 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   images, image-codec streams and date strings are skipped). Flate and LZW
   streams are decoded with their PNG or TIFF predictors; damaged data is an
   error, and a stream outside the page content that cannot be decoded refuses
-  the output. Glyphs whose font gives no Unicode spelling cannot be searched
-  for. Text split by a gap wider than one em is searched as separate runs.
+  the output. Each such stream is searched as stored and as decoded, and
+  stored bytes its filters do not read, other than white space (bytes after a
+  filter's end marker, or anything but hex digits before an ASCIIHex `>`),
+  count as a stream that cannot be decoded; the Flate checksum is not checked.
+  Glyphs whose font gives no Unicode spelling cannot be searched for. Text
+  split by a gap wider than one em is searched as separate runs.
 - **Pure redaction fails closed:** unresolved content, geometry, fonts, or
   malformed streams return `Unsupported`. Intersecting image/vector content and
   annotations are removed, orphaned streams are pruned, and the saved output is

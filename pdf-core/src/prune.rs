@@ -560,18 +560,19 @@ impl<'a> Source<'a> {
     }
 
     fn decode(&self, stream: &Stream, id: ObjectId) -> Result<Vec<u8>> {
-        let decoded = decode_bounded(self.doc, stream).map_err(|error| match error {
-            DecodeError::Limit => PdfCoreError::ResourceLimit(format!(
-                "content stream {} {} decodes past the {} MiB page-tool limit",
-                id.0,
-                id.1,
-                MAX_STREAM_DECODED_BYTES / (1024 * 1024)
-            )),
-            DecodeError::Unsupported(filter) => PdfCoreError::Unsupported(format!(
-                "content stream {} {} uses {filter}, which page tools cannot read",
-                id.0, id.1
-            )),
-        })?;
+        let decoded =
+            decode_bounded(self.doc, stream, Leftovers::Skip).map_err(|error| match error {
+                DecodeError::Limit => PdfCoreError::ResourceLimit(format!(
+                    "content stream {} {} decodes past the {} MiB page-tool limit",
+                    id.0,
+                    id.1,
+                    MAX_STREAM_DECODED_BYTES / (1024 * 1024)
+                )),
+                DecodeError::Unsupported(filter) => PdfCoreError::Unsupported(format!(
+                    "content stream {} {} uses {filter}, which page tools cannot read",
+                    id.0, id.1
+                )),
+            })?;
         let total = self.decoded_total.get().saturating_add(decoded.len());
         if total > MAX_TOTAL_DECODED_BYTES {
             return Err(limit("decoded content size"));
@@ -1445,6 +1446,17 @@ pub(crate) enum DecodeError {
     Unsupported(String),
 }
 
+/// What decoding does with stored bytes a filter cannot account for: bytes
+/// after its end marker, or anything but hex digits and white space before
+/// an ASCIIHex `>`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Leftovers {
+    /// Skipped, as viewers skip them.
+    Skip,
+    /// An error: white space is the only thing a filter may leave over.
+    Refuse,
+}
+
 /// A stream dictionary value with references followed. A reference that
 /// leads nowhere gives `None`: it is malformed, never an absent entry.
 fn followed<'d>(doc: &'d Document, object: &'d Object) -> Option<&'d Object> {
@@ -1528,10 +1540,12 @@ fn filter_params<'d>(
 }
 
 /// Decodes every filter of `stream` within the size budget. A filter it
-/// cannot decode and damaged data are errors, never a partial result.
+/// cannot decode and damaged data are errors, never a partial result; so
+/// are leftover bytes when `leftovers` refuses them.
 pub(crate) fn decode_bounded(
     doc: &Document,
     stream: &Stream,
+    leftovers: Leftovers,
 ) -> std::result::Result<Vec<u8>, DecodeError> {
     let filters = stream_filters(doc, stream)?;
     let params = filter_params(doc, stream, filters.len())?;
@@ -1541,11 +1555,15 @@ pub(crate) fn decode_bounded(
     }
     for (filter, params) in filters.into_iter().zip(params) {
         data = match filter {
-            b"FlateDecode" | b"Fl" => unpredict(inflate(&data)?, params)?,
-            b"LZWDecode" | b"LZW" => unpredict(lzw(&data, early_change(doc, params)?)?, params)?,
-            b"ASCII85Decode" | b"A85" => ascii85(&data)?,
-            b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data)?,
-            b"RunLengthDecode" | b"RL" => run_length(&data)?,
+            b"FlateDecode" | b"Fl" => unpredict(inflate(&data, leftovers)?, params)?,
+            b"LZWDecode" | b"LZW" => {
+                let (decoded, end) = lzw(&data, early_change(doc, params)?)?;
+                after_the_end(&data[end..], leftovers, "LZWDecode")?;
+                unpredict(decoded, params)?
+            }
+            b"ASCII85Decode" | b"A85" => ascii85(&data, leftovers)?,
+            b"ASCIIHexDecode" | b"AHx" => ascii_hex(&data, leftovers)?,
+            b"RunLengthDecode" | b"RL" => run_length(&data, leftovers)?,
             other => {
                 return Err(DecodeError::Unsupported(format!(
                     "the /{} filter",
@@ -1737,10 +1755,25 @@ fn paeth(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
+/// Refuses `rest`, the bytes stored after a filter's end marker, when
+/// leftovers are refused and it is anything but white space.
+fn after_the_end(
+    rest: &[u8],
+    leftovers: Leftovers,
+    filter: &str,
+) -> std::result::Result<(), DecodeError> {
+    if leftovers == Leftovers::Refuse && !rest.iter().all(|&byte| is_space(byte)) {
+        return Err(DecodeError::Unsupported(format!(
+            "/{filter} data with bytes after its end"
+        )));
+    }
+    Ok(())
+}
+
 /// Inflates zlib data as viewers do: the two-byte header must be valid, the
 /// Adler-32 checksum is not checked, and data that ends early keeps what
 /// decoded. Damaged deflate data is an error, never a partial result.
-fn inflate(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
+fn inflate(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
     let damaged = || DecodeError::Unsupported("damaged /FlateDecode data".into());
     let [method, flags, deflate @ ..] = data else {
         return if data.is_empty() {
@@ -1754,49 +1787,117 @@ fn inflate(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
         return Err(damaged());
     }
     let mut out = Vec::new();
-    flate2::read::DeflateDecoder::new(deflate)
+    let mut decoder = flate2::read::DeflateDecoder::new(deflate);
+    (&mut decoder)
         .take(MAX_STREAM_DECODED_BYTES as u64 + 1)
         .read_to_end(&mut out)
         .map_err(|_| damaged())?;
     if out.len() > MAX_STREAM_DECODED_BYTES {
         return Err(DecodeError::Limit);
     }
+    // The decoder stops at the end of the last deflate block; the four
+    // checksum bytes follow it.
+    let end =
+        usize::try_from(decoder.total_in()).map_or(deflate.len(), |end| end.min(deflate.len()));
+    let rest = &deflate[end..];
+    after_the_end(rest.get(4..).unwrap_or_default(), leftovers, "FlateDecode")?;
     Ok(out)
 }
 
-fn lzw(data: &[u8], early_change: bool) -> std::result::Result<Vec<u8>, DecodeError> {
-    let mut decoder = if early_change {
-        weezl::decode::Decoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
-    } else {
-        weezl::decode::Decoder::new(weezl::BitOrder::Msb, 8)
-    };
+/// Decodes LZW data as PDF readers do: 9- to 12-bit codes, high bit first,
+/// where 256 clears the table and 257 ends the data. Returns what decoded
+/// and how many stored bytes the codes up to the end code take (all of
+/// them when no end code comes: data that ends early keeps what decoded).
+fn lzw(data: &[u8], early_change: bool) -> std::result::Result<(Vec<u8>, usize), DecodeError> {
+    const CLEAR: usize = 256;
+    const END: usize = 257;
+    const FIRST: usize = 258;
+    const ENTRIES: usize = 4096;
+    let damaged = || DecodeError::Unsupported("damaged /LZWDecode data".into());
+    // Entry `code` is entry `prefix[code]` followed by `last[code]`, and is
+    // `length[code]` bytes long; the first 256 are single bytes.
+    let mut prefix = vec![0u16; ENTRIES];
+    let mut last: Vec<u8> = (0..ENTRIES).map(|code| code as u8).collect();
+    let mut length = vec![1u16; ENTRIES];
+    // With early change, codes widen one entry before they must.
+    let early = usize::from(early_change);
+    let mut next = FIRST;
+    let mut width = 9;
+    let mut previous: Option<usize> = None;
     let mut out = Vec::new();
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut input = data;
-    loop {
-        let result = decoder.decode_bytes(input, &mut buffer);
-        out.extend_from_slice(&buffer[..result.consumed_out]);
+    let mut bit = 0;
+    while bit + width <= data.len() * 8 {
+        // A code of up to 12 bits spans at most three bytes.
+        let byte = bit / 8;
+        let window = u32::from(data[byte]) << 16
+            | u32::from(data.get(byte + 1).copied().unwrap_or(0)) << 8
+            | u32::from(data.get(byte + 2).copied().unwrap_or(0));
+        let code = (window >> (24 - bit % 8 - width)) as usize & ((1 << width) - 1);
+        bit += width;
+        match code {
+            CLEAR => {
+                next = FIRST;
+                width = 9;
+                previous = None;
+                continue;
+            }
+            END => return Ok((out, bit.div_ceil(8))),
+            _ => {}
+        }
+        let start = out.len();
+        match previous {
+            None if code < CLEAR => out.push(code as u8),
+            // After a clear, the first code must be a byte.
+            None => return Err(damaged()),
+            Some(previous) => {
+                // The code one past the table is the previous entry followed
+                // by its own first byte.
+                let entry = match code.cmp(&next) {
+                    std::cmp::Ordering::Less => code,
+                    std::cmp::Ordering::Equal => previous,
+                    std::cmp::Ordering::Greater => return Err(damaged()),
+                };
+                out.resize(start + usize::from(length[entry]), 0);
+                let mut part = entry;
+                for slot in out[start..].iter_mut().rev() {
+                    *slot = last[part];
+                    part = usize::from(prefix[part]);
+                }
+                if code == next {
+                    out.push(out[start]);
+                }
+                // A full table stays as it is until the next clear.
+                if next < ENTRIES {
+                    prefix[next] = previous as u16;
+                    last[next] = out[start];
+                    length[next] = length[previous] + 1;
+                    next += 1;
+                    if next + early >= 1 << width && width < 12 {
+                        width += 1;
+                    }
+                }
+            }
+        }
         if out.len() > MAX_STREAM_DECODED_BYTES {
             return Err(DecodeError::Limit);
         }
-        input = &input[result.consumed_in..];
-        match result.status {
-            Ok(weezl::LzwStatus::Ok) => {}
-            // The end code, or data that ends early: keep what decoded.
-            Ok(weezl::LzwStatus::Done) | Ok(weezl::LzwStatus::NoProgress) => break,
-            Err(_) => return Err(DecodeError::Unsupported("damaged /LZWDecode data".into())),
-        }
+        previous = Some(code);
     }
-    Ok(out)
+    Ok((out, data.len()))
 }
 
-fn ascii85(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
+fn ascii85(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
     let mut out = Vec::new();
     let mut group = [0u32; 5];
     let mut count = 0;
-    for &byte in data {
+    let mut end = data.len();
+    for (index, &byte) in data.iter().enumerate() {
         match byte {
-            b'~' => break,
+            // The end marker is `~>`.
+            b'~' => {
+                end = index + 1 + usize::from(data.get(index + 1) == Some(&b'>'));
+                break;
+            }
             b'z' if count == 0 => out.extend_from_slice(&[0, 0, 0, 0]),
             b'!'..=b'u' => {
                 group[count] = u32::from(byte - b'!');
@@ -1821,6 +1922,7 @@ fn ascii85(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
             return Err(DecodeError::Limit);
         }
     }
+    after_the_end(&data[end..], leftovers, "ASCII85Decode")?;
     if count > 1 {
         for slot in group.iter_mut().skip(count) {
             *slot = 84;
@@ -1833,14 +1935,22 @@ fn ascii85(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
     Ok(out)
 }
 
-fn ascii_hex(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
+fn ascii_hex(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
     let mut out = Vec::with_capacity(data.len() / 2);
     let mut high: Option<u8> = None;
-    for &byte in data {
+    let mut end = data.len();
+    for (index, &byte) in data.iter().enumerate() {
         if byte == b'>' {
+            end = index + 1;
             break;
         }
         let Some(value) = (byte as char).to_digit(16) else {
+            // Viewers skip every other byte; only white space belongs here.
+            if leftovers == Leftovers::Refuse && !is_space(byte) {
+                return Err(DecodeError::Unsupported(
+                    "/ASCIIHexDecode data with bytes that are not hex digits".into(),
+                ));
+            }
             continue;
         };
         match high.take() {
@@ -1848,20 +1958,25 @@ fn ascii_hex(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
             None => high = Some(value as u8),
         }
     }
+    after_the_end(&data[end..], leftovers, "ASCIIHexDecode")?;
     if let Some(h) = high {
         out.push(h << 4);
     }
     Ok(out)
 }
 
-fn run_length(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
+fn run_length(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
     let mut out = Vec::new();
     let mut index = 0;
+    let mut end = data.len();
     while index < data.len() {
         let length = data[index];
         index += 1;
         match length {
-            128 => break,
+            128 => {
+                end = index;
+                break;
+            }
             0..=127 => {
                 let end = (index + usize::from(length) + 1).min(data.len());
                 out.extend_from_slice(&data[index..end]);
@@ -1878,6 +1993,7 @@ fn run_length(data: &[u8]) -> std::result::Result<Vec<u8>, DecodeError> {
             return Err(DecodeError::Limit);
         }
     }
+    after_the_end(&data[end..], leftovers, "RunLengthDecode")?;
     Ok(out)
 }
 
@@ -1993,10 +2109,16 @@ mod tests {
 
     #[test]
     fn filters_decode_within_budget() {
-        assert_eq!(ascii_hex(b"48 65 6C6C6F>").ok(), Some(b"Hello".to_vec()));
-        assert_eq!(ascii85(b"87cURDZ~>").ok(), Some(b"Hello".to_vec()));
         assert_eq!(
-            run_length(&[2, b'a', b'b', b'c', 254, b'z', 128]).ok(),
+            ascii_hex(b"48 65 6C6C6F>", Leftovers::Skip).ok(),
+            Some(b"Hello".to_vec())
+        );
+        assert_eq!(
+            ascii85(b"87cURDZ~>", Leftovers::Skip).ok(),
+            Some(b"Hello".to_vec())
+        );
+        assert_eq!(
+            run_length(&[2, b'a', b'b', b'c', 254, b'z', 128], Leftovers::Skip).ok(),
             Some(b"abczzz".to_vec())
         );
     }
@@ -2014,12 +2136,12 @@ mod tests {
     }
 
     fn decoded(stream: &Stream) -> Option<Vec<u8>> {
-        decode_bounded(&Document::new(), stream).ok()
+        decode_bounded(&Document::new(), stream, Leftovers::Skip).ok()
     }
 
     fn refused(stream: &Stream) -> bool {
         matches!(
-            decode_bounded(&Document::new(), stream),
+            decode_bounded(&Document::new(), stream, Leftovers::Skip),
             Err(DecodeError::Unsupported(_))
         )
     }
@@ -2070,14 +2192,17 @@ mod tests {
         let lzw = stream(dictionary! { "Filter" => "LZWDecode" }, packed);
         assert!(refused(&lzw));
         assert!(matches!(
-            ascii85(b"87cUR{DZ~>"),
+            ascii85(b"87cUR{DZ~>", Leftovers::Skip),
             Err(DecodeError::Unsupported(_))
         ));
         assert!(matches!(
-            ascii85(b"8z7cURDZ~>"),
+            ascii85(b"8z7cURDZ~>", Leftovers::Skip),
             Err(DecodeError::Unsupported(_))
         ));
-        assert_eq!(ascii85(b"87 cU\nRDZ ~>").ok(), Some(b"Hello".to_vec()));
+        assert_eq!(
+            ascii85(b"87 cU\nRDZ ~>", Leftovers::Skip).ok(),
+            Some(b"Hello".to_vec())
+        );
     }
 
     /// `rows` encoded with the PNG predictor `tag` per row.
@@ -2197,7 +2322,7 @@ mod tests {
             let label = format!("{value:?}");
             let late = lzw(Some(value), lzw_encode_late(&data));
             assert_eq!(
-                decode_bounded(&doc, &late).ok(),
+                decode_bounded(&doc, &late, Leftovers::Skip).ok(),
                 Some(data.clone()),
                 "{label}"
             );
@@ -2207,7 +2332,7 @@ mod tests {
             let label = format!("{value:?}");
             let early = lzw(value, lzw_encode(&data));
             assert_eq!(
-                decode_bounded(&doc, &early).ok(),
+                decode_bounded(&doc, &early, Leftovers::Skip).ok(),
                 Some(data.clone()),
                 "{label}"
             );
@@ -2224,12 +2349,130 @@ mod tests {
             let early = lzw(Some(value), lzw_encode(&data));
             assert!(
                 matches!(
-                    decode_bounded(&doc, &early),
+                    decode_bounded(&doc, &early, Leftovers::Skip),
                     Err(DecodeError::Unsupported(_))
                 ),
                 "{label}"
             );
         }
+    }
+
+    /// Streams with each filter whose stored bytes decode to `plain`, each
+    /// followed by `after` (white space, or bytes no filter accounts for).
+    fn ended_streams(plain: &[u8], after: &[u8]) -> Vec<(&'static str, Stream)> {
+        let filtered = |filter: &str, parts: &[&[u8]]| {
+            stream(dictionary! { "Filter" => filter }, parts.concat())
+        };
+        let hex: String = plain.iter().map(|byte| format!("{byte:02X} ")).collect();
+        let mut ascii85 = Vec::new();
+        for group in plain.chunks(4) {
+            let mut word = [0u8; 4];
+            word[..group.len()].copy_from_slice(group);
+            let mut value = u32::from_be_bytes(word);
+            let mut digits = [0u8; 5];
+            for digit in digits.iter_mut().rev() {
+                *digit = b'!' + (value % 85) as u8;
+                value /= 85;
+            }
+            ascii85.extend_from_slice(&digits[..group.len() + 1]);
+        }
+        let mut run_length = Vec::new();
+        for run in plain.chunks(128) {
+            run_length.push((run.len() - 1) as u8);
+            run_length.extend_from_slice(run);
+        }
+        let late = stream(
+            dictionary! {
+                "Filter" => "LZWDecode",
+                "DecodeParms" => dictionary! { "EarlyChange" => 0 },
+            },
+            [lzw_encode_late(plain).as_slice(), after].concat(),
+        );
+        vec![
+            (
+                "ASCIIHex",
+                filtered("ASCIIHexDecode", &[hex.as_bytes(), b">", after]),
+            ),
+            (
+                "ASCII85",
+                filtered("ASCII85Decode", &[&ascii85, b"~>", after]),
+            ),
+            (
+                "RunLength",
+                filtered("RunLengthDecode", &[&run_length, &[128], after]),
+            ),
+            ("Flate", filtered("FlateDecode", &[&zlib(plain), after])),
+            ("LZW", filtered("LZWDecode", &[&lzw_encode(plain), after])),
+            ("LZW, /EarlyChange 0", late),
+        ]
+    }
+
+    /// Decodes `stream` refusing leftover bytes, as the redaction re-check
+    /// does.
+    fn strictly(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
+        decode_bounded(&Document::new(), stream, Leftovers::Refuse)
+    }
+
+    #[test]
+    fn white_space_is_all_a_filter_may_leave_over_when_leftovers_are_refused() {
+        let short = b"Hello".to_vec();
+        // Long enough for every LZW code size and a full code table.
+        let long = varied(6_000);
+        // LZW codes that name the entry being made.
+        let repeated = b"a".repeat(10_000);
+        for plain in [&short, &long, &repeated] {
+            for after in [b"".as_slice(), b" \t\r\n\x0c\0"] {
+                for (label, stream) in ended_streams(plain, after) {
+                    assert_eq!(
+                        strictly(&stream).ok().as_ref(),
+                        Some(plain),
+                        "{label} then {after:?}"
+                    );
+                }
+            }
+            // Bytes after the end marker: plain, or encoded again.
+            for after in [b"X".to_vec(), b"SPY-WORK".to_vec(), zlib(b"SPY-WORK")] {
+                for (label, stream) in ended_streams(plain, &after) {
+                    assert!(
+                        matches!(strictly(&stream), Err(DecodeError::Unsupported(_))),
+                        "{label} then {after:?}"
+                    );
+                    // Viewers skip them, and so does every other reader here.
+                    assert_eq!(decoded(&stream).as_ref(), Some(plain), "{label}");
+                }
+            }
+        }
+        // ASCIIHex accounts for hex digits and white space before its `>`.
+        let hex = |content: &[u8]| stream(dictionary! { "Filter" => "AHx" }, content.to_vec());
+        assert_eq!(strictly(&hex(b"48 65\n6C6C6F")).ok(), Some(short.clone()));
+        for content in [
+            b"48656C6C6F SPY>".as_slice(),
+            b"48656C6C6Fx",
+            b"4865~6C6C6F>",
+        ] {
+            assert!(refused_strictly(&hex(content)), "{content:?}");
+            assert_eq!(decoded(&hex(content)).as_deref(), Some(b"Hello".as_slice()));
+        }
+        // An ASCII85 end marker is `~>`; a `~` before anything else is damage.
+        let a85 = |content: &[u8]| stream(dictionary! { "Filter" => "A85" }, content.to_vec());
+        assert_eq!(strictly(&a85(b"87cURDZ~")).ok(), Some(short.clone()));
+        assert!(refused_strictly(&a85(b"87cURDZ~ >")));
+        // The Flate checksum is still not checked, and data that ends early
+        // still keeps what decoded: neither leaves bytes over.
+        let packed = zlib(&long);
+        let flate = |content: &[u8]| stream(dictionary! { "Filter" => "Fl" }, content.to_vec());
+        let mut wrong_checksum = packed.clone();
+        let last = wrong_checksum.len() - 1;
+        wrong_checksum[last] ^= 0xFF;
+        assert_eq!(strictly(&flate(&wrong_checksum)).ok(), Some(long.clone()));
+        let partial = strictly(&flate(&packed[..packed.len() - 10]))
+            .ok()
+            .expect("data that ends early keeps what decoded");
+        assert!(long.starts_with(&partial) && !partial.is_empty());
+    }
+
+    fn refused_strictly(stream: &Stream) -> bool {
+        matches!(strictly(stream), Err(DecodeError::Unsupported(_)))
     }
 
     #[test]
@@ -2308,7 +2551,7 @@ mod tests {
             let label = format!("{dict:?}");
             let referenced = stream(dict, zlib(&predicted));
             assert_eq!(
-                decode_bounded(&doc, &referenced).ok(),
+                decode_bounded(&doc, &referenced, Leftovers::Skip).ok(),
                 Some(text.clone()),
                 "{label}"
             );

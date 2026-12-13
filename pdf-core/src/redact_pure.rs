@@ -4520,7 +4520,8 @@ fn lenient_to_unicode(document: &Document, dict: &Dictionary) -> BTreeMap<CodeKe
     else {
         return map;
     };
-    let Ok(bytes) = crate::prune::decode_bounded(document, stream) else {
+    let Ok(bytes) = crate::prune::decode_bounded(document, stream, crate::prune::Leftovers::Skip)
+    else {
         return map;
     };
     let Ok(tokens) = tokenize_cmap(&lenient_cmap_bytes(&bytes), 0) else {

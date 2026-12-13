@@ -903,6 +903,119 @@ fn image_codec_streams_are_neither_decoded_nor_refused() {
     }
 }
 
+/// A PDF whose catalog runs `script` as document JavaScript: outside the
+/// page content, so the re-check reads it.
+fn script_pdf(script: Stream) -> Vec<u8> {
+    custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, _, catalog| {
+        let script = doc.add_object(script);
+        catalog.set(
+            "Names",
+            dictionary! {
+                "JavaScript" => dictionary! {
+                    "Names" => vec![
+                        Object::string_literal("init"),
+                        dictionary! { "S" => "JavaScript", "JS" => script }.into(),
+                    ],
+                },
+            },
+        );
+    })
+}
+
+/// `data` LZW-compressed as PDF writers do it (early change, end code last).
+fn lzw(data: &[u8]) -> Vec<u8> {
+    weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+        .encode(data)
+        .expect("LZW encode")
+}
+
+#[test]
+fn stored_bytes_no_filter_accounts_for_fail_closed() {
+    // Filters stop at their end marker, and ASCIIHex skips what is not a hex
+    // digit, so a copy stored after the end, plain or compressed again,
+    // never reaches what they decode. The re-check refuses every stored
+    // byte a filter does not account for, except white space.
+    let script = format!("var hidden = '{SECRET}';");
+    let filtered = |filter: &str, parts: &[&[u8]]| {
+        Stream::new(dictionary! { "Filter" => filter }, parts.concat())
+    };
+    let zlib = |data: &[u8]| flate_stream(dictionary! {}, data).content;
+    let word = SECRET.as_bytes();
+    let cases = [
+        (
+            "ASCIIHex with the word before its end",
+            filtered("ASCIIHexDecode", &[b"48656C6C6F ", word, b">"]),
+        ),
+        (
+            "ASCIIHex with the word after its end",
+            filtered("ASCIIHexDecode", &[b"48656C6C6F>", word]),
+        ),
+        (
+            "Flate with the word after its end",
+            filtered("FlateDecode", &[&zlib(b"hello"), word]),
+        ),
+        (
+            "Flate with the script compressed again after its end",
+            filtered("FlateDecode", &[&zlib(b"hello"), &zlib(script.as_bytes())]),
+        ),
+        (
+            "LZW with the script compressed again after its end",
+            filtered("LZWDecode", &[&lzw(b"hello"), &lzw(script.as_bytes())]),
+        ),
+        (
+            "ASCII85 with the word after its end",
+            filtered("ASCII85Decode", &[b"87cURDZ~>", word]),
+        ),
+        (
+            "RunLength with the word after its end",
+            filtered("RunLengthDecode", &[&[4], b"hello", &[128], word]),
+        ),
+    ];
+    for (label, stream) in cases {
+        if label.contains("compressed again") {
+            assert!(
+                !contains_any(&stream.content, &encodings(SECRET)),
+                "{label}: only the leftover check finds the copy"
+            );
+        }
+        assert_fails_closed(
+            redact_pure(&script_pdf(stream), &[top_band()]),
+            "could not decode",
+            label,
+        );
+    }
+
+    // The stored bytes are searched too. These fourteen ASCII85 digits spell
+    // the word; they decode to eleven bytes, too few to hold it.
+    assert_fails_closed(
+        redact_pure(
+            &script_pdf(filtered("ASCII85Decode", &[word, b"~>"])),
+            &[top_band()],
+        ),
+        "redacted text",
+        "ASCII85 digits that spell the word",
+    );
+
+    // White space after the end is no leftover.
+    for (label, stream) in [
+        (
+            "Flate",
+            filtered("FlateDecode", &[&zlib(b"var shown = 1;"), b"\r\n"]),
+        ),
+        (
+            "ASCIIHex",
+            filtered("ASCIIHexDecode", &[b"76 61 72\n3B> \n"]),
+        ),
+        (
+            "LZW",
+            filtered("LZWDecode", &[&lzw(b"var shown = 1;"), b"\n"]),
+        ),
+    ] {
+        redact_pure(&script_pdf(stream), &[top_band()])
+            .unwrap_or_else(|error| panic!("{label} then white space: refused: {error:?}"));
+    }
+}
+
 #[test]
 fn file_attachment_annotations_no_page_lists_are_removed_too() {
     // Reachable only through the structure tree, the annotation and its file
