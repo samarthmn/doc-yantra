@@ -660,6 +660,45 @@ fn hand_built_broken_tiffs_are_refused_as_broken() {
 }
 
 #[test]
+fn tag_value_counts_are_capped_before_memory_is_reserved() {
+    // Each tag lists 1,048,576 values inside the file; reading them all would
+    // reserve 8 MiB. A single-value tag holds one value, a per-sample tag one
+    // per sample, and a strip table one per strip the page's height needs.
+    let many = |value: u32| vec![value; 1 << 20];
+    let width = many(4);
+    let bits = many(8);
+    let offsets = many(DATA);
+    let counts = many(EIGHT.len() as u32);
+    let cases: Vec<(Vec<u8>, &str)> = vec![
+        (gray_tiff(&[(256, 4, &width)], &EIGHT), "tag 256"),
+        (gray_tiff(&[(258, 3, &bits)], &EIGHT), "tag 258"),
+        (
+            gray_tiff(&[(273, 4, &offsets), (279, 4, &counts)], &EIGHT),
+            "tag 273",
+        ),
+    ];
+    for (bytes, tag) in &cases {
+        let (result, largest) = largest_allocation(|| decode_tiff(bytes, &LIMITS));
+        assert!(
+            largest < 1 << 20,
+            "{tag}: reserved {largest} bytes ({result:?})"
+        );
+        match result {
+            Err(PictureError::Broken(detail)) => {
+                assert!(detail.contains(tag), "{detail:?} does not name {tag}")
+            }
+            other => panic!("{tag}: {other:?}"),
+        }
+    }
+    let (size, largest) = largest_allocation(|| picture_size(&cases[0].0));
+    assert!(
+        matches!(&size, Err(PictureError::Broken(detail)) if detail.contains("tag 256")),
+        "{size:?}"
+    );
+    assert!(largest < 1 << 20, "picture_size reserved {largest} bytes");
+}
+
+#[test]
 fn a_jpeg_strip_larger_than_the_tiff_says_is_refused_before_it_is_decoded() {
     // A baseline frame header claiming 16,000 x 16,000 RGB pixels, inside a
     // 16 x 16 TIFF: decoding it would reserve 768 MB.

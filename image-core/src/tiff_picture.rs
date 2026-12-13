@@ -2,10 +2,11 @@
 //!
 //! The first directory is read and checked here before the crate sees the
 //! file: the page's size against the pixel limit, its kind against the
-//! supported list, every tag value, strip and JPEG frame against the file,
-//! and the memory the decode needs against the byte limit. The crate then
-//! decodes the strips into a buffer reserved here, which is converted in
-//! place to 8-bit grey or RGB where it can be.
+//! supported list, every tag value, strip and JPEG frame against the file
+//! (each tag's value count against what the page can use, before any memory
+//! is reserved for the values), and the memory the decode needs against the
+//! byte limit. The crate then decodes the strips into a buffer reserved here,
+//! which is converted in place to 8-bit grey or RGB where it can be.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -46,6 +47,12 @@ const JPEG: u64 = 7;
 const DEFLATE: u64 = 8;
 const PACKBITS: u64 = 32773;
 const OLD_DEFLATE: u64 = 32946;
+
+/// The most samples per pixel of any supported page, and so the most values
+/// a per-sample tag (bits per sample, sample format, extra samples) can hold.
+const MAX_SAMPLES_PER_PIXEL: usize = 5;
+/// Red, green and blue values for every index of up to 16 bits.
+const MAX_COLOUR_MAP: usize = 3 << 16;
 
 // ---------------------------------------------------------------- the directory
 
@@ -162,8 +169,9 @@ impl<'a> Directory<'a> {
         self.entry(tag).is_some()
     }
 
-    /// The tag's whole-number values (BYTE, SHORT or LONG).
-    fn values(&self, tag: u16) -> Result<Option<Vec<u64>>, PictureError> {
+    /// The tag's whole-number values (BYTE, SHORT or LONG). More than `max`
+    /// values is refused before any memory is reserved for them.
+    fn values(&self, tag: u16, max: usize) -> Result<Option<Vec<u64>>, PictureError> {
         let Some(entry) = self.entry(tag) else {
             return Ok(None);
         };
@@ -177,6 +185,12 @@ impl<'a> Directory<'a> {
                 )));
             }
         };
+        if entry.count > max {
+            return Err(broken(format!(
+                "TIFF tag {tag} holds {} values where the page uses at most {max}",
+                entry.count
+            )));
+        }
         let mut values = Vec::new();
         values
             .try_reserve_exact(entry.count)
@@ -193,9 +207,10 @@ impl<'a> Directory<'a> {
         Ok(Some(values))
     }
 
-    /// A tag holding one whole number.
+    /// A tag holding one whole number. A tag with several values is refused,
+    /// as the `tiff` crate refuses the ones it reads.
     fn value(&self, tag: u16) -> Result<Option<u64>, PictureError> {
-        match self.values(tag)? {
+        match self.values(tag, 1)? {
             None => Ok(None),
             Some(values) => match values.first() {
                 Some(&value) => Ok(Some(value)),
@@ -363,12 +378,14 @@ fn classify(directory: &Directory<'_>, width: u32, height: u32) -> Result<Page, 
     if samples_per_pixel == 0 {
         return Err(broken("the TIFF has no samples per pixel"));
     }
-    if samples_per_pixel > 5 {
+    if samples_per_pixel > MAX_SAMPLES_PER_PIXEL as u64 {
         return Err(unsupported(format!(
             "TIFF with {samples_per_pixel} samples per pixel"
         )));
     }
-    let formats = directory.values(SAMPLE_FORMAT)?.unwrap_or_default();
+    let formats = directory
+        .values(SAMPLE_FORMAT, MAX_SAMPLES_PER_PIXEL)?
+        .unwrap_or_default();
     if let Some(&format) = formats.iter().find(|&&format| format != 1) {
         return Err(unsupported(match format {
             2 => "TIFF with signed integer samples".to_string(),
@@ -377,7 +394,7 @@ fn classify(directory: &Directory<'_>, width: u32, height: u32) -> Result<Page, 
         }));
     }
     let bits_per_sample = directory
-        .values(BITS_PER_SAMPLE)?
+        .values(BITS_PER_SAMPLE, MAX_SAMPLES_PER_PIXEL)?
         .unwrap_or_else(|| vec![1]);
     let Some(&bits) = bits_per_sample.first() else {
         return Err(broken("the TIFF's bits per sample are missing"));
@@ -410,7 +427,9 @@ fn classify(directory: &Directory<'_>, width: u32, height: u32) -> Result<Page, 
     let photometric = directory
         .value(PHOTOMETRIC)?
         .ok_or_else(|| broken("the TIFF has no photometric interpretation"))?;
-    let extra = directory.values(EXTRA_SAMPLES)?.unwrap_or_default();
+    let extra = directory
+        .values(EXTRA_SAMPLES, MAX_SAMPLES_PER_PIXEL)?
+        .unwrap_or_default();
     let alpha = match extra.as_slice() {
         [] => None,
         [1] => Some(Alpha::Premultiplied),
@@ -557,7 +576,7 @@ fn classify(directory: &Directory<'_>, width: u32, height: u32) -> Result<Page, 
     let colour_map = match samples {
         Samples::Palette { .. } => {
             let map = directory
-                .values(COLOR_MAP)?
+                .values(COLOR_MAP, MAX_COLOUR_MAP)?
                 .ok_or_else(|| broken("the palette TIFF has no colour map"))?;
             if map.is_empty() || map.len() % 3 != 0 {
                 return Err(broken("the TIFF's colour map is not three equal parts"));
@@ -629,12 +648,6 @@ fn check_strips(
     page: &Page,
     compression: u64,
 ) -> Result<usize, PictureError> {
-    let offsets = directory
-        .values(STRIP_OFFSETS)?
-        .ok_or_else(|| broken("the TIFF has no strips"))?;
-    let counts = directory
-        .values(STRIP_BYTE_COUNTS)?
-        .ok_or_else(|| broken("the TIFF has no strip byte counts"))?;
     let rows_per_strip = directory
         .value(ROWS_PER_STRIP)?
         .unwrap_or(u64::from(u32::MAX))
@@ -643,6 +656,14 @@ fn check_strips(
         return Err(broken("the TIFF has no rows per strip"));
     }
     let strips = u64::from(page.height).div_ceil(rows_per_strip);
+    // The tables hold one value per strip the page's height needs.
+    let most = usize::try_from(strips).unwrap_or(usize::MAX);
+    let offsets = directory
+        .values(STRIP_OFFSETS, most)?
+        .ok_or_else(|| broken("the TIFF has no strips"))?;
+    let counts = directory
+        .values(STRIP_BYTE_COUNTS, most)?
+        .ok_or_else(|| broken("the TIFF has no strip byte counts"))?;
     if offsets.len() as u64 != strips || counts.len() as u64 != strips {
         return Err(broken(format!(
             "the TIFF lists {} strips where its height needs {strips}",
