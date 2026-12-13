@@ -6,7 +6,10 @@ Chromium.
 
 - Merge PDFs, with an optional watermark
 - Watermark a PDF
-- Redact areas of a PDF. The content underneath is removed, not covered by a box
+- Redact areas of a PDF. The content underneath is removed, not covered by a box,
+  and so is the hidden document data that could hold a copy of it (document
+  information, XMP metadata, attachments, bookmarks, named destinations, page
+  labels, thumbnails and private application data)
 - Count pages and validate a PDF
 - Make a PDF from plain text, Markdown or CSV
 

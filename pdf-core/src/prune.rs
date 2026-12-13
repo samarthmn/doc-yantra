@@ -1351,12 +1351,12 @@ fn collect_number_tree(
 // Bounded stream decoding and resource-name scanning
 // ---------------------------------------------------------------------------
 
-enum DecodeError {
+pub(crate) enum DecodeError {
     Limit,
     Unsupported(String),
 }
 
-fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
+pub(crate) fn decode_bounded(stream: &Stream) -> std::result::Result<Vec<u8>, DecodeError> {
     let filters: Vec<Vec<u8>> = match stream.dict.get(b"Filter") {
         Err(_) => Vec::new(),
         Ok(Object::Name(name)) => vec![name.clone()],
@@ -1550,7 +1550,7 @@ fn is_space(byte: u8) -> bool {
 
 /// Every name token in a content stream outside strings, comments and inline
 /// image data — a superset of the resource names the stream uses.
-fn scan_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
+pub(crate) fn scan_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
     let mut names = BTreeSet::new();
     let mut index = 0;
     while index < data.len() {

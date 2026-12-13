@@ -101,8 +101,22 @@ export interface RedactPdfInput extends PdfInput {
 }
 
 export interface RedactionWarning {
-  code: 'over_redaction';
-  kind: 'text' | 'inline_image' | 'image_xobject' | 'form_xobject' | 'vector_path' | 'shading' | 'annotation' | 'widget';
+  /**
+   * `over_redaction`: an area also removed content that only partly overlapped
+   * it. The `*_removed` codes each report one kind of hidden document data
+   * that redaction removed because it can hold a copy of the redacted text;
+   * they appear at most once, with kind `document` and page 0.
+   */
+  code: 'over_redaction'
+    | 'document_info_removed'
+    | 'xmp_metadata_removed'
+    | 'attachments_removed'
+    | 'bookmarks_removed'
+    | 'named_destinations_removed'
+    | 'page_labels_removed'
+    | 'thumbnails_removed'
+    | 'piece_info_removed';
+  kind: 'text' | 'inline_image' | 'image_xobject' | 'form_xobject' | 'vector_path' | 'shading' | 'annotation' | 'widget' | 'document';
   /** Zero-based page index; runtime guarantees a bounded integer >= 0. */
   page: number;
   message?: string;
@@ -111,6 +125,7 @@ export interface RedactionWarning {
 export interface RedactionResult {
   pdf: Uint8Array;
   pageCount: number;
+  /** At most 1,024 warnings, in a stable order by page. */
   warnings: RedactionWarning[];
 }
 

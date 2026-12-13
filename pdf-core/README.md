@@ -17,7 +17,7 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `watermark` | text/image/hybrid watermarks (single + grid, rotation, opacity) — an exact port of DocYantra's pdf-lib algorithm; page-number / Bates stamping |
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
 | `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
-| `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, and mandatory reload verification |
+| `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
 
@@ -96,6 +96,28 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   fonts retain conservative metrics. No heuristic shrinking is applied.
   Non-text content can require whole-object removal. `RedactOutput::warnings`
   reports `over_redaction` with an object kind when removal exceeds the selection.
+- **Pure redaction removes hidden document data:** the trailer `/Info`
+  dictionary, every XMP `/Metadata` stream, embedded files (`/EmbeddedFiles`,
+  `/AF`, `/EF`, `/RF`) and file-attachment annotations with their pop-ups and
+  replies, outlines, named destinations (`/Dests`; links and GoTo actions that
+  named one are rewritten to the explicit destination first), `/PageLabels`,
+  page `/Thumb` images and `/PieceInfo`. Each carrier type removed adds one
+  warning with kind `document` and page 0: `document_info_removed`,
+  `xmp_metadata_removed`, `attachments_removed`, `bookmarks_removed`,
+  `named_destinations_removed`, `page_labels_removed`, `thumbnails_removed`,
+  `piece_info_removed`. Portfolios (`/Collection`) return `Unsupported`.
+  Reports hold at most `MAX_REDACTION_WARNINGS` (1,024) warnings; document
+  warnings always stay and extra `over_redaction` warnings are dropped.
+- **Pure redaction searches for hidden copies:** the removed glyphs are spelled
+  through their fonts (ToUnicode, CMap, encoding and glyph names) into runs of
+  redacted text, joined with the text of removed annotations and field values.
+  Verification refuses the output if any carrier above remains, or if a
+  redacted text of four or more characters appears, in UTF-8, UTF-16 or
+  PDFDocEncoding, in a string or decoded stream outside the page content
+  (content streams, resources, appearance streams and `/DR` are page content,
+  except Form XObjects that resources list but nothing draws; images and date
+  strings are skipped). Text split by a gap wider than one em is searched as
+  separate runs.
 - **Pure redaction fails closed:** unresolved content, geometry, fonts, or
   malformed streams return `Unsupported`. Intersecting image/vector content and
   annotations are removed, orphaned streams are pruned, and the saved output is

@@ -3565,12 +3565,16 @@ fn graphics_disjoint_from_redaction_under_active_clip_are_preserved() {
     );
 }
 
+// DK-24 (Q42): this test used to expect the title and author to survive.
+// Redaction now removes the document information dictionary, because it can
+// carry a copy of the redacted text, and reports that once as a document
+// warning.
 #[test]
-fn metadata_survives_content_rewrite_and_pruning() {
+fn redaction_removes_title_and_author() {
     let input = meta::set_metadata(
         &sample_pdf(&["METADATA SECRET"]),
         &meta::PdfMetadata {
-            title: Some("Keep this title".to_string()),
+            title: Some("Removed title".to_string()),
             author: Some("DocYantra tests".to_string()),
             ..meta::PdfMetadata::default()
         },
@@ -3579,8 +3583,18 @@ fn metadata_survives_content_rewrite_and_pruning() {
     let output = redact_pure(&input, &[full_page_area(0)]).expect("redact metadata fixture");
     let metadata = meta::get_metadata(&output.pdf).expect("read output metadata");
 
-    assert_eq!(metadata.title.as_deref(), Some("Keep this title"));
-    assert_eq!(metadata.author.as_deref(), Some("DocYantra tests"));
+    assert_eq!(metadata.title, None);
+    assert_eq!(metadata.author, None);
+    assert!(!bytes_contain(&output.pdf, "Removed title"));
+    assert!(!bytes_contain(&output.pdf, "DocYantra tests"));
+    let document_warnings: Vec<_> = output
+        .warnings
+        .iter()
+        .filter(|warning| warning.kind.as_str() == "document")
+        .collect();
+    assert_eq!(document_warnings.len(), 1, "{:?}", output.warnings);
+    assert_eq!(document_warnings[0].code.as_str(), "document_info_removed");
+    assert_eq!(document_warnings[0].page, 0);
 }
 
 #[test]

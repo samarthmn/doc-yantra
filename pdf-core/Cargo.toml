@@ -119,6 +119,10 @@ name = "raster_test"
 path = "../tests/pdf-core/raster_test.rs"
 
 [[test]]
+name = "redact_hidden_copies_test"
+path = "../tests/pdf-core/redact_hidden_copies_test.rs"
+
+[[test]]
 name = "redact_pure_test"
 path = "../tests/pdf-core/redact_pure_test.rs"
 

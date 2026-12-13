@@ -551,7 +551,7 @@ fn read_text_value(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<Stri
 /// FE FF BOM is present, UTF-8 when the EF BB BF BOM is present (PDF 2.0),
 /// otherwise PDFDocEncoding. BOM-less bytes are NOT UTF-8 — Word/Acrobat/
 /// LaTeX write accented Info strings in PDFDocEncoding.
-fn decode_pdf_text(bytes: &[u8]) -> String {
+pub(crate) fn decode_pdf_text(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
         let units: Vec<u16> = rest
             .chunks(2)
@@ -574,7 +574,7 @@ fn decode_pdf_text(bytes: &[u8]) -> String {
 /// PDFDocEncoding → Unicode per ISO 32000-1 Annex D: Latin-1 identity except
 /// 0x18–0x1F (spacing accents), 0x80–0x9E (punctuation and ligatures), and
 /// 0xA0 (Euro sign).
-fn pdf_doc_char(b: u8) -> char {
+pub(crate) fn pdf_doc_char(b: u8) -> char {
     const ACCENTS: [char; 8] = [
         '\u{02D8}', '\u{02C7}', '\u{02C6}', '\u{02D9}', '\u{02DD}', '\u{02DB}', '\u{02DA}',
         '\u{02DC}',

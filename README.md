@@ -75,6 +75,14 @@ fixed 320pt lattice; slide-sized and other non-Letter pages get the same
 visual stamp density instead of one sparse row). Explicit spacing values are
 honored exactly as before.
 
+Redaction removes what lies under each area from the page, not just covers it.
+It also removes the hidden document data that can hold a copy of the redacted
+text: the document information (title, author and the other properties), XMP
+metadata, attached files, bookmarks, named destinations, page labels, page
+thumbnails and private application data (`/PieceInfo`). It refuses PDF
+portfolios, checks its output again before returning it, and reports each kind
+of data it removed as a warning. See [Redaction](CONSUMING.md#redaction).
+
 ## Developing the engine
 
 ```bash

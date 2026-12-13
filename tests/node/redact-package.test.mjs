@@ -45,7 +45,7 @@ function drawnText(bytes) {
   return text;
 }
 
-function buildPdf(objects) {
+function buildPdf(objects, trailerExtra = "") {
   let body = "%PDF-1.7\n";
   const offsets = [0];
   for (let index = 0; index < objects.length; index++) {
@@ -58,7 +58,7 @@ function buildPdf(objects) {
   for (const offset of offsets.slice(1)) {
     body += `${String(offset).padStart(10, "0")} 00000 n \n`;
   }
-  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\n`;
+  body += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R ${trailerExtra}>>\n`;
   body += `startxref\n${xrefAt}\n%%EOF\n`;
   return new Uint8Array(Buffer.from(body, "latin1"));
 }
@@ -93,6 +93,74 @@ function partialRedactionPdf(secret, survivor) {
 const fullPage = JSON.stringify([
   { pageIndex: 0, left: 0, top: 0, width: 100, height: 100 },
 ]);
+
+const topBand = JSON.stringify([
+  { pageIndex: 0, left: 0, top: 0, width: 100, height: 15 },
+]);
+
+const DOCUMENT_WARNING_CODES = [
+  "attachments_removed",
+  "bookmarks_removed",
+  "document_info_removed",
+  "named_destinations_removed",
+  "page_labels_removed",
+  "piece_info_removed",
+  "thumbnails_removed",
+  "xmp_metadata_removed",
+];
+
+function stream(data, dict = "") {
+  return `<< ${dict} /Length ${Buffer.byteLength(data, "latin1")} >>\nstream\n${data}\nendstream`;
+}
+
+// The secret is drawn under the top band and copied into every kind of
+// hidden document data redaction removes (DK-24).
+function hiddenCopiesPdf(secret) {
+  const content = [
+    `BT /F1 24 Tf 72 720 Td (${secret}) Tj ET`,
+    "BT /F1 12 Tf 72 100 Td (Kept line outside the redaction) Tj ET",
+  ].join("\n");
+  const xmp = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?><x:xmpmeta xmlns:x="adobe:ns:meta/"><dc:title>${secret}</dc:title></x:xmpmeta><?xpacket end="w"?>`;
+  return buildPdf(
+    [
+      `<< /Type /Catalog /Pages 2 0 R /Metadata 6 0 R /Outlines 7 0 R /AF [9 0 R] /PageLabels << /Nums [0 << /S /D /P (${secret}-) >>] >> /Names << /EmbeddedFiles << /Names [(${secret}.txt) 9 0 R] >> /Dests << /Names [(${secret}) [3 0 R /Fit]] >> >> >>`,
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Thumb 11 0 R /PieceInfo << /DocYantraTest << /LastModified (D:20260101000000Z) /Private (${secret}) >> >> /LastModified (D:20260101000000Z) /Annots [12 0 R 14 0 R] >>`,
+      stream(content),
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+      stream(xmp, "/Type /Metadata /Subtype /XML"),
+      "<< /Type /Outlines /First 8 0 R /Last 8 0 R /Count 1 >>",
+      `<< /Title (${secret}) /Parent 7 0 R /Dest [3 0 R /Fit] >>`,
+      `<< /Type /Filespec /F (${secret}.txt) /EF << /F 10 0 R >> >>`,
+      stream(`attachment: ${secret}`, "/Type /EmbeddedFile"),
+      stream(secret, `/Width ${secret.length} /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8`),
+      `<< /Type /Annot /Subtype /FileAttachment /Rect [400 40 420 60] /FS 9 0 R /Contents (${secret}) >>`,
+      `<< /Title (${secret}) /Author (${secret}) >>`,
+      `<< /Type /Annot /Subtype /Link /Rect [72 95 300 115] /Border [0 0 0] /Dest (${secret}) >>`,
+    ],
+    "/Info 13 0 R ",
+  );
+}
+
+function secretForms(secret) {
+  const utf16be = Buffer.from(secret, "utf16le").swap16();
+  return [Buffer.from(secret, "latin1"), utf16be, Buffer.from(secret, "utf16le")];
+}
+
+function containsSecret(bytes, secret) {
+  const raw = Buffer.from(bytes);
+  const decoded = Buffer.from(drawnText(bytes), "latin1");
+  return secretForms(secret).some((form) => raw.includes(form) || decoded.includes(form));
+}
+
+function engineError(fn) {
+  try {
+    fn();
+  } catch (error) {
+    return JSON.parse(error.message);
+  }
+  assert.fail("expected the engine to refuse");
+}
 
 describe("redact_pdf", () => {
   test("removes target text and returns a valid, sane-sized PDF", () => {
@@ -172,5 +240,72 @@ describe("redact_pdf", () => {
       assert.ok(guardAt > functionAt, `${relative}: pre-copy guard missing`);
       assert.ok(copyAt > guardAt, `${relative}: PDF copied before size guard`);
     }
+  });
+});
+
+describe("redaction removes hidden document data (DK-24)", () => {
+  const secret = "WASM-HIDDEN-SECRET-5150";
+
+  test("removes every hidden copy and reports each kind once", () => {
+    const input = hiddenCopiesPdf(secret);
+    assert.ok(containsSecret(input, secret), "fixture hides the secret");
+
+    const report = main.redact_pdf_with_report(input, topBand);
+
+    assert.equal(report.pageCount, 1);
+    assert.ok(report.pdf instanceof Uint8Array);
+    assert.ok(!containsSecret(report.pdf, secret), "a hidden copy survived");
+    assert.ok(
+      drawnText(report.pdf).includes("Kept line outside the redaction"),
+      "outside text was preserved",
+    );
+    assert.deepEqual(
+      report.warnings.map((warning) => warning.code).sort(),
+      DOCUMENT_WARNING_CODES,
+    );
+    for (const warning of report.warnings) {
+      assert.deepEqual(Object.keys(warning).sort(), ["code", "kind", "message", "page"]);
+      assert.equal(warning.kind, "document");
+      assert.equal(warning.page, 0);
+      assert.ok(warning.code.length >= 1 && warning.code.length <= 64);
+      assert.equal(typeof warning.message, "string");
+      assert.ok(warning.message.length <= 512);
+      assert.ok(!warning.message.includes(secret));
+    }
+    assert.ok(report.warnings.length <= 1024);
+  });
+
+  test("redact_pdf returns the same cleaned bytes", () => {
+    const input = hiddenCopiesPdf(secret);
+    const output = main.redact_pdf(input, topBand);
+    assert.ok(isPdf(output));
+    assert.ok(!containsSecret(output, secret));
+  });
+
+  test("refuses a PDF portfolio", () => {
+    const input = buildPdf([
+      "<< /Type /Catalog /Pages 2 0 R /Collection << /Type /Collection /View /D >> >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+      stream(`BT /F1 24 Tf 72 720 Td (${secret}) Tj ET`),
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]);
+    const envelope = engineError(() => main.redact_pdf_with_report(input, topBand));
+    assert.equal(envelope.code, "unsupported_feature");
+    assert.match(envelope.message, /portfolio/);
+  });
+
+  test("fails closed when the redacted text hides outside the page content", () => {
+    const input = buildPdf([
+      `<< /Type /Catalog /Pages 2 0 R /DocYantraHidden (${secret}) >>`,
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+      stream(`BT /F1 24 Tf 72 720 Td (${secret}) Tj ET`),
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]);
+    const envelope = engineError(() => main.redact_pdf(input, topBand));
+    assert.equal(envelope.code, "unsupported_feature");
+    assert.match(envelope.message, /redacted text/);
+    assert.ok(!envelope.message.includes(secret), "the refusal must not repeat the text");
   });
 });

@@ -220,6 +220,66 @@ const pdf = require("@samarthmn/doc-yantra");
 const output = pdf.text_to_pdf("hello from DocYantra");
 ```
 
+### Redaction
+
+`redact_pdf(pdf, areas_json)` returns the redacted PDF and
+`redact_pdf_with_report(pdf, areas_json)` returns `{ pdf, pageCount, warnings }`;
+the worker offers them as `redactPdf` and `redactPdfWithReport` (input
+`{ pdf, areasJson }`). `areas_json` is an array of at most 800
+`{ pageIndex, left, top, width, height }` objects: `pageIndex` counts from 0
+and the other four are percentages of the page as it is displayed.
+
+Redaction removes what is drawn under each area from the page itself, not
+just covers it. It also removes, from the whole file, the hidden document data
+that can hold a copy of the redacted text:
+
+- the document information (title, author, subject, keywords and the other
+  properties) and every XMP metadata packet;
+- attached files: the file list, `/AF` file associations and file-attachment
+  comments, with their pop-ups and replies;
+- bookmarks (the outline);
+- named destinations; links and actions that used a name now point at their
+  page directly;
+- page labels;
+- page thumbnails;
+- private application data (`/PieceInfo`).
+
+A PDF portfolio (`/Collection`) is refused with `unsupported_feature`, because
+its content is the attached files that redaction removes.
+
+Before it returns, redaction reloads its output and checks it again. None of
+the data above may be left, and no string or stream outside the page content
+may hold a redacted text of four or more characters, written in UTF-8, UTF-16
+or PDFDocEncoding; compressed streams are read too. Redacted texts are the
+words of the removed glyphs, as far as their fonts name them, and the text of
+removed comments and form fields. Page content (each page's drawing, its fonts
+and pictures, and the look of kept comments and fields) is not searched, so
+the same words may still show where they were not redacted; a form a page
+lists but never draws is not page content and is searched. Dates and pictures
+are not searched. A hit refuses the file with `unsupported_feature` instead of
+returning it, and the error never quotes the text.
+
+Each warning is `{ code, page, kind, message }`. `over_redaction` (kind
+`text`, `inline_image`, `image_xobject`, `form_xobject`, `vector_path`,
+`shading`, `annotation` or `widget`) says an area also removed content that
+only partly overlapped it. Each kind of document data that was removed adds
+one warning with kind `document` and page `0`:
+
+| Code | Removed |
+| --- | --- |
+| `document_info_removed` | document information |
+| `xmp_metadata_removed` | XMP metadata |
+| `attachments_removed` | attached files |
+| `bookmarks_removed` | bookmarks |
+| `named_destinations_removed` | named destinations |
+| `page_labels_removed` | page labels |
+| `thumbnails_removed` | page thumbnails |
+| `piece_info_removed` | private application data |
+
+Codes are at most 64 characters and messages at most 512. A report holds at
+most 1,024 warnings: the document warnings always stay, and `over_redaction`
+warnings past the limit are dropped.
+
 ## Safety and limits
 
 Malformed, unsupported, encrypted, or oversized inputs fail closed with a

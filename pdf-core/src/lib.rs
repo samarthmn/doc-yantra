@@ -25,6 +25,7 @@ pub(crate) mod prune;
 pub mod raster;
 #[cfg(feature = "pdfium")]
 pub mod redact;
+pub(crate) mod redact_document;
 pub mod redact_pure;
 pub mod redact_types;
 pub mod testkit;
