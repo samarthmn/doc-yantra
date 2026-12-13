@@ -9,6 +9,12 @@
 //! Every Ecma edition of the table lists `upDownArrow` twice and has no
 //! `upArrow`. `upArrow` is therefore derived from the table's own `downArrow`,
 //! mirrored top to bottom (exactly what a `downArrow` with `flipV` draws).
+//!
+//! One erratum is corrected in code, never in the committed table: `pie`'s
+//! text rectangle reads `<rect l="il" t="ir" r="it" b="ib"/>`, its top and
+//! right guides swapped (`ir` is a horizontal and `it` a vertical position).
+//! It is read as `l="il" t="it" r="ir" b="ib"`, the ellipse's inscribed box,
+//! where PowerPoint lays a pie's text.
 
 use crate::oxml::pml::{GeometryCommand, GeometryGuide, GeometryPoint, GeometryRect};
 use std::collections::HashMap;
@@ -136,7 +142,21 @@ fn parse_table(xml: &'static str) -> Table {
         table.names.push("upArrow");
         table.defs.insert("upArrow", up);
     }
+    if let Some(pie) = table.defs.get_mut("pie") {
+        correct_pie_text_rect(pie);
+    }
     table
+}
+
+/// The table's `pie` text rectangle swaps its top and right guides
+/// (`t="ir" r="it"`); put them back (see the module notes). Any other
+/// rectangle is left as the table has it.
+fn correct_pie_text_rect(pie: &mut PresetDef) {
+    if let Some(rect) = pie.rect.as_mut()
+        && [&rect.l, &rect.t, &rect.r, &rect.b] == ["il", "ir", "it", "ib"]
+    {
+        std::mem::swap(&mut rect.t, &mut rect.r);
+    }
 }
 
 fn parse_def(shape: roxmltree::Node) -> Option<PresetDef> {

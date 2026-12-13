@@ -289,6 +289,14 @@ fn evaluate_def(
             h_emu,
         )?);
     }
+    // Filled paths are painted first, then line-only (`fill="none"`) ones,
+    // each group in the table's order, so a preset's lines are never hidden
+    // under its own fill. Only chartPlus, chartStar and chartX list a
+    // line-only path before a filled one; LibreOffice draws them this way.
+    let (mut paths, lines): (Vec<_>, Vec<_>) = paths
+        .into_iter()
+        .partition(|path| path.fill != PathFill::None);
+    paths.extend(lines);
     let text_rect = text_box(def.rect.as_ref(), &env, w, h)?;
     Ok(ShapeOutline { paths, text_rect })
 }

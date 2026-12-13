@@ -5,7 +5,7 @@
 use office_core::layout::{Item, LinkTarget, Page, PathCommand, PathPaint};
 use office_core::oxml::pml::{GeometryGuide, PresetGeometry, ShapeProps, Xfrm};
 use office_core::pptx::geometry::{ShapeOutline, evaluate_shape};
-use office_core::pptx::presets::{preset, preset_names};
+use office_core::pptx::presets::{PathFill, preset, preset_names};
 use office_core::pptx::{PptxDoc, render_pptx};
 use office_core::testkit::{one_shape_pptx, one_shape_pptx_with, preset_sp};
 use office_core::{ConvertOptions, OfficeError, OfficeFormat, convert, profile};
@@ -964,4 +964,235 @@ fn text_sits_in_the_preset_text_rectangle() {
         .expect("the text is drawn");
     let inscribed = 100.0 + 100.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
     assert!(near(x, inscribed + 7.2), "text starts at {x}");
+}
+
+#[test]
+fn pie_text_sits_in_the_inscribed_box() {
+    // Ecma's table gives the pie `<rect l="il" t="ir" r="it" b="ib"/>`, top
+    // and right swapped; the engine reads it as the box between `il`/`ir`
+    // and `it`/`ib` (the ellipse's inscribed rectangle), where PowerPoint
+    // lays pie text. The committed table stays byte for byte Ecma's.
+    let rect = outline("pie", 288.0, 180.0).text_rect;
+    let (dx, dy) = (
+        144.0 * std::f64::consts::FRAC_1_SQRT_2,
+        90.0 * std::f64::consts::FRAC_1_SQRT_2,
+    );
+    assert!(
+        near(rect.x_pt, 144.0 - dx)
+            && near(rect.y_pt, 90.0 - dy)
+            && near(rect.w_pt, 2.0 * dx)
+            && near(rect.h_pt, 2.0 * dy),
+        "pie text rectangle {rect:?}"
+    );
+    // About x 42.18, y 26.36, w 203.65, h 127.28.
+    assert!((rect.x_pt - 42.18).abs() < 0.01 && (rect.h_pt - 127.28).abs() < 0.01);
+}
+
+/// The top of a one-shape deck's first drawn line of text (the smallest
+/// glyph-run y on the page).
+fn first_line_y(sp: &str) -> f64 {
+    let page = render(&one_shape_pptx(sp));
+    page.items
+        .iter()
+        .filter_map(|positioned| match &positioned.item {
+            Item::Glyphs(_) => Some(positioned.y_pt),
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// A 72 pt wide rectangle at (100 pt, 100 pt), `cy` EMU tall, whose six 18 pt
+/// words wrap to one per line, anchored `anchor`.
+fn anchored_words(anchor: &str, cy: i64) -> String {
+    preset_sp(
+        2,
+        "rect",
+        (1_270_000, 1_270_000, 914_400, cy),
+        SOLID_AND_LINE,
+        "",
+        "one two three four five six",
+    )
+    .replace("<a:bodyPr/>", &format!(r#"<a:bodyPr anchor="{anchor}"/>"#))
+}
+
+#[test]
+fn overflowing_text_keeps_its_anchor() {
+    // PowerPoint lets text taller than its box overflow: centred text
+    // equally above and below, bottom-anchored text upward, top-anchored
+    // text downward. The box is 36 pt tall (28.8 pt inside the default
+    // 3.6 pt insets); the same text fits a 288 pt box.
+    let (short, tall) = (457_200, 3_657_600);
+    let inset = 3.6;
+    let top = |anchor| first_line_y(&anchored_words(anchor, short));
+    let (t, ctr, b) = (top("t"), top("ctr"), top("b"));
+    // The first line's offset below the block top, and the block's height,
+    // from the tall box: top-anchored text starts at the top inset and
+    // bottom-anchored text ends at the bottom inset.
+    let lead = first_line_y(&anchored_words("t", tall)) - (100.0 + inset);
+    let block = (100.0 + 288.0 - inset) - (first_line_y(&anchored_words("b", tall)) - lead);
+    assert!(
+        block > 36.0,
+        "the words must overflow the short box: {block}"
+    );
+    let inside = 36.0 - 2.0 * inset;
+    assert!(
+        (t - (100.0 + inset + lead)).abs() < 0.01,
+        "top-anchored text starts at the top inset: {t}"
+    );
+    assert!(
+        (ctr - (100.0 + inset + (inside - block) / 2.0 + lead)).abs() < 0.01,
+        "centred text overflows equally, its middle at the box's middle: {ctr}"
+    );
+    assert!(
+        (b - (100.0 + 36.0 - inset - block + lead)).abs() < 0.01,
+        "bottom-anchored text ends at the bottom inset and overflows upward: {b}"
+    );
+}
+
+#[test]
+fn filled_paths_paint_before_line_only_paths() {
+    // Filled paths are painted first and line-only (`fill="none"`) paths
+    // after them, each group in the table's order, so a preset's lines are
+    // never hidden under its own fill (LibreOffice draws them the same way).
+    // Only chartPlus, chartStar and chartX list a line-only path before a
+    // filled one; every other preset keeps the table's order.
+    let mut changed = Vec::new();
+    for name in SHAPE_TYPES {
+        let table: Vec<(PathFill, bool)> = preset(name)
+            .unwrap()
+            .paths
+            .iter()
+            .map(|path| (path.fill, path.stroke))
+            .collect();
+        let drawn: Vec<(PathFill, bool)> = outline(name, 288.0, 180.0)
+            .paths
+            .iter()
+            .map(|path| (path.fill, path.stroke))
+            .collect();
+        let mut expected: Vec<_> = table
+            .iter()
+            .copied()
+            .filter(|(fill, _)| *fill != PathFill::None)
+            .collect();
+        expected.extend(
+            table
+                .iter()
+                .copied()
+                .filter(|(fill, _)| *fill == PathFill::None),
+        );
+        assert_eq!(drawn, expected, "{name}: drawing order");
+        if drawn != table {
+            changed.push(name);
+        }
+    }
+    changed.sort_unstable();
+    assert_eq!(changed, ["chartPlus", "chartStar", "chartX"]);
+}
+
+#[test]
+fn chart_plus_lines_are_drawn_over_its_fill() {
+    // chartPlus: the fill of the square, then its two centre lines stroked
+    // with the shape's 1 pt line on top.
+    let page = render(&one_shape_pptx(&preset_sp(
+        2,
+        "chartPlus",
+        BOX,
+        SOLID_AND_LINE,
+        "",
+        "",
+    )));
+    let paints: Vec<_> = page_paths(&page)
+        .into_iter()
+        .map(|(_, _, _, paint)| (rgb(paint.fill), paint.stroke.is_some()))
+        .collect();
+    assert_eq!(
+        paints,
+        [(Some((0x44, 0x72, 0xC4)), false), (None, true)],
+        "fill, then the lines"
+    );
+}
+
+/// Every top-level item of `kind` on a page with its drawing matrix (the
+/// identity when the item is not transformed).
+fn drawn_with_matrix(page: &Page, kind: fn(&Item) -> bool) -> Vec<[f64; 6]> {
+    page.items
+        .iter()
+        .filter_map(|positioned| match &positioned.item {
+            Item::Transform { matrix, item } if kind(item) => Some(*matrix),
+            item if kind(item) => Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn flipped_shape_text_is_never_mirrored() {
+    // A 200 x 100 pt right triangle at (100 pt, 100 pt), centre (200, 150),
+    // with text. The outline flips; the text box moves with it, to the
+    // flipped text rectangle, but the letters are never mirrored: a
+    // horizontal flip only moves them, a vertical flip turns them upside
+    // down (a half turn, as PowerPoint and LibreOffice draw it), and both
+    // flips are a half turn of the whole shape.
+    let rect = outline("rtTriangle", 200.0, 100.0).text_rect;
+    let centre = (
+        100.0 + rect.x_pt + rect.w_pt / 2.0,
+        100.0 + rect.y_pt + rect.h_pt / 2.0,
+    );
+    let mirrored = (400.0 - centre.0, 300.0 - centre.1);
+    for (flip, outline_turn, text_turn, text_centre) in [
+        (
+            r#"flipH="1""#,
+            [-1.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            (mirrored.0, centre.1),
+        ),
+        (
+            r#"flipV="1""#,
+            [1.0, 0.0, 0.0, -1.0],
+            [-1.0, 0.0, 0.0, -1.0],
+            (centre.0, mirrored.1),
+        ),
+        (
+            r#"flipH="1" flipV="1""#,
+            [-1.0, 0.0, 0.0, -1.0],
+            [-1.0, 0.0, 0.0, -1.0],
+            mirrored,
+        ),
+    ] {
+        let sp = preset_sp(
+            2,
+            "rtTriangle",
+            (1_270_000, 1_270_000, 2_540_000, 1_270_000),
+            SOLID_AND_LINE,
+            "",
+            "Flipped",
+        )
+        .replace("<a:xfrm>", &format!("<a:xfrm {flip}>"));
+        let page = render(&one_shape_pptx(&sp));
+        let linear =
+            |matrix: [f64; 6]| [matrix[0], matrix[1], matrix[2], matrix[3]].map(|v| v.round());
+        let outlines = drawn_with_matrix(&page, |item| matches!(item, Item::Path { .. }));
+        assert!(!outlines.is_empty(), "{flip}: the outline is drawn");
+        for matrix in outlines {
+            assert_eq!(linear(matrix), outline_turn, "{flip}: the outline flips");
+        }
+        let runs = drawn_with_matrix(&page, |item| matches!(item, Item::Glyphs(_)));
+        assert!(!runs.is_empty(), "{flip}: the text is drawn");
+        for matrix in runs {
+            assert_eq!(
+                linear(matrix),
+                text_turn,
+                "{flip}: the text is not mirrored"
+            );
+            let [a, b, c, d, e, f] = matrix;
+            let moved = (
+                a * centre.0 + c * centre.1 + e,
+                b * centre.0 + d * centre.1 + f,
+            );
+            assert!(
+                (moved.0 - text_centre.0).abs() < 1e-6 && (moved.1 - text_centre.1).abs() < 1e-6,
+                "{flip}: the text box moves to the flipped text rectangle: {moved:?} vs {text_centre:?}"
+            );
+        }
+    }
 }

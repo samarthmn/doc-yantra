@@ -198,6 +198,7 @@ fn render_elem(
             }
 
             // Text, inside the geometry's text rectangle.
+            let text_start = page.items.len();
             if let Some(body) = text
                 && !body.paragraphs.is_empty()
             {
@@ -223,7 +224,13 @@ fn render_elem(
                     page,
                 )?;
             }
-            transform_new_items(page, item_start, shape_matrix(x, y, xfrm));
+            let matrix = shape_matrix(x, y, xfrm);
+            let text_centre = (
+                x + outline.text_rect.x_pt + outline.text_rect.w_pt / 2.0,
+                y + outline.text_rect.y_pt + outline.text_rect.h_pt / 2.0,
+            );
+            transform_new_items(page, text_start, text_matrix(matrix, xfrm, text_centre));
+            transform_items(page, item_start..text_start, matrix);
         }
         ShapeElem::Picture { props, drawing } => {
             let props = apply_shape_style(props, &rs.theme);
@@ -1150,10 +1157,15 @@ fn gradient_color(stops: &[(f64, Rgba)], t: f64) -> Rgba {
 }
 
 fn transform_new_items(page: &mut Page, start: usize, matrix: [f64; 6]) {
+    let end = page.items.len();
+    transform_items(page, start..end, matrix);
+}
+
+fn transform_items(page: &mut Page, items: std::ops::Range<usize>, matrix: [f64; 6]) {
     if is_identity(matrix) {
         return;
     }
-    for positioned in &mut page.items[start..] {
+    for positioned in &mut page.items[items] {
         // Link annotations are page rectangles: a transformed link stays on
         // the page's top level and covers the transformed rectangle's bounds.
         if let Item::Link { w_pt, h_pt, target } = &positioned.item {
@@ -1191,6 +1203,21 @@ fn transform_new_items(page: &mut Page, start: usize, matrix: [f64; 6]) {
             matrix,
             item: Box::new(positioned.item.clone()),
         };
+    }
+}
+
+/// Where a shape's text is drawn: its box moves with the shape (`shape`,
+/// the shape's matrix), but the letters are never mirrored. A horizontal
+/// flip only moves the box; a vertical flip also turns the text upside down
+/// (a half turn about the text box's centre `centre`); both flips together
+/// are already a half turn of the whole shape. This is what PowerPoint and
+/// LibreOffice draw: LibreOffice writes `flipV` text with a half-turn text
+/// matrix (`-1 0 0 -1`) and `flipH` text upright in the mirrored box.
+fn text_matrix(shape: [f64; 6], xfrm: Xfrm, centre: (f64, f64)) -> [f64; 6] {
+    if xfrm.flip_h != xfrm.flip_v {
+        compose(shape, around_center(centre.0, centre.1, 0.0, true, false))
+    } else {
+        shape
     }
 }
 
@@ -1313,7 +1340,10 @@ fn place_text(
         content_w,
         |rel_id| doc.link_target(rels, rel_id),
     )?;
-    let free = (area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt).max(0.0);
+    // Negative when the text is taller than its box: as in PowerPoint,
+    // centred text then overflows equally above and below, bottom-anchored
+    // text upward and top-anchored text downward.
+    let free = area.h_pt - body.inset_tb.0 - body.inset_tb.1 - layout.height_pt;
     let dy = match body.anchor.as_deref() {
         Some("ctr") => free / 2.0,
         Some("b") => free,
