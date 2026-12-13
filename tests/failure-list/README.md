@@ -192,6 +192,87 @@ fallback set, so font results can differ in the app; the refusals here come
 from feature checks, not fonts. Since DK-19 the engine's font requests include
 chart text, under the chart's own typefaces.
 
+## Side-by-side images
+
+For the visual check, `fidelity side-by-side` (in `office-core/fidelity`) draws
+each file's engine pages next to a reference PDF, one image per page at the
+same scale, and packs the images into contact sheets per area. Nothing is
+scored: a person or an agent looks at the pictures.
+
+1. **References.** Where Microsoft Office exported a PDF of the file (the
+   `ground-truth.pdf` of the ten DK-31 corpus cases), that PDF is the
+   reference. Everything else uses a LibreOffice render, and every image,
+   contact-sheet caption and index row that uses one says
+   "LibreOffice, not Office". Never present a LibreOffice render as an Office
+   reference. A separate LibreOffice profile keeps your own settings out:
+
+   ```bash
+   soffice -env:UserInstallation=file://$PWD/tmp/side-by-side/lo-profile \
+     --headless --convert-to pdf --outdir tmp/side-by-side/libreoffice \
+     tmp/failure-list/made/shapes/*.pptx
+   ```
+
+   LibreOffice draws some files unlike Office (the squad-made Word charts come
+   out with empty or black plot areas, and SmartArt whose drawing is linked
+   only from its data part does not appear at all), so a difference against a
+   LibreOffice reference is a note, not a verdict.
+
+2. **The list.** A JSON array, one object per file. Relative paths are read
+   from the list's folder.
+
+   ```json
+   [
+     {"id": "shp-pie", "area": "shapes",
+      "source": "../failure-list/made/shapes/shp-pie.pptx",
+      "reference": "libreoffice/shp-pie.pdf", "reference_kind": "libreoffice"},
+     {"id": "chart-pptx-office-col", "area": "corpus",
+      "label": "tests/fixtures/corpus/pptx/chart-pptx-office-col/source.pptx",
+      "source": "../../tests/fixtures/corpus/pptx/chart-pptx-office-col/source.pptx",
+      "reference": "../../tests/fixtures/corpus/pptx/chart-pptx-office-col/ground-truth.pdf",
+      "reference_kind": "office"}
+   ]
+   ```
+
+   `id` (unique) and `area` use letters, digits, `.`, `_` and `-`. `source` is
+   a `.docx`, `.pptx`, `.xlsx` or `.xlsm` file. `reference_kind` is `office`
+   only for a PDF that Microsoft Office exported, otherwise `libreoffice`.
+   `label` is the name shown on the image (the source's file name when left
+   out). A list with a bad entry is refused whole, before anything is drawn.
+
+3. **The run**, from `office-core/fidelity`:
+
+   ```bash
+   cargo run --release -- side-by-side \
+     --list ../../tmp/side-by-side/list.json --out ../../tmp/side-by-side/out
+   ```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--scale <n>` | `1.5` | Pixels per PDF point, the same for the engine page and the reference page (0.25 to 4). |
+| `--sheet-px <n>` | `4000` | The longest side of a contact sheet, in pixels (800 to 8000). |
+| `--tile-height <n>` | `280` | The height of one picture on a contact sheet, in pixels. |
+
+It writes, under `--out`:
+
+- `images/<area>/<id>-p<N>.png`, one per page: the engine's page on the left
+  and the reference page on the right, under the file name, the area and the
+  page number, labelled `Engine: DocYantra office-core <version>` and
+  `Reference: Office` or `Reference: LibreOffice, not Office`. A side with no
+  page (the engine refused the file, the reference is missing or unreadable,
+  or one PDF has fewer pages) is a pink placeholder that says why.
+- `sheets/<area>-<n>.png` (or `.jpg`), the contact sheets: each one at most
+  `--sheet-px` on both sides and under 5 MB (a JPEG when the PNG would be
+  bigger), so it can be attached to an issue comment.
+- `index.json` and `index.md`: for each file the engine's verdict (converted,
+  or the reason code that refused it), the reference status, both page counts
+  and its images; for each sheet its pixels and bytes.
+
+The engine gets the same offline fonts as the failure list (above). `--out`
+must be in the repository's `tmp/` or outside the repository, and its
+`images/` and `sheets/` folders must be empty: remove them to run again. A
+refused file or a missing reference is reported and drawn as a placeholder,
+and the run goes on.
+
 ## Files
 
 | File | What it is |

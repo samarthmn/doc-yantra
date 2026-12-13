@@ -16,6 +16,7 @@ mod fonts;
 mod image_probe;
 mod probe;
 mod resolver;
+mod side_by_side;
 mod ssim;
 
 use anyhow::{Context, Result};
@@ -163,6 +164,29 @@ enum Cmd {
         /// Optional JSON report path.
         #[arg(long)]
         json: Option<PathBuf>,
+    },
+    /// Draw the engine's pages next to reference PDFs (Office exports or
+    /// LibreOffice renders), one image per page at the same scale, plus
+    /// contact sheets per area (DK-26). Nothing is scored.
+    SideBySide {
+        /// JSON list: one object per file with `id`, `area`, `source`,
+        /// `reference`, `reference_kind` ("office" or "libreoffice") and an
+        /// optional `label`. Paths are relative to the list's folder.
+        #[arg(long)]
+        list: PathBuf,
+        /// Folder for images/, sheets/, index.json and index.md: the
+        /// repository's tmp/ or outside the repository.
+        #[arg(long)]
+        out: PathBuf,
+        /// Pixels per PDF point, the same for both pages.
+        #[arg(long, default_value_t = side_by_side::DEFAULT_SCALE)]
+        scale: f64,
+        /// The longest side of a contact sheet, in pixels.
+        #[arg(long, default_value_t = side_by_side::DEFAULT_SHEET_PX)]
+        sheet_px: u32,
+        /// The height of one picture on a contact sheet, in pixels.
+        #[arg(long, default_value_t = side_by_side::DEFAULT_TILE_HEIGHT)]
+        tile_height: u32,
     },
     /// List corpus cases lacking a `ground-truth.pdf`.
     #[command(alias = "missing")]
@@ -465,6 +489,22 @@ fn main() -> Result<()> {
             let report = image_probe::candidate_matrix(&source_docx, &truth_pdf)?;
             print_or_write_json(&report, json.as_deref())?;
         }
+        Cmd::SideBySide {
+            list,
+            out,
+            scale,
+            sheet_px,
+            tile_height,
+        } => {
+            let settings = side_by_side::Settings {
+                scale,
+                sheet_px,
+                tile_height,
+                ..side_by_side::Settings::default()
+            };
+            let summary = side_by_side::run(&list, &out, &settings)?;
+            println!("{}", side_by_side::summary_line(&summary, &out));
+        }
         Cmd::Run {
             format,
             case,
@@ -760,13 +800,25 @@ fn ensure_local_report_dir(report_dir: &Path, root: &Path) -> Result<()> {
             report_dir.display()
         );
     }
+    ensure_untracked_output(report_dir, "a --corpus-root report")
+}
+
+/// Renders and reports that must never be committed go to the repository's
+/// `tmp/` (ignored by git) or outside the repository.
+fn ensure_untracked_output(path: &Path, what: &str) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let resolved = resolve_output_path(&absolute)?;
     let repository = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
         .context("resolve the repository root")?;
     if resolved.starts_with(&repository) && !resolved.starts_with(repository.join("tmp")) {
         anyhow::bail!(
-            "a --corpus-root report goes to the repository's tmp/ or outside the repository, \
+            "{what} goes to the repository's tmp/ or outside the repository, \
              never a tracked path: {}",
-            report_dir.display()
+            path.display()
         );
     }
     Ok(())
