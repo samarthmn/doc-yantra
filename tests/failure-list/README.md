@@ -55,6 +55,10 @@ After DK-20 (shapes) and DK-19 (charts) it gives 366 convert and 66 refused:
 After DK-21 (SmartArt) it gives 378 convert and 54 refused:
 `unsupported_image_encoding` 26, `chart` 21, `smart_art` 2,
 `unknown_element` 2, `anchored_drawing` 1, `hyperlink` 1, `word_art` 1.
+After DK-22 (GIF and TIFF) it gives 403 convert and 29 refused: `chart` 21,
+`smart_art` 2, `unknown_element` 2, `anchored_drawing` 1, `hyperlink` 1,
+`unsupported_image_encoding` 1 (the TIFF stored as a PNG, which must stay
+refused) and `word_art` 1.
 
 ## What `--check` fails on
 
@@ -118,8 +122,11 @@ verdict, one per line:
 
 ## The committed probe set
 
-`tests/fixtures/office-probes/` holds 24 of the squad-made files, so tests and
-the app can use them without Python. Each is listed in its `manifest.json`
+`tests/fixtures/office-probes/` holds 30 of the squad-made files, so tests and
+the app can use them without Python, and in `images/pictures/` 64 of the raw
+pictures the generator makes: the GIFs and TIFFs, and the PNGs they must
+decode to, that `tests/image-core/decode_test.rs`, the Office placement tests
+and the `images_to_pdf` tests read. Each is listed in its `manifest.json`
 with `id`, `area`, `format`, `path`, `sha256`, `origin`
 (`squad-made by tests/failure-list/make-probe-files.py`), `licence`
 (`AGPL-3.0-or-later`), `probes` (what it tests) and `expected` (the same
@@ -142,13 +149,19 @@ with the built engine.
 | `controls/ctl-pptx-rect.pptx` | One plain rectangle with text | `converts` | control |
 | `controls/ctl-xlsx-cells.xlsx` | A small table of cells | `converts` | control |
 | `controls/ctl-xlsx-pic-png.xlsx` | Excel PNG picture | `converts` | control |
-| `images/img-docx-inline-gif.docx` | Word inline GIF picture | `refuses:unsupported_image_encoding` | |
+| `images/img-docx-anchor-gif.docx` | Word floating GIF picture | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-docx-anchor-tif-lzw.docx` | Word floating TIFF picture (LZW) | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-docx-inline-gif.docx` | Word inline GIF picture | `refuses:unsupported_image_encoding` | converts since DK-22 |
 | `images/img-docx-inline-tif-labelled-png.docx` | TIFF bytes stored as a PNG | `refuses:unsupported_image_encoding` | must stay refused |
-| `images/img-docx-inline-tif-lzw.docx` | Word inline TIFF picture (LZW) | `refuses:unsupported_image_encoding` | |
-| `images/img-pptx-pic-gif.pptx` | PowerPoint GIF picture | `refuses:unsupported_image_encoding` | DK-31 |
-| `images/img-pptx-pic-tif-lzw.pptx` | PowerPoint TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31 |
-| `images/img-xlsx-pic-gif.xlsx` | Excel GIF picture | `refuses:unsupported_image_encoding` | DK-31 |
-| `images/img-xlsx-pic-tif-lzw.xlsx` | Excel TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31 |
+| `images/img-docx-inline-tif-lzw.docx` | Word inline TIFF picture (LZW) | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-pptx-bg-gif.pptx` | GIF slide background | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-pptx-bg-tif-lzw.pptx` | TIFF slide background (LZW) | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-pptx-fill-gif.pptx` | GIF shape fill | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-pptx-fill-tif-lzw.pptx` | TIFF shape fill (LZW) | `refuses:unsupported_image_encoding` | converts since DK-22 |
+| `images/img-pptx-pic-gif.pptx` | PowerPoint GIF picture | `refuses:unsupported_image_encoding` | DK-31; converts since DK-22 |
+| `images/img-pptx-pic-tif-lzw.pptx` | PowerPoint TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31; converts since DK-22 |
+| `images/img-xlsx-pic-gif.xlsx` | Excel GIF picture | `refuses:unsupported_image_encoding` | DK-31; converts since DK-22 |
+| `images/img-xlsx-pic-tif-lzw.xlsx` | Excel TIFF picture (LZW) | `refuses:unsupported_image_encoding` | DK-31; converts since DK-22 |
 | `shapes/shp-style-inserted-arrow.pptx` | A right arrow as Insert > Shape writes it (theme style) | `refuses:unknown_element` | DK-31; converts since DK-20 |
 | `smartart/sa-docx-list-office-hostrel.docx` | Word SmartArt block list as Office writes it | `refuses:smart_art` | DK-31 |
 | `smartart/sa-pptx-list-office-hostrel.pptx` | PowerPoint SmartArt block list, drawing linked from the slide | `refuses:smart_art` | DK-31 |
@@ -180,7 +193,7 @@ chart text, under the chart's own typefaces.
 | --- | --- |
 | `run-failure-list.mjs` | The runner and the check. |
 | `convert-one.cjs` | Converts one file: `node tests/failure-list/convert-one.cjs <engine package> <file> [out.pdf]` prints one JSON line (font requests, `profile()` verdict and reasons, `convert()` result) and writes the PDF if asked. |
-| `make-probe-files.py` | Makes the 395 squad-made files and their manifest: `python3 tests/failure-list/make-probe-files.py [<folder>]` (default `tmp/failure-list/made`). The same bytes every time with the same Pillow and zlib. |
+| `make-probe-files.py` | Makes the 395 squad-made files and their manifest, and the raw pictures in `images/pictures/` (the decode pictures listed in `pictures.json`): `python3 tests/failure-list/make-probe-files.py [<folder>]` (default `tmp/failure-list/made`). The same bytes every time with the same Pillow and zlib. |
 | `find-chart-blockers.py` | For each default-styled Office chart, removes one refused construct at a time until it converts, and writes `tmp/failure-list/chart-blocker-chains.json`. |
 | `expected.json` | The verdict for each of the 432 ids. |
 | `before-0.0.28.csv` | The list as it was before Sprint 2, at engine `0.0.28`, for the before-and-after report. Columns: `id`, `area`, `format`, `converts`, `reason_code`, `detail`, `pages`, `what_it_tests`, `path` (repository-relative), `producer`. |

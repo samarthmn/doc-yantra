@@ -1,5 +1,7 @@
 //! Shared fail-closed raster validation and decoding for OOXML image parts.
 
+use image_core::{Colour, DecodedPicture, PictureError, PictureKind, PictureLimits};
+
 use crate::layout::EncodedImage;
 use crate::oxml::dml::Drawing;
 use crate::{OfficeError, Result, UnsupportedCode};
@@ -131,6 +133,13 @@ impl ImageBudget {
             decoded_bytes: reservation.resident_decoded_bytes,
         };
         self.admit_variant(reservation, || Ok(((), resident)))
+    }
+
+    /// Transient bytes still free, which a GIF or TIFF decode may use whole.
+    fn transient_room(&self) -> usize {
+        self.limits
+            .max_transient_bytes
+            .saturating_sub(self.transient_bytes)
     }
 
     pub(crate) fn release_resident(&mut self, resident: ImageResidentBytes) {
@@ -348,8 +357,8 @@ pub fn diagnostics_encode_word_jpeg(rgb: &[u8], width: u32, height: u32) -> Resu
 /// Maximum decoded pixels in one image.
 pub const MAX_IMAGE_PIXELS: u64 = 50_000_000;
 
-/// Decodes a required PNG/JPEG part after validating its declared and actual
-/// encodings, full byte stream, dimensions, and per-image allocation.
+/// Decodes a required PNG/JPEG/GIF/TIFF part after validating its declared and
+/// actual encodings, full byte stream, dimensions, and per-image allocation.
 pub fn decode_required(content_type: &str, bytes: &[u8]) -> Result<(EncodedImage, u64)> {
     let mut budget = ImageBudget::production();
     decode_required_with_budget(content_type, bytes, &mut budget)
@@ -369,6 +378,12 @@ pub(crate) fn decode_required_with_budget(
     let expected = match declared.as_str() {
         "image/png" => image::ImageFormat::Png,
         "image/jpeg" | "image/jpg" => image::ImageFormat::Jpeg,
+        "image/gif" => {
+            return decode_picture_with_budget(&declared, PictureKind::Gif, bytes, budget);
+        }
+        "image/tiff" => {
+            return decode_picture_with_budget(&declared, PictureKind::Tiff, bytes, budget);
+        }
         _ => {
             return Err(OfficeError::unsupported(
                 UnsupportedCode::UnsupportedImageEncoding,
@@ -470,6 +485,198 @@ pub(crate) fn decode_required_with_budget(
         };
         let resident = image_resident_bytes(&encoded);
         Ok(((encoded, pixels), resident))
+    })
+}
+
+/// Decodes a GIF (first frame) or TIFF (page 1) part through `image-core`
+/// (DK-22). The bytes must be the declared kind. The header size is checked
+/// before any pixel memory is reserved; the decode may use the transient
+/// budget still free, and the picture it keeps is reserved as RGBA.
+fn decode_picture_with_budget(
+    declared: &str,
+    expected: PictureKind,
+    bytes: &[u8],
+    budget: &mut ImageBudget,
+) -> Result<(EncodedImage, u64)> {
+    match image_core::sniff(bytes) {
+        Some(actual) if actual == expected => {}
+        Some(actual) => {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::UnsupportedImageEncoding,
+                format!("declared {declared}, detected {actual:?}"),
+            ));
+        }
+        None => {
+            return Err(match image::guess_format(bytes) {
+                Ok(actual) => OfficeError::unsupported(
+                    UnsupportedCode::UnsupportedImageEncoding,
+                    format!("declared {declared}, detected {actual:?}"),
+                ),
+                Err(_) => OfficeError::unsupported(
+                    UnsupportedCode::ImageDecodeFailure,
+                    "image bytes have no recognized encoding",
+                ),
+            });
+        }
+    }
+
+    let (width, height) = image_core::picture_size(bytes).map_err(picture_error)?;
+    let pixels = u64::from(width) * u64::from(height);
+    if width == 0 || height == 0 || pixels > MAX_IMAGE_PIXELS {
+        return Err(image_dimensions_error());
+    }
+    let kept_upper_bound = usize::try_from(pixels * 4).map_err(|_| image_dimensions_error())?;
+    let room = budget.transient_room();
+    let reservation = ImageReservation {
+        resident_encoded_bytes: 0,
+        resident_decoded_bytes: kept_upper_bound,
+        transient_bytes: room,
+    };
+    budget.admit_source(reservation, || {
+        let picture = decode_picture(expected, bytes, room)?;
+        if picture.width != width || picture.height != height {
+            return Err(OfficeError::unsupported(
+                UnsupportedCode::ImageDecodeFailure,
+                "decoded image dimensions changed during full decode",
+            ));
+        }
+        let encoded = encoded_picture(picture)?;
+        let resident = image_resident_bytes(&encoded);
+        Ok(((encoded, pixels), resident))
+    })
+}
+
+/// GIF or TIFF bytes, which `image-core` decodes; every other kind keeps the
+/// `image` crate's decoder.
+fn core_picture(bytes: &[u8]) -> Option<PictureKind> {
+    match image_core::sniff(bytes) {
+        Some(kind @ (PictureKind::Gif | PictureKind::Tiff)) => Some(kind),
+        _ => None,
+    }
+}
+
+/// The header size of GIF or TIFF bytes, for cropping; `None` for any other
+/// kind.
+pub(crate) fn core_picture_size(bytes: &[u8]) -> Option<Result<(u32, u32)>> {
+    core_picture(bytes)?;
+    Some(image_core::picture_size(bytes).map_err(picture_error))
+}
+
+/// Decodes GIF or TIFF bytes in full, for cropping; `None` for any other kind.
+pub(crate) fn decode_core_picture(bytes: &[u8]) -> Option<Result<image::DynamicImage>> {
+    let kind = core_picture(bytes)?;
+    Some(decode_picture(kind, bytes, MAX_TRANSIENT_IMAGE_BYTES).and_then(dynamic_picture))
+}
+
+fn decode_picture(kind: PictureKind, bytes: &[u8], max_bytes: usize) -> Result<DecodedPicture> {
+    let limits = PictureLimits {
+        max_pixels: MAX_IMAGE_PIXELS,
+        max_bytes,
+    };
+    let decoded = if kind == PictureKind::Gif {
+        image_core::decode_gif(bytes, &limits)
+    } else {
+        image_core::decode_tiff(bytes, &limits)
+    };
+    decoded.map_err(picture_error)
+}
+
+fn picture_error(error: PictureError) -> OfficeError {
+    match error {
+        PictureError::Unsupported(kind) => OfficeError::unsupported(
+            UnsupportedCode::UnsupportedImageEncoding,
+            format!("unsupported picture kind: {kind}"),
+        ),
+        PictureError::Broken(why) => OfficeError::unsupported(
+            UnsupportedCode::ImageDecodeFailure,
+            format!("image bytes cannot be decoded: {why}"),
+        ),
+        PictureError::TooManyPixels { .. } => image_dimensions_error(),
+        PictureError::TooLarge => {
+            allocation_error("decoding the picture needs more than the transient image budget")
+        }
+    }
+}
+
+/// An empty buffer with room for `len` bytes, or an allocation refusal.
+fn picture_buffer(len: usize) -> Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    buffer
+        .try_reserve_exact(len)
+        .map_err(|_| allocation_error(format!("picture allocation for {len} bytes was refused")))?;
+    Ok(buffer)
+}
+
+/// RGB samples for a decoded picture, or RGBA (`true`) when it has an alpha
+/// mask.
+fn picture_samples(picture: DecodedPicture) -> Result<(Vec<u8>, bool)> {
+    let DecodedPicture {
+        width,
+        height,
+        colour,
+        alpha,
+    } = picture;
+    let data = match (colour, &alpha) {
+        (Colour::Rgb8(rgb), None) => rgb,
+        (Colour::Gray8(grey), None) => {
+            let mut rgb = picture_buffer(image_bytes_mul(width, height, 3, "picture bytes")?)?;
+            for value in grey {
+                rgb.extend_from_slice(&[value, value, value]);
+            }
+            rgb
+        }
+        (Colour::Rgb8(rgb), Some(alpha)) => {
+            let mut rgba = picture_buffer(image_bytes_mul(width, height, 4, "picture bytes")?)?;
+            for (pixel, &a) in rgb.chunks_exact(3).zip(alpha) {
+                rgba.extend_from_slice(&[pixel[0], pixel[1], pixel[2], a]);
+            }
+            rgba
+        }
+        (Colour::Gray8(grey), Some(alpha)) => {
+            let mut rgba = picture_buffer(image_bytes_mul(width, height, 4, "picture bytes")?)?;
+            for (value, &a) in grey.into_iter().zip(alpha) {
+                rgba.extend_from_slice(&[value, value, value, a]);
+            }
+            rgba
+        }
+    };
+    Ok((data, alpha.is_some()))
+}
+
+/// A decoded picture as the engine's RGB or RGBA image.
+fn encoded_picture(picture: DecodedPicture) -> Result<EncodedImage> {
+    let (width, height) = (picture.width, picture.height);
+    let (data, has_alpha) = picture_samples(picture)?;
+    let data = std::sync::Arc::new(data);
+    Ok(if has_alpha {
+        EncodedImage::Rgba8 {
+            width,
+            height,
+            data,
+        }
+    } else {
+        EncodedImage::Rgb8 {
+            width,
+            height,
+            data,
+        }
+    })
+}
+
+/// A decoded picture as an `image` crate buffer, which the crop paths cut.
+fn dynamic_picture(picture: DecodedPicture) -> Result<image::DynamicImage> {
+    let (width, height) = (picture.width, picture.height);
+    let (data, has_alpha) = picture_samples(picture)?;
+    let image = if has_alpha {
+        image::RgbaImage::from_raw(width, height, data).map(image::DynamicImage::ImageRgba8)
+    } else {
+        image::RgbImage::from_raw(width, height, data).map(image::DynamicImage::ImageRgb8)
+    };
+    image.ok_or_else(|| {
+        OfficeError::unsupported(
+            UnsupportedCode::ImageDecodeFailure,
+            "decoded picture samples do not match its size",
+        )
     })
 }
 

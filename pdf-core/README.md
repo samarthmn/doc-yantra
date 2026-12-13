@@ -16,7 +16,7 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `assembly` | merge, split, extract/delete/reorder pages, rotate |
 | `watermark` | text/image/hybrid watermarks (single + grid, rotation, opacity) — an exact port of DocYantra's pdf-lib algorithm; page-number / Bates stamping |
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
-| `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF — replaces the Chromium html-to-pdf route for csv/md |
+| `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
 | `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, and mandatory reload verification |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
@@ -116,7 +116,13 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   support (deferred).
 - **`generate::images_to_pdf` embeds raw RGB** (no Flate) to avoid a deflate
   dependency — large photos produce large PDFs. Switch to FlateDecode when a
-  deflate crate is added.
+  deflate crate is added. GIF and TIFF go through `image-core` (DK-22): a
+  header over 50,000,000 pixels is refused with `resource_limit` before any
+  pixel memory is reserved, a kind outside its list (tiled or floating-point
+  TIFF, old-style JPEG, BigTIFF, Group 3 fax) with `unsupported_feature`
+  naming the kind, and broken bytes with `invalid_input`. CMYK becomes RGB by
+  the plain formula, without colour management. `images_to_pdf` is not
+  exported by the wasm package yet.
 - **Encryption** is RC4-128 (what lopdf 0.42 writes today); AES-256 deferred.
 - Merge drops bookmarks/outlines (v1).
 

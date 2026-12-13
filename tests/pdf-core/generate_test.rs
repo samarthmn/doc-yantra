@@ -1325,3 +1325,154 @@ fn images_garbage_bytes_rejected() {
     let err = images_to_pdf(&[b"not an image".as_slice()], &DocOptions::default()).unwrap_err();
     assert!(matches!(err, PdfCoreError::InvalidInput(_)), "{err:?}");
 }
+
+// DK-22: GIF and TIFF through image-core.
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+fn picture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{PICTURES}/{name}")).unwrap_or_else(|error| panic!("{name}: {error}"))
+}
+
+/// Every image XObject in the document as (width, height, raw samples).
+fn image_xobjects(doc: &Document) -> Vec<(i64, i64, Vec<u8>)> {
+    let mut images = Vec::new();
+    for object in doc.objects.values() {
+        if let Object::Stream(stream) = object {
+            let is_image = stream
+                .dict
+                .get(b"Subtype")
+                .and_then(|o| o.as_name())
+                .is_ok_and(|name| name == b"Image");
+            if is_image {
+                images.push((
+                    stream.dict.get(b"Width").unwrap().as_i64().unwrap(),
+                    stream.dict.get(b"Height").unwrap().as_i64().unwrap(),
+                    stream.content.clone(),
+                ));
+            }
+        }
+    }
+    images.sort_by_key(|(width, height, _)| (*width, *height));
+    images
+}
+
+/// A reference PNG as RGB8, alpha composited over white as images_to_pdf does.
+fn reference_over_white(name: &str) -> Vec<u8> {
+    let rgba = image::load_from_memory_with_format(&picture(name), image::ImageFormat::Png)
+        .unwrap()
+        .to_rgba8();
+    rgba.pixels()
+        .flat_map(|pixel| {
+            let a = u32::from(pixel[3]);
+            [0, 1, 2].map(|k| ((u32::from(pixel[k]) * a + 255 * (255 - a)) / 255) as u8)
+        })
+        .collect()
+}
+
+#[test]
+fn images_take_gif_and_tiff_one_page_each_sized_to_the_picture() {
+    let gif = picture("gif-transparent.gif");
+    let tiff = picture("tiff-lzw-rgb.tiff");
+    let opts = DocOptions {
+        page_size: PageSize::A4,
+        ..DocOptions::default()
+    };
+    let bytes = images_to_pdf(&[&gif, &tiff], &opts).unwrap();
+    let doc = load(&bytes);
+    assert_eq!(doc.get_pages().len(), 2, "one page per picture");
+
+    let (w, h) = PageSize::A4.dimensions_pt();
+    let avail_w = w - 2.0 * opts.margin_pt;
+    let avail_h = h - 2.0 * opts.margin_pt;
+    for (idx, (iw, ih)) in [(240.0_f64, 160.0_f64), (64.0, 40.0)].iter().enumerate() {
+        let content = page_content_str(&doc, idx);
+        assert!(content.contains("/Im0 Do"), "page {idx}: {content}");
+        let tokens: Vec<&str> = content.split_whitespace().collect();
+        let cm = tokens
+            .windows(7)
+            .find(|w| w[6] == "cm")
+            .unwrap_or_else(|| panic!("no cm op on page {idx}: {content}"));
+        let sw: f64 = cm[0].parse().unwrap();
+        let sh: f64 = cm[3].parse().unwrap();
+        let scale = (avail_w / iw).min(avail_h / ih);
+        assert!((sw - iw * scale).abs() < 0.5, "page {idx} sw={sw}");
+        assert!((sh - ih * scale).abs() < 0.5, "page {idx} sh={sh}");
+    }
+
+    // The XObjects carry the pictures' own pixels: the TIFF exactly, the GIF
+    // with its clear pixels made white like a transparent PNG.
+    let images = image_xobjects(&doc);
+    assert_eq!(images.len(), 2);
+    assert_eq!((images[0].0, images[0].1), (64, 40));
+    assert_eq!(images[0].2, reference_over_white("ref-rgb.png"));
+    assert_eq!((images[1].0, images[1].1), (240, 160));
+    assert_eq!(images[1].2, reference_over_white("ref-gif-transparent.png"));
+}
+
+#[test]
+fn images_decode_every_listed_gif_and_tiff_kind() {
+    for (name, reference, tolerance) in [
+        ("gif.gif", "ref-gif.png", 0),
+        ("gif-animated.gif", "ref-gif-animated.png", 0),
+        ("tiff-none-bilevel.tiff", "ref-bilevel.png", 0),
+        ("tiff-g4-bilevel.tiff", "ref-bilevel.png", 0),
+        ("tiff-packbits-gray.tiff", "ref-gray.png", 0),
+        ("tiff-deflate-gray16.tiff", "ref-gray.png", 0),
+        ("tiff-lzw-palette.tiff", "ref-palette.png", 0),
+        ("tiff-lzw-rgba.tiff", "ref-rgba.png", 0),
+        ("tiff-lzw-gray-alpha.tiff", "ref-gray-alpha.png", 0),
+        ("tiff-none-cmyk.tiff", "ref-cmyk.png", 0),
+        ("tiff-jpeg-rgb.tiff", "ref-rgb.png", 40),
+    ] {
+        let bytes = images_to_pdf(&[&picture(name)], &DocOptions::default())
+            .unwrap_or_else(|error| panic!("{name}: {error:?}"));
+        let images = image_xobjects(&load(&bytes));
+        assert_eq!(images.len(), 1, "{name}");
+        let expected = reference_over_white(reference);
+        assert_eq!(images[0].2.len(), expected.len(), "{name}");
+        let worst = images[0]
+            .2
+            .iter()
+            .zip(&expected)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        assert!(worst <= tolerance, "{name}: a sample is {worst} away");
+    }
+}
+
+#[test]
+fn images_refuse_gif_and_tiff_outside_the_list_typed() {
+    let refuse =
+        |name: &str| images_to_pdf(&[&picture(name)], &DocOptions::default()).expect_err(name);
+    for (name, kind) in [
+        ("tiff-tiled.tiff", "tiled TIFF"),
+        ("tiff-float.tiff", "floating-point"),
+        ("tiff-old-jpeg.tiff", "old-style JPEG"),
+        ("tiff-bigtiff.tiff", "BigTIFF"),
+        ("tiff-group3.tiff", "Group 3"),
+    ] {
+        let error = refuse(name);
+        assert!(
+            matches!(&error, PdfCoreError::Unsupported(message) if message.contains(kind)),
+            "{name}: {error:?}"
+        );
+        assert_eq!(error.stable_code(), "unsupported_feature", "{name}");
+    }
+    for name in ["tiff-over-limit.tiff", "gif-over-limit.gif"] {
+        let error = refuse(name);
+        assert!(
+            matches!(error, PdfCoreError::ResourceLimit(_)),
+            "{name}: {error:?}"
+        );
+        assert_eq!(error.stable_code(), "resource_limit", "{name}");
+    }
+    for name in ["tiff-truncated.tiff", "gif-truncated.gif"] {
+        let error = refuse(name);
+        assert!(
+            matches!(error, PdfCoreError::InvalidInput(_)),
+            "{name}: {error:?}"
+        );
+    }
+}

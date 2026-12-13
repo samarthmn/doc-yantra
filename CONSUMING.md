@@ -127,6 +127,22 @@ part alone. Opaque content carries no transparency state, and gradient stops
 are still painted opaque. See
 [`office-core/README.md`](office-core/README.md#powerpoint-shapes).
 
+GIF and TIFF pictures convert wherever PNG and JPEG do: Word inline and
+floating pictures, PowerPoint pictures, picture fills and backgrounds, and
+Excel pictures. A GIF shows its first frame with its transparency kept; a TIFF
+shows page 1 when it is uncompressed, LZW, Deflate, PackBits, JPEG or Group 4
+fax, in black and white, grey (8 or 16 bit), palette colour, RGB, RGBA or
+CMYK. CMYK is turned into RGB with the plain formula, without colour
+management, so a CMYK picture's embedded ICC profile is not applied and its
+colours can differ from Office's. The bytes decide the type: TIFF
+bytes labelled PNG still refuse with `unsupported_image_encoding`. Other kinds
+(tiled or floating-point TIFF, old-style JPEG, BigTIFF, Group 3 fax) refuse
+with `unsupported_image_encoding`, naming the kind; broken pictures refuse
+with `image_decode_failure`, and a picture over 50 million pixels with
+`image_dimensions_exceed_limit`, read from its header before any pixel memory
+is reserved. See
+[`office-core/README.md`](office-core/README.md#gif-and-tiff-pictures).
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.

@@ -1427,3 +1427,140 @@ fn legacy_note_client_visibility_must_agree_with_css() {
         assert!(convert(&bytes, OfficeFormat::Xlsx, &opts()).is_err());
     }
 }
+
+// --- DK-22: GIF and TIFF pictures ---------------------------------------------
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+fn office_probe(path: &str) -> Vec<u8> {
+    std::fs::read(format!("../tests/fixtures/office-probes/{path}"))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+/// A picture fixture with the extension and content type it is stored under.
+fn picture_file(name: &str) -> (Vec<u8>, &'static str, &'static str) {
+    let bytes = std::fs::read(format!("{PICTURES}/{name}"))
+        .unwrap_or_else(|error| panic!("read {name}: {error}"));
+    if name.ends_with(".gif") {
+        (bytes, "gif", "image/gif")
+    } else {
+        (bytes, "tiff", "image/tiff")
+    }
+}
+
+fn sheet_pictures(bytes: &[u8]) -> (Vec<office_core::testkit::PlacedPicture>, Vec<EncodedImage>) {
+    let doc = XlsxDoc::open(bytes, &opts()).expect("open picture workbook");
+    let (laid, _) = render_xlsx(&doc).expect("render picture workbook");
+    (
+        office_core::testkit::placed_pictures(&laid.pages[0].items),
+        laid.images,
+    )
+}
+
+fn image_samples(image: &EncodedImage) -> (u32, u32, bool, &[u8]) {
+    match image {
+        EncodedImage::Rgb8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, false, data.as_slice()),
+        EncodedImage::Rgba8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, true, data.as_slice()),
+        EncodedImage::Jpeg { .. } => panic!("a decoded picture is not a JPEG"),
+    }
+}
+
+/// Asserts the workbook converts with `profile()` agreeing and draws its
+/// pictures exactly where `control` (the same workbook with a PNG) draws them.
+fn assert_sheet_placed_like(
+    bytes: &[u8],
+    control: &[u8],
+    case: &str,
+) -> (Vec<office_core::testkit::PlacedPicture>, Vec<EncodedImage>) {
+    let predicted = profile(bytes, OfficeFormat::Xlsx).expect("profile");
+    assert!(predicted.supported, "{case}: {:?}", predicted.reasons);
+    convert(bytes, OfficeFormat::Xlsx, &opts()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    let (placed, images) = sheet_pictures(bytes);
+    let (expected, _) = sheet_pictures(control);
+    assert_eq!(placed.len(), 1, "{case}: {placed:?}");
+    assert_eq!(placed, expected, "{case}");
+    (placed, images)
+}
+
+#[test]
+fn gif_and_tiff_convert_as_excel_pictures() {
+    let control = office_probe("controls/ctl-xlsx-pic-png.xlsx");
+    let (control_placed, control_images) = sheet_pictures(&control);
+    let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+    for name in [
+        "gif.gif",
+        "gif-transparent.gif",
+        "gif-animated.gif",
+        "tif-lzw.tiff",
+        "tiff-none-cmyk.tiff",
+        "tiff-packbits-palette.tiff",
+        "tiff-deflate-gray16.tiff",
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        let (placed, images) = assert_sheet_placed_like(&workbook, &control, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        let expected_size = if name.starts_with("tiff-") {
+            (64, 40)
+        } else {
+            (240, 160)
+        };
+        assert_eq!((width, height), expected_size, "{name}");
+        assert_eq!(alpha, name.contains("transparent"), "{name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, control_samples, "{name}");
+        }
+    }
+    for probe in [
+        "images/img-xlsx-pic-gif.xlsx",
+        "images/img-xlsx-pic-tif-lzw.xlsx",
+    ] {
+        assert_sheet_placed_like(&office_probe(probe), &control, probe);
+    }
+
+    // Cropped pictures are cut from the decoded GIF or TIFF like a PNG.
+    let cropped = office_core::testkit::replace_in_part(
+        &control,
+        "xl/drawings/drawing1.xml",
+        r#"<a:blip r:embed="rId1"/>"#,
+        r#"<a:blip r:embed="rId1"/><a:srcRect l="25000" t="10000" r="25000" b="10000"/>"#,
+    );
+    let (cropped_placed, cropped_images) = sheet_pictures(&cropped);
+    let cropped_samples = image_samples(&cropped_images[cropped_placed[0].image.0]).3;
+    for name in ["gif.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&cropped, &bytes, extension, content_type);
+        let (placed, images) = assert_sheet_placed_like(&workbook, &cropped, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        assert_eq!((width, height, alpha), (120, 128, true), "cropped {name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, cropped_samples, "cropped {name}");
+        }
+    }
+}
+
+#[test]
+fn xlsx_gif_and_tiff_outside_the_list_fail_typed() {
+    let control = office_probe("controls/ctl-xlsx-pic-png.xlsx");
+    for (name, reason) in [
+        ("tiff-bigtiff.tiff", "unsupported_image_encoding"),
+        ("tiff-old-jpeg.tiff", "unsupported_image_encoding"),
+        ("gif-over-limit.gif", "image_dimensions_exceed_limit"),
+        ("tiff-truncated.tiff", "image_decode_failure"),
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_xlsx_image_reason(&workbook, reason);
+    }
+}

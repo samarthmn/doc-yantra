@@ -21,8 +21,10 @@ import hashlib
 import io
 import json
 import os
+import struct
 import sys
 import zipfile
+import zlib
 
 from PIL import Image, ImageDraw
 
@@ -209,17 +211,39 @@ THEME = xml_head(f"""<a:theme xmlns:a="{A}" name="Office Theme"><a:themeElements
 
 # ---------------------------------------------------------------- pictures
 
+def scene(mode="RGB", size=(240, 160)):
+    img = Image.new("RGB", size, (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    d.rectangle([10, 10, 110, 80], fill=(68, 114, 196))
+    d.ellipse([120, 20, 230, 130], fill=(237, 125, 49))
+    d.polygon([(20, 150), (100, 95), (110, 150)], fill=(112, 173, 71))
+    d.line([(0, 0), (239, 159)], fill=(0, 0, 0), width=3)
+    return img.convert(mode) if mode != "RGB" else img
+
+
+def gif_frames(kind):
+    """The frames of a GIF kind as palette images (index 0 is the transparent one's clear colour)."""
+    if kind == "gif":
+        return [scene().convert("P", palette=Image.ADAPTIVE, colors=16)]
+    if kind == "gif-transparent":
+        img = Image.new("P", (240, 160), 0)
+        img.putpalette([255, 255, 255, 68, 114, 196, 237, 125, 49] + [0, 0, 0] * 253)
+        d = ImageDraw.Draw(img)
+        d.rectangle([10, 10, 110, 80], fill=1)
+        d.ellipse([120, 20, 230, 130], fill=2)
+        return [img]
+    if kind == "gif-animated":
+        frames = []
+        for colour in [(200, 30, 30), (30, 160, 60), (30, 60, 200)]:
+            f = Image.new("RGB", (240, 160), (255, 255, 255))
+            ImageDraw.Draw(f).rectangle([20, 20, 220, 140], fill=colour)
+            frames.append(f.convert("P", palette=Image.ADAPTIVE, colors=8))
+        return frames
+    raise ValueError(kind)
+
+
 def picture_bytes(kind):
     """Returns (bytes, extension used in the package, content-type key)."""
-    def scene(mode="RGB", size=(240, 160)):
-        img = Image.new("RGB", size, (255, 255, 255))
-        d = ImageDraw.Draw(img)
-        d.rectangle([10, 10, 110, 80], fill=(68, 114, 196))
-        d.ellipse([120, 20, 230, 130], fill=(237, 125, 49))
-        d.polygon([(20, 150), (100, 95), (110, 150)], fill=(112, 173, 71))
-        d.line([(0, 0), (239, 159)], fill=(0, 0, 0), width=3)
-        return img.convert(mode) if mode != "RGB" else img
-
     buf = io.BytesIO()
     if kind == "png":
         scene().save(buf, "PNG")
@@ -228,22 +252,13 @@ def picture_bytes(kind):
         scene().save(buf, "JPEG", quality=90)
         return buf.getvalue(), "jpeg", "jpeg"
     if kind == "gif":
-        scene().convert("P", palette=Image.ADAPTIVE, colors=16).save(buf, "GIF")
+        gif_frames(kind)[0].save(buf, "GIF")
         return buf.getvalue(), "gif", "gif"
     if kind == "gif-transparent":
-        img = Image.new("P", (240, 160), 0)
-        img.putpalette([255, 255, 255, 68, 114, 196, 237, 125, 49] + [0, 0, 0] * 253)
-        d = ImageDraw.Draw(img)
-        d.rectangle([10, 10, 110, 80], fill=1)
-        d.ellipse([120, 20, 230, 130], fill=2)
-        img.save(buf, "GIF", transparency=0)
+        gif_frames(kind)[0].save(buf, "GIF", transparency=0)
         return buf.getvalue(), "gif", "gif"
     if kind == "gif-animated":
-        frames = []
-        for colour in [(200, 30, 30), (30, 160, 60), (30, 60, 200)]:
-            f = Image.new("RGB", (240, 160), (255, 255, 255))
-            ImageDraw.Draw(f).rectangle([20, 20, 220, 140], fill=colour)
-            frames.append(f.convert("P", palette=Image.ADAPTIVE, colors=8))
+        frames = gif_frames(kind)
         frames[0].save(buf, "GIF", save_all=True, append_images=frames[1:], duration=500, loop=0)
         return buf.getvalue(), "gif", "gif"
     tiff = {
@@ -281,6 +296,213 @@ def picture_bytes(kind):
         scene().save(buf, "TIFF", compression="tiff_lzw")
         return buf.getvalue(), "png", "png"
     raise ValueError(kind)
+
+
+# ---------------------------------------------------------------- decode pictures (DK-22)
+#
+# tests/image-core/decode_test.rs decodes these: every TIFF kind the spec lists, drawn
+# small (64 x 40) and stored in three strips with a short last one, the PNG pictures they
+# must decode to, and the kinds and broken files that must be refused. They are raw
+# pictures, not failure-list files, so they stay out of manifest.json; pictures.json
+# lists them, and the copies in tests/fixtures/office-probes/images/pictures/ have
+# entries in that folder's manifest.
+
+def decode_scene():
+    img = Image.new("RGB", (64, 40), (255, 255, 255))
+    d = ImageDraw.Draw(img)
+    d.rectangle([3, 3, 28, 20], fill=(68, 114, 196))
+    d.ellipse([32, 5, 60, 33], fill=(237, 125, 49))
+    d.polygon([(5, 37), (25, 24), (28, 37)], fill=(112, 173, 71))
+    d.line([(0, 0), (63, 39)], fill=(0, 0, 0), width=1)
+    return img
+
+
+def decode_alpha():
+    """Four levels of alpha: a part-clear background, a clear strip, opaque and part-clear shapes."""
+    a = Image.new("L", (64, 40), 96)
+    d = ImageDraw.Draw(a)
+    d.rectangle([40, 35, 62, 38], fill=0)
+    d.rectangle([3, 3, 28, 20], fill=255)
+    d.ellipse([32, 5, 60, 33], fill=160)
+    d.polygon([(5, 37), (25, 24), (28, 37)], fill=64)
+    return a
+
+
+def decode_colour(name):
+    img = decode_scene()
+    if name == "bilevel":
+        return img.convert("1")
+    if name == "gray":
+        return img.convert("L")
+    if name == "gray16":
+        # The top byte of each 16-bit sample is the 8-bit grey, so it decodes to ref-gray.png.
+        return img.convert("L").convert("I").point(lambda v: v * 257).convert("I;16")
+    if name == "palette":
+        return img.convert("P", palette=Image.ADAPTIVE, colors=16)
+    if name == "rgb":
+        return img
+    if name in ("rgba", "gray-alpha"):
+        img = img.convert("RGBA" if name == "rgba" else "LA")
+        img.putalpha(decode_alpha())
+        return img
+    if name == "cmyk":
+        # Black ink as well as cyan, magenta and yellow, so all four inks reach the formula.
+        raw, out = img.tobytes(), bytearray()
+        for i in range(0, len(raw), 3):
+            rgb = raw[i:i + 3]
+            k = 255 - max(rgb)
+            out += bytes([0, 0, 0, 255] if k == 255 else [round((255 - v - k) * 255 / (255 - k)) for v in rgb] + [k])
+        return Image.frombytes("CMYK", img.size, bytes(out))
+    if name == "ycbcr":
+        return img.convert("YCbCr")
+    raise ValueError(name)
+
+
+def pillow_tiff(img, compression=None, tags=None, **options):
+    buf = io.BytesIO()
+    if compression:
+        options["compression"] = compression
+    # RowsPerStrip 16: three strips, the last one short.
+    img.save(buf, "TIFF", tiffinfo={278: 16, **(tags or {})}, **options)
+    return buf.getvalue()
+
+
+TIFF_TYPES = {1: "B", 2: "B", 3: "H", 4: "I", 7: "B"}
+
+
+def tiff_file(entries, chunks):
+    """A little-endian one-page TIFF written by hand: header, directory, tag values, then the
+    strips or tiles. `entries` lists (tag, type, values); the values "OFFSETS" and "COUNTS"
+    stand for where the chunks start and how long they are."""
+    entries = sorted(entries)
+    values_at = 8 + 2 + 12 * len(entries) + 4
+    sizes = [(len(chunks) if isinstance(v, str) else len(v)) * struct.calcsize(TIFF_TYPES[t]) for _, t, v in entries]
+    data_at = values_at + sum(size + size % 2 for size in sizes if size > 4)
+    offsets, counts, data = [], [], bytearray()
+    for chunk in chunks:
+        offsets.append(data_at + len(data))
+        counts.append(len(chunk))
+        data += chunk + b"\0" * (len(chunk) % 2)
+    ifd, blobs = bytearray(struct.pack("<H", len(entries))), bytearray()
+    for tag, typ, values in entries:
+        if isinstance(values, str):
+            values = offsets if values == "OFFSETS" else counts
+        raw = struct.pack("<" + TIFF_TYPES[typ] * len(values), *values)
+        if len(raw) > 4:
+            field = struct.pack("<I", values_at + len(blobs))
+            blobs += raw + b"\0" * (len(raw) % 2)
+        else:
+            field = raw.ljust(4, b"\0")
+        ifd += struct.pack("<HHI", tag, typ, len(values)) + field
+    ifd += struct.pack("<I", 0)
+    return b"II*\0" + struct.pack("<I", 8) + bytes(ifd) + bytes(blobs) + bytes(data)
+
+
+def strips(rows, row_bytes, rows_per_strip=16):
+    return [rows[i * row_bytes:(i + rows_per_strip) * row_bytes] for i in range(0, len(rows) // row_bytes, rows_per_strip)]
+
+
+def decode_pictures():
+    """Returns [(file name, bytes, what it probes)]."""
+    out = []
+    references = {
+        "bilevel": "black and white", "gray": "8-bit grey", "palette": "16-colour palette", "rgb": "RGB",
+        "rgba": "RGB with four levels of alpha", "gray-alpha": "grey with four levels of alpha",
+        "cmyk": "the CMYK picture through the plain formula",
+    }
+    for name, text in references.items():
+        img = decode_colour(name)
+        if name == "cmyk":
+            img = img.convert("RGB")
+        buf = io.BytesIO()
+        img.save(buf, "PNG")
+        out.append((f"ref-{name}.png", buf.getvalue(), f"Reference for the decode pictures: {text}"))
+    compressions = [("none", None, "no compression"), ("lzw", "tiff_lzw", "LZW"),
+                    ("deflate", "tiff_adobe_deflate", "Deflate"), ("packbits", "packbits", "PackBits")]
+    colours = {"bilevel": "black and white", "gray": "8-bit grey", "gray16": "16-bit grey", "palette": "palette colour",
+               "rgb": "RGB", "rgba": "RGB with alpha", "cmyk": "CMYK"}
+    for cname, compression, ctext in compressions:
+        for colour, text in colours.items():
+            out.append((f"tiff-{cname}-{colour}.tiff", pillow_tiff(decode_colour(colour), compression),
+                        f"TIFF, {text}, {ctext}"))
+    for colour, text in [("gray", "8-bit grey"), ("rgb", "RGB"), ("cmyk", "CMYK"), ("ycbcr", "YCbCr")]:
+        out.append((f"tiff-jpeg-{colour}.tiff", pillow_tiff(decode_colour(colour), "jpeg", quality=90),
+                    f"TIFF, {text}, JPEG"))
+    out.append(("tiff-g4-bilevel.tiff", pillow_tiff(decode_colour("bilevel"), "group4"),
+                "TIFF, black and white, CCITT Group 4 (black is zero)"))
+    out.append(("tiff-g4-bilevel-white-is-zero.tiff", pillow_tiff(decode_colour("bilevel"), "group4", {262: 0}),
+                "TIFF, black and white, CCITT Group 4 (white is zero, as fax machines write it)"))
+    out.append(("tiff-lzw-rgb-predictor.tiff", pillow_tiff(decode_colour("rgb"), "tiff_lzw", {317: 2}),
+                "TIFF, RGB, LZW with the horizontal predictor"))
+    out.append(("tiff-lzw-gray-alpha.tiff", pillow_tiff(decode_colour("gray-alpha"), "tiff_lzw"),
+                "TIFF, 8-bit grey with alpha, LZW"))
+
+    palette = decode_colour("palette")
+    colours16 = (palette.getpalette() + [0] * 48)[:48]
+    colour_map = [v * 257 for v in colours16[0::3] + colours16[1::3] + colours16[2::3]]
+    indices = palette.tobytes()
+    packed = bytes((indices[i] << 4) | indices[i + 1] for i in range(0, len(indices), 2))
+    out.append(("tiff-none-palette4.tiff", tiff_file([
+        (256, 3, [64]), (257, 3, [40]), (258, 3, [4]), (259, 3, [1]), (262, 3, [3]), (273, 4, "OFFSETS"),
+        (277, 3, [1]), (278, 3, [16]), (279, 4, "COUNTS"), (284, 3, [1]), (320, 3, colour_map),
+    ], strips(packed, 32)), "TIFF, 4-bit palette colour, no compression (written by hand)"))
+
+    rgba = decode_colour("rgba").tobytes()
+    premultiplied = bytearray()
+    for i in range(0, len(rgba), 4):
+        a = rgba[i + 3]
+        premultiplied += bytes([round(v * a / 255) for v in rgba[i:i + 3]] + [a])
+    out.append(("tiff-deflate-rgba-premultiplied.tiff", tiff_file([
+        (256, 3, [64]), (257, 3, [40]), (258, 3, [8, 8, 8, 8]), (259, 3, [8]), (262, 3, [2]), (273, 4, "OFFSETS"),
+        (277, 3, [4]), (278, 3, [16]), (279, 4, "COUNTS"), (284, 3, [1]), (338, 3, [1]),
+    ], [zlib.compress(s, 9) for s in strips(bytes(premultiplied), 256)]),
+        "TIFF, RGB with premultiplied (associated) alpha, Deflate (written by hand)"))
+
+    buf = io.BytesIO()
+    decode_scene().save(buf, "JPEG", quality=90, subsampling=2)
+    jfif = buf.getvalue()
+    ycbcr = [(256, 3, [64]), (257, 3, [40]), (258, 3, [8, 8, 8]), (262, 3, [6]), (273, 4, "OFFSETS"),
+             (277, 3, [3]), (278, 3, [40]), (279, 4, "COUNTS"), (284, 3, [1]), (530, 3, [2, 2])]
+    out.append(("tiff-jpeg-ycbcr-subsampled.tiff", tiff_file(ycbcr + [(259, 3, [7])], [jfif]),
+                "TIFF, YCbCr with 2 x 2 chroma subsampling, JPEG, as scanners write it (written by hand)"))
+
+    # Pictures that must be refused.
+    gray = decode_colour("gray")
+    out.append(("tiff-tiled.tiff", tiff_file([
+        (256, 3, [64]), (257, 3, [40]), (258, 3, [8]), (259, 3, [1]), (262, 3, [1]), (277, 3, [1]),
+        (284, 3, [1]), (322, 3, [16]), (323, 3, [16]), (324, 4, "OFFSETS"), (325, 4, "COUNTS"),
+    ], [gray.crop((x, y, x + 16, y + 16)).tobytes() for y in range(0, 48, 16) for x in range(0, 64, 16)]),
+        "Refused: tiled TIFF, 16 x 16 tiles (written by hand)"))
+    out.append(("tiff-float.tiff", pillow_tiff(gray.convert("F")), "Refused: TIFF with 32-bit floating-point samples"))
+    out.append(("tiff-group3.tiff", pillow_tiff(decode_colour("bilevel"), "group3"), "Refused: TIFF, CCITT Group 3 fax"))
+    out.append(("tiff-bigtiff.tiff", pillow_tiff(gray, big_tiff=True), "Refused: BigTIFF"))
+    out.append(("tiff-old-jpeg.tiff", tiff_file(ycbcr + [(259, 3, [6]), (512, 3, [1]), (513, 4, "OFFSETS"),
+                                                         (514, 4, "COUNTS")], [jfif]),
+                "Refused: TIFF, old-style JPEG (compression 6) (written by hand)"))
+    out.append(("tiff-over-limit.tiff", tiff_file([
+        (256, 3, [10000]), (257, 3, [5001]), (258, 3, [8]), (259, 3, [1]), (262, 3, [1]), (273, 4, "OFFSETS"),
+        (277, 3, [1]), (278, 3, [5001]), (279, 4, [10000 * 5001]), (284, 3, [1]),
+    ], [bytes(64)]), "Refused: TIFF header claiming 10,000 x 5,001 pixels, with 64 bytes of pixels (written by hand)"))
+    out.append(("tiff-truncated.tiff", pillow_tiff(decode_colour("rgb"))[:-1000],
+                "Refused: TIFF whose strips are cut short"))
+    buf = io.BytesIO()
+    Image.new("P", (1, 1), 0).save(buf, "GIF")
+    tiny = bytearray(buf.getvalue())
+    tiny[6:10] = struct.pack("<HH", 10000, 5001)
+    out.append(("gif-over-limit.gif", bytes(tiny),
+                "Refused: GIF whose screen claims 10,000 x 5,001 pixels, with a 1 x 1 frame (edited by hand)"))
+    whole = picture_bytes("gif")[0]
+    out.append(("gif-truncated.gif", whole[:len(whole) // 2], "Refused: GIF cut off half-way through its picture"))
+
+    for kind, text in [("gif", "the static GIF"), ("gif-transparent", "the transparent GIF"),
+                       ("gif-animated", "the animated GIF's first frame")]:
+        buf = io.BytesIO()
+        if kind == "gif-transparent":
+            gif_frames(kind)[0].save(buf, "PNG", transparency=0)
+        else:
+            gif_frames(kind)[0].save(buf, "PNG")
+        out.append((f"ref-{kind}.png", buf.getvalue(), f"Reference: {text}"))
+    return out
 
 
 # ---------------------------------------------------------------- PPTX
@@ -693,6 +915,13 @@ def make_images():
         data, ext, _ = picture_bytes(kind)
         with open(os.path.join(pics_folder, f"{kind}.{ext}"), "wb") as fh:
             fh.write(data)
+    pictures = []
+    for name, data, probes in decode_pictures():
+        with open(os.path.join(pics_folder, name), "wb") as fh:
+            fh.write(data)
+        pictures.append({"path": f"images/pictures/{name}", "probes": probes, "sha256": hashlib.sha256(data).hexdigest()})
+    with open(os.path.join(pics_folder, "pictures.json"), "w") as fh:
+        json.dump(pictures, fh, indent=1)
     describe = {
         "gif": "static GIF, 16 colours", "gif-transparent": "GIF with a transparent background",
         "gif-animated": "animated GIF, 3 frames", "tif-none": "TIFF, RGB, no compression", "tif-lzw": "TIFF, RGB, LZW",

@@ -2503,7 +2503,9 @@ fn render_code_block(eng: &mut LayoutEngine, code: &str, base: f64, indent: f64)
 // ---------------------------------------------------------------------------
 
 /// One image per page, scaled to fit within the page margins while
-/// preserving aspect ratio. Accepts PNG/JPEG/WebP bytes.
+/// preserving aspect ratio. Accepts PNG/JPEG/WebP bytes, and GIF (first
+/// frame) and TIFF (page 1) bytes through `image-core`; the bytes, not a
+/// name, decide the type.
 pub fn images_to_pdf(images: &[&[u8]], opts: &DocOptions) -> Result<Vec<u8>> {
     if images.is_empty() {
         return Err(PdfCoreError::InvalidInput(
@@ -2519,10 +2521,17 @@ pub fn images_to_pdf(images: &[&[u8]], opts: &DocOptions) -> Result<Vec<u8>> {
 
     let mut pages = Vec::with_capacity(images.len());
     for (idx, bytes) in images.iter().enumerate() {
-        let decoded = image::load_from_memory(bytes).map_err(|e| {
-            PdfCoreError::InvalidInput(format!("failed to decode image {idx}: {e}"))
-        })?;
-        let rgb = flatten_to_rgb8(decoded);
+        let rgb = match image_core::sniff(bytes) {
+            Some(image_core::PictureKind::Gif | image_core::PictureKind::Tiff) => {
+                picture_to_rgb8(bytes, idx)?
+            }
+            _ => {
+                let decoded = image::load_from_memory(bytes).map_err(|e| {
+                    PdfCoreError::InvalidInput(format!("failed to decode image {idx}: {e}"))
+                })?;
+                flatten_to_rgb8(decoded)
+            }
+        };
         let (iw, ih) = (rgb.width(), rgb.height());
         if iw == 0 || ih == 0 {
             return Err(PdfCoreError::InvalidInput(format!(
@@ -2555,6 +2564,91 @@ pub fn images_to_pdf(images: &[&[u8]], opts: &DocOptions) -> Result<Vec<u8>> {
     }
 
     assemble(pages, page_w, page_h, Vec::new())
+}
+
+/// Most bytes a GIF or TIFF decode in `images_to_pdf` may reserve: the bound
+/// the `image` crate's default limits give PNG, JPEG and WebP.
+const MAX_PICTURE_DECODE_BYTES: usize = 512 * 1024 * 1024;
+
+/// Decodes a GIF (first frame) or TIFF (page 1) through `image-core` and
+/// flattens it to RGB8 as [`flatten_to_rgb8`] does, compositing alpha over
+/// white. A header over 50 million pixels is refused before pixel memory is
+/// reserved; a kind outside image-core's list is refused naming the kind.
+fn picture_to_rgb8(bytes: &[u8], idx: usize) -> Result<image::RgbImage> {
+    use image_core::{Colour, DecodedPicture, PictureError, PictureKind, PictureLimits};
+
+    let limits = PictureLimits {
+        max_pixels: image_core::MAX_PICTURE_PIXELS,
+        max_bytes: MAX_PICTURE_DECODE_BYTES,
+    };
+    let decoded = if image_core::sniff(bytes) == Some(PictureKind::Gif) {
+        image_core::decode_gif(bytes, &limits)
+    } else {
+        image_core::decode_tiff(bytes, &limits)
+    };
+    let DecodedPicture {
+        width,
+        height,
+        colour,
+        alpha,
+    } = decoded.map_err(|error| match error {
+        PictureError::Unsupported(kind) => {
+            PdfCoreError::Unsupported(format!("image {idx} is an unsupported picture: {kind}"))
+        }
+        PictureError::Broken(why) => {
+            PdfCoreError::InvalidInput(format!("failed to decode image {idx}: {why}"))
+        }
+        PictureError::TooManyPixels { width, height } => PdfCoreError::ResourceLimit(format!(
+            "image {idx} is {width} x {height} pixels, over limit {}",
+            image_core::MAX_PICTURE_PIXELS
+        )),
+        PictureError::TooLarge => PdfCoreError::ResourceLimit(format!(
+            "decoding image {idx} needs more than {MAX_PICTURE_DECODE_BYTES} bytes"
+        )),
+    })?;
+    let over_white = |c: u8, a: u8| -> u8 {
+        let (c, a) = (u32::from(c), u32::from(a));
+        ((c * a + 255 * (255 - a)) / 255) as u8
+    };
+    let samples = match (colour, alpha) {
+        (Colour::Rgb8(rgb), None) => rgb,
+        (Colour::Rgb8(mut rgb), Some(alpha)) => {
+            for (pixel, &a) in rgb.chunks_exact_mut(3).zip(&alpha) {
+                for sample in pixel {
+                    *sample = over_white(*sample, a);
+                }
+            }
+            rgb
+        }
+        (Colour::Gray8(grey), alpha) => {
+            let mut rgb = Vec::new();
+            rgb.try_reserve_exact(grey.len().saturating_mul(3))
+                .map_err(|_| {
+                    PdfCoreError::ResourceLimit(format!(
+                        "image {idx} RGB samples cannot be allocated"
+                    ))
+                })?;
+            match &alpha {
+                Some(alpha) => {
+                    for (&value, &a) in grey.iter().zip(alpha) {
+                        let value = over_white(value, a);
+                        rgb.extend_from_slice(&[value, value, value]);
+                    }
+                }
+                None => {
+                    for &value in &grey {
+                        rgb.extend_from_slice(&[value, value, value]);
+                    }
+                }
+            }
+            rgb
+        }
+    };
+    image::RgbImage::from_raw(width, height, samples).ok_or_else(|| {
+        PdfCoreError::InvalidInput(format!(
+            "failed to decode image {idx}: its samples do not match its size"
+        ))
+    })
 }
 
 /// Converts any decoded image to RGB8, compositing alpha over white.

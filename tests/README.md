@@ -9,9 +9,10 @@ Every test suite and fixture in the repository lives under this folder.
 | `pdf-core/` | `cargo test` in `pdf-core/` | `pdf-core` integration tests (assembly, watermark, meta, generate, raster, extract, redaction, forms, real-file pipeline). |
 | `office-core/` | `cargo test` in `office-core/` | `office-core` integration tests (DOCX/PPTX/XLSX parsing, layout, fonts, PDF emission, envelope parity). |
 | `text-core/` | `cargo test` in `text-core/` | Shaping and bidi tests. |
+| `image-core/` | `cargo test` in `image-core/` | GIF and TIFF decoding (DK-22): every listed kind against its reference picture, the typed refusals, and the limits read from the header before any pixel memory is reserved. |
 | `fidelity/` | `cargo test --release` in `office-core/fidelity/` | Fidelity-harness parity tests against the legacy goldens. |
 | `failure-list/` | `node tests/failure-list/run-failure-list.mjs --check` | The Office failure list (DK-26): 432 real and squad-made Office files, each expected to convert or to be refused with a named reason code. See [`failure-list/README.md`](failure-list/README.md). |
-| `fixtures/` | — | Shared inputs: `samples/` (csv, md, pdf, docx, pptx, xlsx and image samples), `corpus/` (the fidelity reference corpus and legacy goldens), `pdf-core/` (small engine fixtures) and `office-probes/` (24 squad-made Office probe files from the failure list, with `manifest.json`). |
+| `fixtures/` | — | Shared inputs: `samples/` (csv, md, pdf, docx, pptx, xlsx and image samples), `corpus/` (the fidelity reference corpus and legacy goldens), `pdf-core/` (small engine fixtures) and `office-probes/` (30 squad-made Office probe files from the failure list and, in `images/pictures/`, 64 squad-made GIF, TIFF and reference PNG pictures, with `manifest.json`). |
 
 Each crate's `Cargo.toml` sets `autotests = false` and lists its integration
 tests from this folder as `[[test]]` targets, so `cargo test` in the crate
@@ -72,6 +73,7 @@ node tests/failure-list/run-failure-list.mjs --check
 cd pdf-core && cargo test        # needs pdfium; see pdf-core/README.md
 cd office-core && cargo test
 cd text-core && cargo test
+cd image-core && cargo test
 ```
 
 ## Fidelity harness

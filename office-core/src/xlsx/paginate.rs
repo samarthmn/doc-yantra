@@ -3,8 +3,8 @@
 
 use crate::drawing::chart::Chart;
 use crate::drawing::image::{
-    ImageBudget, decode_required_with_budget, image_resident_bytes, rgba_variant_reservation,
-    validate_crop_units,
+    ImageBudget, decode_core_picture, decode_required_with_budget, image_resident_bytes,
+    rgba_variant_reservation, validate_crop_units,
 };
 use crate::fonts::FontDb;
 use crate::layout::{DocDates, EncodedImage, ImageId};
@@ -809,12 +809,15 @@ fn crop_xlsx_image(
         let reservation = rgba_variant_reservation(width, height, crop_width, crop_height)?;
         let source_resident = image_resident_bytes(&image);
         let cropped = budget.admit_variant(reservation, || {
-            let decoded = image::load_from_memory(bytes).map_err(|error| {
-                OfficeError::unsupported(
-                    UnsupportedCode::ImageDecodeFailure,
-                    format!("image cannot be decoded for cropping: {error}"),
-                )
-            })?;
+            let decoded = match decode_core_picture(bytes) {
+                Some(picture) => picture?,
+                None => image::load_from_memory(bytes).map_err(|error| {
+                    OfficeError::unsupported(
+                        UnsupportedCode::ImageDecodeFailure,
+                        format!("image cannot be decoded for cropping: {error}"),
+                    )
+                })?,
+            };
             let data = decoded
                 .crop_imm(left, top, crop_width, crop_height)
                 .into_rgba8()

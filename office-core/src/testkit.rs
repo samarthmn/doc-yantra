@@ -44,6 +44,145 @@ pub fn zip_package(parts: &[(&str, &[u8])]) -> Vec<u8> {
     buf
 }
 
+/// The same package with its one picture, `…/media/image1.png`, replaced by
+/// `picture` stored as `image1.{extension}` under `content_type`; the
+/// relationships that pointed at the PNG point at the new part (DK-22: the
+/// same file with a GIF or TIFF in place of the PNG).
+pub fn with_picture(
+    package: &[u8],
+    picture: &[u8],
+    extension: &str,
+    content_type: &str,
+) -> Vec<u8> {
+    let source = crate::opc::Package::open(package).expect("open package");
+    let renamed = format!("media/image1.{extension}");
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in source.part_names() {
+        let bytes = source.part(name).expect("listed part");
+        let part = if name.ends_with("media/image1.png") {
+            (name.replace("media/image1.png", &renamed), picture.to_vec())
+        } else if name.ends_with(".rels") {
+            let text = std::str::from_utf8(bytes).expect("UTF-8 relationships");
+            (
+                name.to_string(),
+                text.replace("media/image1.png", &renamed).into_bytes(),
+            )
+        } else if name == "[content_types].xml" {
+            let text = std::str::from_utf8(bytes).expect("UTF-8 content types");
+            let default = format!(
+                r#"<Default Extension="{extension}" ContentType="{content_type}"/></Types>"#
+            );
+            (
+                name.to_string(),
+                text.replace("</Types>", &default).into_bytes(),
+            )
+        } else {
+            (name.to_string(), bytes.to_vec())
+        };
+        parts.push(part);
+    }
+    let parts: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_package(&parts)
+}
+
+/// The same package with the one occurrence of `from` in the text part
+/// `part` replaced by `to`.
+pub fn replace_in_part(package: &[u8], part: &str, from: &str, to: &str) -> Vec<u8> {
+    let source = crate::opc::Package::open(package).expect("open package");
+    let mut parts: Vec<(String, Vec<u8>)> = Vec::new();
+    for name in source.part_names() {
+        let bytes = source.part(name).expect("listed part");
+        if name == part {
+            let text = std::str::from_utf8(bytes).expect("UTF-8 part");
+            assert_eq!(text.matches(from).count(), 1, "{from} in {part}");
+            parts.push((name.to_string(), text.replace(from, to).into_bytes()));
+        } else {
+            parts.push((name.to_string(), bytes.to_vec()));
+        }
+    }
+    let parts: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_package(&parts)
+}
+
+/// A picture a laid-out page draws, for placement tests (DK-22).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedPicture {
+    /// x, y, width and height in points, the offsets of any clips and
+    /// styled groups around the picture added in.
+    pub rect: [f64; 4],
+    /// The transforms around the picture, outermost first.
+    pub transforms: Vec<[f64; 6]>,
+    /// The source crop of a cropped picture.
+    pub crop: Option<[f64; 4]>,
+    /// The decoded image the picture draws.
+    pub image: crate::layout::ImageId,
+}
+
+/// Every picture in `items`, in drawing order, however deeply nested.
+pub fn placed_pictures(items: &[crate::layout::Positioned]) -> Vec<PlacedPicture> {
+    use crate::layout::Item;
+
+    fn walk(
+        item: &Item,
+        origin: (f64, f64),
+        transforms: &mut Vec<[f64; 6]>,
+        out: &mut Vec<PlacedPicture>,
+    ) {
+        match item {
+            Item::Image {
+                w_pt,
+                h_pt,
+                image_id,
+            } => out.push(PlacedPicture {
+                rect: [origin.0, origin.1, *w_pt, *h_pt],
+                transforms: transforms.clone(),
+                crop: None,
+                image: *image_id,
+            }),
+            Item::CroppedImage {
+                w_pt,
+                h_pt,
+                image_id,
+                crop,
+            } => out.push(PlacedPicture {
+                rect: [origin.0, origin.1, *w_pt, *h_pt],
+                transforms: transforms.clone(),
+                crop: Some(*crop),
+                image: *image_id,
+            }),
+            Item::Transform { matrix, item } => {
+                transforms.push(*matrix);
+                walk(item, origin, transforms, out);
+                transforms.pop();
+            }
+            Item::Clip { items, .. } | Item::Styled { items, .. } => {
+                for child in items {
+                    let origin = (origin.0 + child.x_pt, origin.1 + child.y_pt);
+                    walk(&child.item, origin, transforms, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::new();
+    for positioned in items {
+        walk(
+            &positioned.item,
+            (positioned.x_pt, positioned.y_pt),
+            &mut Vec::new(),
+            &mut out,
+        );
+    }
+    out
+}
+
 /// Wraps body-level XML in a complete `word/document.xml` (with a final section).
 pub fn wrap_document(body_inner: &str) -> String {
     format!(

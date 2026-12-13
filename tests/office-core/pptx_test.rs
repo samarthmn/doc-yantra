@@ -2608,3 +2608,182 @@ fn pptx_internal_slide_hyperlink_becomes_goto_page() {
     )));
     assert!(convert(&bytes, OfficeFormat::Pptx, &opts()).is_ok());
 }
+
+// --- DK-22: GIF and TIFF pictures ---------------------------------------------
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+fn office_probe(path: &str) -> Vec<u8> {
+    std::fs::read(format!("../tests/fixtures/office-probes/{path}"))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+/// A picture fixture with the extension and content type it is stored under.
+fn picture_file(name: &str) -> (Vec<u8>, &'static str, &'static str) {
+    let bytes = std::fs::read(format!("{PICTURES}/{name}"))
+        .unwrap_or_else(|error| panic!("read {name}: {error}"));
+    if name.ends_with(".gif") {
+        (bytes, "gif", "image/gif")
+    } else {
+        (bytes, "tiff", "image/tiff")
+    }
+}
+
+fn slide_pictures(
+    bytes: &[u8],
+) -> (
+    Vec<office_core::testkit::PlacedPicture>,
+    Vec<office_core::layout::EncodedImage>,
+) {
+    let doc = PptxDoc::open(bytes, &opts()).expect("open picture deck");
+    let (laid, _) = render_pptx(&doc).expect("render picture deck");
+    (
+        office_core::testkit::placed_pictures(&laid.pages[0].items),
+        laid.images,
+    )
+}
+
+fn image_samples(image: &office_core::layout::EncodedImage) -> (u32, u32, bool, &[u8]) {
+    match image {
+        office_core::layout::EncodedImage::Rgb8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, false, data.as_slice()),
+        office_core::layout::EncodedImage::Rgba8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, true, data.as_slice()),
+        office_core::layout::EncodedImage::Jpeg { .. } => panic!("a decoded picture is not a JPEG"),
+    }
+}
+
+/// Asserts the deck converts with `profile()` agreeing and draws its pictures
+/// exactly where `control` (the same deck with a PNG) draws them.
+fn assert_slide_placed_like(
+    bytes: &[u8],
+    control: &[u8],
+    case: &str,
+) -> (
+    Vec<office_core::testkit::PlacedPicture>,
+    Vec<office_core::layout::EncodedImage>,
+) {
+    let predicted = profile(bytes, OfficeFormat::Pptx).expect("profile");
+    assert!(predicted.supported, "{case}: {:?}", predicted.reasons);
+    convert(bytes, OfficeFormat::Pptx, &opts()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    let (placed, images) = slide_pictures(bytes);
+    let (expected, _) = slide_pictures(control);
+    assert_eq!(placed.len(), 1, "{case}: {placed:?}");
+    assert_eq!(placed, expected, "{case}");
+    (placed, images)
+}
+
+#[test]
+fn gif_and_tiff_convert_as_powerpoint_pictures_fills_and_backgrounds() {
+    for placement in ["pic", "fill", "bg"] {
+        let control = office_probe(&format!("controls/ctl-pptx-{placement}-png.pptx"));
+        let (control_placed, control_images) = slide_pictures(&control);
+        let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+        for name in [
+            "gif.gif",
+            "gif-transparent.gif",
+            "gif-animated.gif",
+            "tif-lzw.tiff",
+            "tif-multipage.tiff",
+            "tiff-jpeg-ycbcr.tiff",
+            "tiff-g4-bilevel.tiff",
+            "tiff-lzw-rgba.tiff",
+        ] {
+            let (bytes, extension, content_type) = picture_file(name);
+            let deck =
+                office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+            let case = format!("{placement} {name}");
+            let (placed, images) = assert_slide_placed_like(&deck, &control, &case);
+            let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+            let expected_size = if name.starts_with("tiff-") {
+                (64, 40)
+            } else {
+                (240, 160)
+            };
+            assert_eq!((width, height), expected_size, "{case}");
+            assert_eq!(
+                alpha,
+                name.contains("transparent") || name.contains("rgba"),
+                "{case}"
+            );
+            if name.starts_with("tif-") {
+                // Lossless TIFFs of the PNG's scene decode to the PNG's pixels.
+                assert_eq!(samples, control_samples, "{case}");
+            }
+        }
+    }
+    for probe in [
+        "images/img-pptx-pic-gif.pptx",
+        "images/img-pptx-pic-tif-lzw.pptx",
+    ] {
+        assert_slide_placed_like(
+            &office_probe(probe),
+            &office_probe("controls/ctl-pptx-pic-png.pptx"),
+            probe,
+        );
+    }
+}
+
+#[test]
+fn cropped_gif_and_tiff_pictures_are_cut_like_png() {
+    let blip = r#"<a:blip r:embed="rId2"/>"#;
+    let crop = r#"<a:blip r:embed="rId2"/><a:srcRect l="25000" t="10000" r="25000" b="10000"/>"#;
+    let control = office_core::testkit::replace_in_part(
+        &office_probe("controls/ctl-pptx-pic-png.pptx"),
+        "ppt/slides/slide1.xml",
+        blip,
+        crop,
+    );
+    let (control_placed, control_images) = slide_pictures(&control);
+    let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+    for name in ["gif.gif", "gif-transparent.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        let (placed, images) = assert_slide_placed_like(&deck, &control, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        assert_eq!((width, height, alpha), (120, 128, true), "{name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, control_samples, "{name}");
+        }
+    }
+}
+
+#[test]
+fn pptx_gif_and_tiff_ole_previews_render() {
+    for name in ["gif.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = ole_preview_pptx(extension, content_type, &bytes);
+        let prof = profile(&deck, OfficeFormat::Pptx).unwrap();
+        assert!(prof.supported, "{name}: {:?}", prof.reasons);
+        let (placed, _) = slide_pictures(&deck);
+        assert_eq!(placed.len(), 1, "{name}: {placed:?}");
+        assert!(
+            convert(&deck, OfficeFormat::Pptx, &opts()).is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pptx_gif_and_tiff_outside_the_list_fail_typed() {
+    let control = office_probe("controls/ctl-pptx-pic-png.pptx");
+    for (name, reason) in [
+        ("tiff-tiled.tiff", "unsupported_image_encoding"),
+        ("tiff-group3.tiff", "unsupported_image_encoding"),
+        ("tiff-over-limit.tiff", "image_dimensions_exceed_limit"),
+        ("gif-truncated.gif", "image_decode_failure"),
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_pptx_image_reason(&deck, reason);
+    }
+    let (gif, ..) = picture_file("gif.gif");
+    let disguised = office_core::testkit::with_picture(&control, &gif, "tiff", "image/tiff");
+    assert_pptx_image_reason(&disguised, "unsupported_image_encoding");
+}

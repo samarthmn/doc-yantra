@@ -2385,7 +2385,9 @@ impl<'a> Collector<'a> {
                         continue;
                     };
                     match pkg.content_type(target) {
-                        Some("image/png" | "image/jpeg" | "image/jpg") => {
+                        Some(
+                            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/tiff",
+                        ) => {
                             self.images += 1;
                             self.check_image(rel_id, None, pkg, rels, profile);
                         }

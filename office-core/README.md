@@ -81,7 +81,8 @@ Other representative envelope misses include:
   as SimSun/MingLiU/Mincho/Batang substitute the Serif sibling, bold CJK runs
   render with synthetic stroke emboldening, and `w:autoSpaceDE`/`DN` East
   Asian auto-spacing is applied — see CONSUMING.md)
-- image crops and unsupported image containers (GIF/EMF/WMF/TIFF)
+- image crops, and picture kinds outside the [picture list](#gif-and-tiff-pictures):
+  EMF, WMF, and the GIF and TIFF kinds refused there (`unsupported_image_encoding`)
 - xlsx: uncached formulas, sheet drawings other than pictures, notes, simple
   shapes and charts, conditional formatting
 - packages past the decompression budgets (entry count, 64 MiB per part,
@@ -223,6 +224,38 @@ out. It draws that saved drawing, in Word and in PowerPoint with one renderer
   text box. A cropped picture fill refuses with `image_crop`, and a style
   reference the theme does not have with `unknown_element`, naming
   `dsp:style`. SmartArt on an Excel sheet refuses with `anchored_drawing`.
+
+## GIF and TIFF pictures
+
+GIF and TIFF pictures convert wherever PNG and JPEG do (DK-22): Word inline
+and floating pictures, PowerPoint pictures, picture fills and slide
+backgrounds, Excel pictures, cropped pictures and OLE previews. They are
+decoded by the shared [`image-core`](../image-core) crate, which `pdf-core`'s
+`images_to_pdf` uses too. PNG and JPEG keep their own code.
+
+- **GIF:** the first frame; transparency is kept as an alpha mask (the
+  picture becomes an RGBA image with a PDF soft mask).
+- **TIFF:** page 1, uncompressed, LZW (with or without the horizontal
+  predictor), Deflate, PackBits, JPEG or CCITT Group 4; black and white, grey
+  (1 to 16 bits, 16-bit samples keep their high byte), palette colour, RGB,
+  RGBA (straight or premultiplied alpha), grey with alpha, CMYK and YCbCr
+  JPEG. CMYK becomes RGB through the plain formula
+  `R = (255 - C) * (255 - K) / 255` (likewise G and B) without colour
+  management, so ICC profiles in the file are not applied.
+- **The bytes decide the type.** A part must hold the kind its content type
+  declares (`image/gif`, `image/tiff`); TIFF bytes labelled PNG, GIF bytes
+  labelled TIFF and the like refuse with `unsupported_image_encoding`.
+- **Fail closed.** Other kinds refuse with `unsupported_image_encoding`, the
+  detail naming the kind: tiled TIFF, floating-point or signed samples,
+  old-style JPEG (compression 6), BigTIFF, CCITT Group 3 and modified Huffman
+  fax, separate colour planes, reversed bit order, and any other compression
+  or colour model. Broken bytes refuse with `image_decode_failure`. The size is
+  read from the header first: a picture over 50,000,000 pixels refuses with
+  `image_dimensions_exceed_limit` before any pixel memory is reserved, and a
+  decode that would need more than the transient image budget refuses with
+  `image_allocation_exceeds_limit`. `profile()` decodes the same way, so its
+  verdict and reason always match `convert()`.
+- The TIFF orientation tag, like a JPEG's EXIF orientation, is not applied.
 
 ## Quick start
 

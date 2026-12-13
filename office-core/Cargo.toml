@@ -40,6 +40,7 @@ unicode-bidi = "0.3"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 text-core = { path = "../text-core" }
+image-core = { path = "../image-core" }
 pdf-writer = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # `benchmark` is an empty upstream feature that exposes the audited integer FDCT.

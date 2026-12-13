@@ -51,6 +51,8 @@ const INPUT_ROOTS = {
     "wasm-worker",
     "text-core/src",
     "text-core/Cargo.toml",
+    "image-core/src",
+    "image-core/Cargo.toml",
   ],
   office: [
     "rust-toolchain.toml",
@@ -91,6 +93,8 @@ const INPUT_ROOTS = {
     "wasm-worker",
     "text-core/src",
     "text-core/Cargo.toml",
+    "image-core/src",
+    "image-core/Cargo.toml",
   ],
   adapter: [
     "LICENSE",

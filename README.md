@@ -7,13 +7,13 @@ This repo is DocKosha's **PDF engine** and its distributable
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `pdf-core/`                          | The Rust engine: merge, split, watermark, metadata, CSV/Markdown/text/image → PDF, and pure-Rust redaction (Zone 1), plus pdfium-backed raster/extract/forms and legacy redaction cross-validation (Zone 2, native-only). See [`pdf-core/README.md`](pdf-core/README.md).                      |
 | `pdf-core/wasm/`                     | The **`@samarthmn/doc-yantra`** npm package (built output committed at `pdf-core/wasm/pkg`; consumers never need Rust). Two modules: main (Node CJS), `./web` (browser ESM); both expose Zone 1, including fail-closed redaction. Office→PDF is provided by the separate Office package below. |
-| `office-core/`                       | The pure-Rust **Office → PDF** engine: DOCX/PPTX/XLSX layout + PDF emission, fail-closed envelope, DocProfile router contract. PowerPoint's 187 preset shapes come from Ecma's ECMA-376 table; column, bar, line, area, pie, doughnut, scatter and column-line combo charts are drawn from their cached values; SmartArt in Word and PowerPoint files is drawn from the drawing Office saves with it; see-through fills, lines and text keep their opacity. No LibreOffice/Chromium/pdfium in the conversion path. See [`office-core/README.md`](office-core/README.md). |
+| `office-core/`                       | The pure-Rust **Office → PDF** engine: DOCX/PPTX/XLSX layout + PDF emission, fail-closed envelope, DocProfile router contract. PowerPoint's 187 preset shapes come from Ecma's ECMA-376 table; column, bar, line, area, pie, doughnut, scatter and column-line combo charts are drawn from their cached values; SmartArt in Word and PowerPoint files is drawn from the drawing Office saves with it; see-through fills, lines and text keep their opacity; GIF and TIFF pictures convert wherever PNG and JPEG do. No LibreOffice/Chromium/pdfium in the conversion path. See [`office-core/README.md`](office-core/README.md). |
 | `office-core/wasm/`                  | The **`@samarthmn/doc-yantra-office`** npm package (Node CJS + browser ESM). `office_profile()` / `office_to_pdf()` / `register_font()`. DocKosha routes all office conversions here; envelope misses fail closed (no LibreOffice anywhere).                                                   |
 | `packages/dockosha-provider/`        | The **`@samarthmn/dockosha-provider-docyantra`** TypeScript adapter. Its committed `dist/` and exact engine pins release in lockstep with both wasm engines.                                                                                                                                   |
 | `packages/doc-yantra-fonts/`         | The optional **`@samarthmn/doc-yantra-fonts`** offline pack. It owns the one canonical copy of all 17 hash-pinned distribution fonts and their licences; neither engine package contains font binaries.                                                                                        |
 | `.github/workflows/publish-wasm.yml` | PR/manual readiness checks: rebuilds and audits the four lockstep packages without publishing.                                                                                                                                                                                                 |
 | `.github/workflows/publish-npm.yml`  | Tag-triggered staging of the four packages on npmjs.com (trusted publishing) and GitHub release creation after immutable version and tarball checks; the owner approves each staged package.                                                                                                  |
-| `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/` and `fidelity/` (Rust integration tests), `failure-list/` (the Office failure list and its `--check`), and `fixtures/` (shared documents, the fidelity corpus and the Office probe files). See [`tests/README.md`](tests/README.md). |
+| `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/`, `image-core/` and `fidelity/` (Rust integration tests), `failure-list/` (the Office failure list and its `--check`), and `fixtures/` (shared documents, the fidelity corpus and the Office probe files). See [`tests/README.md`](tests/README.md). |
 
 The first-party source and wrapper code is licensed under the AGPL-3.0-or-later
 terms in [`LICENSE`](LICENSE). Enterprise licensing is available only through a
@@ -107,7 +107,7 @@ Cargo stores compiled dependencies and build artifacts in `target/` directories.
 From the repository root, remove all DocYantra `target/` directories with:
 
 ```bash
-find pdf-core office-core text-core -type d -name target -prune -exec rm -rf {} +
+find pdf-core office-core text-core image-core -type d -name target -prune -exec rm -rf {} +
 ```
 
 Recreate the active crates' artifacts when needed by rebuilding them:
@@ -116,7 +116,7 @@ Recreate the active crates' artifacts when needed by rebuilding them:
 for manifest in \
   pdf-core/Cargo.toml pdf-core/wasm/Cargo.toml \
   office-core/Cargo.toml office-core/wasm/Cargo.toml \
-  text-core/Cargo.toml; do
+  text-core/Cargo.toml image-core/Cargo.toml; do
   cargo build --manifest-path "$manifest"
 done
 ```

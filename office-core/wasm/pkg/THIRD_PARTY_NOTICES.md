@@ -23,6 +23,13 @@ The following bundled or redistributed materials retain their upstream terms:
   Office engine embeds it. Its source, hashes and Ecma's copyright notice are
   in [ECMA-376 preset shape definitions](#ecma-376-preset-shape-definitions)
   below.
+* The GIF and TIFF picture decoders both engines compile in through the
+  first-party `image-core` crate retain their upstream terms: `gif` (MIT OR
+  Apache-2.0), `tiff` (MIT) with `fax` (MIT) for CCITT Group 4, and their
+  dependencies `half` (MIT OR Apache-2.0), `zerocopy` and `zerocopy-derive`
+  (BSD-2-Clause OR Apache-2.0 OR MIT), `weezl` (MIT OR Apache-2.0) and
+  `quick-error` (MIT OR Apache-2.0). Their license texts are in each package's
+  `THIRD_PARTY_RUST_LICENSES.txt`.
 * Rust and JavaScript dependencies retain their own licenses as declared by
   their upstream packages and lockfiles.
 
