@@ -10,7 +10,9 @@
 //! is left out with a [`CHART_STYLE_OMITTED`] warning (see
 //! [`super::chart_style`]). The axes live in [`super::chart_axis`].
 
-use super::chart_axis::{Axis, CategoryScale, Frame, LabelPos, Plan, Role, Scale, ValueScale};
+use super::chart_axis::{
+    Axis, CategoryScale, Frame, LABEL_SPACING, LabelPos, Plan, Role, Room, Scale, ValueScale,
+};
 use super::chart_style::{
     self as style, AUTO_MARKERS, BASE_TEXT_PT, Entry, Key, MARKER_SIZE, ManualLayout, MarkerLook,
     Notes, PAD, Paragraphs, Pen, Rect, SERIES_LINE_PT, Shape, TITLE_TEXT_PT, TextStyle, Title,
@@ -586,7 +588,7 @@ impl Chart {
         };
         for index in 0..chart.axes.len() {
             if chart.horizontal[index].is_some() {
-                chart.scale(index)?;
+                chart.scale(index, &mut |_, _, _| true)?;
             }
         }
         Ok(chart)
@@ -629,7 +631,7 @@ impl Chart {
                 push(text, style);
             }
         }
-        if let Ok((plans, _)) = self.plans(theme) {
+        if let Ok((plans, plan_of)) = self.plans(theme, None) {
             for plan in plans.iter().filter(|plan| !plan.axis.deleted) {
                 if plan.axis.labels != LabelPos::None {
                     for (_, text) in &plan.labels {
@@ -638,6 +640,21 @@ impl Chart {
                 }
                 for (text, style) in plan.title.iter().flatten().flatten() {
                     push(text, style);
+                }
+            }
+            // A drawn automatic unit can be larger than the plans' (it
+            // depends on the axis length): every unit's labels may be drawn.
+            for (index, plan) in plan_of.iter().enumerate() {
+                let Some(plan) = plan.and_then(|plan| plans.get(plan)) else {
+                    continue;
+                };
+                if plan.axis.deleted || plan.axis.labels == LabelPos::None {
+                    continue;
+                }
+                for scale in self.unit_candidates(index) {
+                    for (_, text) in self.axis_labels(index, &Scale::Value(scale)) {
+                        push(&text, &plan.style);
+                    }
                 }
             }
         }
@@ -762,8 +779,22 @@ impl Chart {
             Some(layout) => (layout.apply(plot_box, width, height), layout.inner),
             None => (plot_box, false),
         };
-        let (plans, plan_of) = self.plans(theme)?;
-        let frame = Frame::layout(plans, outer, inner_target, &ts)?;
+        let (plans, plan_of) = self.plans(theme, None)?;
+        let mut frame = Frame::layout(plans, outer, inner_target, &ts)?;
+        // An automatic major unit depends on its axis's length, which the
+        // layout gives: lay the axes out again with units fitted to the plot
+        // until they settle (at most twice more).
+        for _ in 0..2 {
+            let (plans, _) = self.plans(theme, Some((&ts, frame.rect)))?;
+            if plans
+                .iter()
+                .zip(&frame.plans)
+                .all(|(plan, laid)| plan.scale == laid.scale)
+            {
+                break;
+            }
+            frame = Frame::layout(plans, outer, inner_target, &ts)?;
+        }
         style::boxed(
             &mut out,
             frame.rect,
@@ -893,8 +924,9 @@ impl Chart {
         })
     }
 
-    /// The scale of axis `index`.
-    fn scale(&self, index: usize) -> Result<Scale> {
+    /// The scale of axis `index`; an automatic major unit is the smallest
+    /// whose labels `room` accepts (see `ValueScale::new`).
+    fn scale(&self, index: usize, room: Room) -> Result<Scale> {
         let axis = &self.axes[index];
         match axis.role {
             Role::Category => {
@@ -949,7 +981,9 @@ impl Chart {
                 if !low.is_finite() || !high.is_finite() {
                     (low, high) = (0.0, 0.0);
                 }
-                Ok(Scale::Value(ValueScale::new(axis, low, high, percent)?))
+                Ok(Scale::Value(ValueScale::new(
+                    axis, low, high, percent, room,
+                )?))
             }
         }
     }
@@ -1014,8 +1048,69 @@ impl Chart {
         }
     }
 
-    /// The axes ready for layout, and each axis's plan index.
-    fn plans(&self, theme: &Theme) -> Result<(Vec<Plan>, Vec<Option<usize>>)> {
+    /// Whether value axis `index`'s labels on the scale from `min` to `max`
+    /// in steps of `unit` sit at least `LABEL_SPACING` times their extent
+    /// along an axis `length` long apart.
+    fn labels_have_room(
+        &self,
+        index: usize,
+        (min, max, unit): (f64, f64, f64),
+        length: f64,
+        horizontal: bool,
+        ts: &Typesetter,
+        style: &TextStyle,
+    ) -> Result<bool> {
+        let scale = ValueScale {
+            min,
+            max,
+            major: unit,
+            minor: unit / 5.0,
+            reversed: false,
+        };
+        let rotation = self.axes[index].rotation.unwrap_or(0.0);
+        let mut extent = 0.0_f64;
+        for (_, text) in self.axis_labels(index, &Scale::Value(scale)) {
+            let mut block = ts.plain(&text, style)?;
+            block.rotation = rotation;
+            let (w, h) = block.extent();
+            extent = extent.max(if horizontal { w } else { h });
+        }
+        Ok(length / ((max - min) / unit) >= LABEL_SPACING * extent)
+    }
+
+    /// Every scale value axis `index` may be drawn with: one per automatic
+    /// major unit an axis length could pick, or none when the file sets the
+    /// unit.
+    fn unit_candidates(&self, index: usize) -> Vec<ValueScale> {
+        if self.axes[index].role != Role::Value || self.axes[index].major.is_some() {
+            return Vec::new();
+        }
+        let mut candidates = Vec::new();
+        let mut room = |min: f64, max: f64, unit: f64| {
+            candidates.push(ValueScale {
+                min,
+                max,
+                major: unit,
+                minor: unit / 5.0,
+                reversed: false,
+            });
+            false
+        };
+        if let Ok(Scale::Value(last)) = self.scale(index, &mut room) {
+            candidates.push(last);
+        }
+        candidates
+    }
+
+    /// The axes ready for layout, and each axis's plan index. With `fit`
+    /// (the typesetter and the plot box of a first layout), an automatic
+    /// major unit leaves its labels room along the axis: they sit at least
+    /// `LABEL_SPACING` times their extent along it apart.
+    fn plans(
+        &self,
+        theme: &Theme,
+        fit: Option<(&Typesetter, Rect)>,
+    ) -> Result<(Vec<Plan>, Vec<Option<usize>>)> {
         let mut plan_of = vec![None; self.axes.len()];
         let mut order = Vec::new();
         for (index, horizontal) in self.horizontal.iter().enumerate() {
@@ -1034,13 +1129,38 @@ impl Chart {
                 .filter(|other| *other != index && plan_of[*other].is_some())
                 .or_else(|| self.partner(index))
                 .and_then(|other| plan_of[other]);
-            let scale = self.scale(index)?;
+            let style = style::text_style(theme, &axis.props.over(&self.text), BASE_TEXT_PT, false);
+            let scale = match fit {
+                Some((ts, plot)) if axis.role == Role::Value && axis.major.is_none() => {
+                    let length = if horizontal { plot.w } else { plot.h };
+                    let mut failed = None;
+                    let scale = self.scale(index, &mut |min, max, unit| {
+                        self.labels_have_room(
+                            index,
+                            (min, max, unit),
+                            length,
+                            horizontal,
+                            ts,
+                            &style,
+                        )
+                        .unwrap_or_else(|error| {
+                            failed.get_or_insert(error);
+                            true
+                        })
+                    })?;
+                    if let Some(error) = failed {
+                        return Err(error);
+                    }
+                    scale
+                }
+                _ => self.scale(index, &mut |_, _, _| true)?,
+            };
             let labels = self.axis_labels(index, &scale);
             plans.push(Plan {
                 horizontal,
                 labels,
                 scale,
-                style: style::text_style(theme, &axis.props.over(&self.text), BASE_TEXT_PT, false),
+                style,
                 title: axis.title.as_ref().map(|title| {
                     title.paragraphs(theme, &self.text, BASE_TEXT_PT, true, "Axis Title")
                 }),

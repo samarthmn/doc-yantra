@@ -1377,25 +1377,31 @@ fn automatic_scale_rounds_negative_columns_out_to_whole_units() {
 #[test]
 fn automatic_scale_starts_positive_data_at_zero() {
     // 9..18: 9 is under 5/6 of 18, so the axis starts at zero; 18 + 9/20
-    // rounds up to 20 in twos. Stacks reach 31: 31 + 31/20 rounds up to 35.
+    // rounds up to 20. On this 432 x 252 pt chart the plot is about 160 pt
+    // tall, so the columns and the line step by 5, as Office's Word and
+    // Excel exports draw this data (R32: twos would sit under 18 pt apart);
+    // the bars' value axis runs across the chart, where twos leave the
+    // labels room. Stacks reach 31: 31 + 31/20 rounds up to 35, in fives.
     assert_value_labels(&[
-        ("positive columns", Spec::new("col"), ladder(0.0, 2.0, 11)),
+        ("positive columns", Spec::new("col"), ladder(0.0, 5.0, 5)),
         ("positive bars", Spec::new("bar"), ladder(0.0, 2.0, 11)),
-        ("positive line", Spec::new("line"), ladder(0.0, 2.0, 11)),
+        ("positive line", Spec::new("line"), ladder(0.0, 5.0, 5)),
         (
             "stacked columns",
             Spec::new("col-stacked"),
             ladder(0.0, 5.0, 8),
         ),
     ]);
+    // A 100% axis: tenths would sit under 18 pt apart, so it steps by 20%.
     for format in FORMATS {
         let bytes = chart_package(format, &Spec::new("col-percent").xml());
         converts(format, &bytes, "100% columns");
         let words = words_of(&chart_scene(format, &bytes));
-        for step in 0..=10 {
-            word(&words, &format!("{}%", step * 10), "100% axis");
+        for step in 0..=5 {
+            word(&words, &format!("{}%", step * 20), "100% axis");
         }
-        assert_eq!(count(&words, "25%"), 0, "{format:?}: steps of 10%");
+        assert_eq!(count(&words, "10%"), 0, "{format:?}: steps of 20%");
+        assert_eq!(count(&words, "25%"), 0, "{format:?}: steps of 20%");
     }
 }
 
@@ -1538,9 +1544,11 @@ fn column_and_line_combos_convert_on_one_or_two_value_axes() {
                 .any(|pen| pen.color == ACCENT2 && (pen.width - 2.25).abs() < 1e-9),
             "{format:?}: the line is drawn"
         );
+        // 0..20 in fives on a 432 x 252 pt chart, as Office's Word and Excel
+        // exports draw this data (R32; twos would be under 18 pt apart).
         assert_eq!(
             numbers(&words_of(&scene), |_| true),
-            ladder(0.0, 2.0, 11),
+            ladder(0.0, 5.0, 5),
             "{format:?}: one value axis"
         );
 
@@ -1552,10 +1560,11 @@ fn column_and_line_combos_convert_on_one_or_two_value_axes() {
         let q4 = word(&words, "Q4", "secondary").x;
         assert_eq!(
             numbers(&words, |word| word.x < q1),
-            ladder(0.0, 2.0, 11),
+            ladder(0.0, 5.0, 5),
             "{format:?}: primary axis"
         );
-        // South alone runs 9..14: 14 + 5/20 rounds up to 16.
+        // South alone runs 9..14: 14 + 5/20 rounds up to 16, in twos (eight
+        // intervals leave the labels room).
         assert_eq!(
             numbers(&words, |word| word.x > q4),
             ladder(0.0, 2.0, 9),
@@ -1686,4 +1695,52 @@ fn chart_typefaces_join_the_font_requests() {
             "{format:?}: chart text asks for the theme's body font: {requests:?}"
         );
     }
+}
+
+/// The value-axis labels of an Office reference file's one chart: the
+/// numbers drawn at the chart's 11.97 pt label size.
+fn office_value_labels(format: OfficeFormat, path: &str) -> Vec<f64> {
+    let bytes = std::fs::read(path).unwrap_or_else(|error| panic!("{path}: {error}"));
+    converts(format, &bytes, path);
+    let words = words_of(&scene(&first_page(format, &bytes)));
+    numbers(&words, |word| (word.size - TEXT_PT).abs() < 0.005)
+}
+
+#[test]
+fn automatic_major_unit_follows_the_axis_length() {
+    // Ruling R32. The same clustered column chart (values up to 18, 11.97 pt
+    // labels) in Office's own files: Word (a 432 x 252 pt chart, its plot
+    // about 153 pt tall) and Excel (plot about 148 pt) step by 5; PowerPoint
+    // (a 720 x 420 pt chart, plot about 321 pt) steps by 2.
+    let corpus = "../tests/fixtures/corpus";
+    for (format, path, expected) in [
+        (
+            OfficeFormat::Docx,
+            "docx/chart-docx-office-col/source.docx",
+            ladder(0.0, 5.0, 5),
+        ),
+        (
+            OfficeFormat::Xlsx,
+            "xlsx/chart-xlsx-office-col/source.xlsx",
+            ladder(0.0, 5.0, 5),
+        ),
+        (
+            OfficeFormat::Pptx,
+            "pptx/chart-pptx-office-col/source.pptx",
+            ladder(0.0, 2.0, 11),
+        ),
+    ] {
+        assert_eq!(
+            office_value_labels(format, &format!("{corpus}/{path}")),
+            expected,
+            "{path}: value-axis labels"
+        );
+    }
+    // The file's major unit wins, even where its labels sit closer together
+    // than an automatic unit's would.
+    let unit = Spec {
+        val_extra: r#"<c:majorUnit val="2"/>"#.into(),
+        ..Spec::new("col")
+    };
+    assert_value_labels(&[("explicit major unit", unit, ladder(0.0, 2.0, 11))]);
 }

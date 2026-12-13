@@ -3,7 +3,8 @@
 //!
 //! Automatic value scales follow Office's rule (see `ValueScale::new`): round
 //! ends and a round major unit, from zero unless the data sit in a narrow
-//! band. The file's minimum, maximum and major unit win.
+//! band, with fewer intervals on a shorter axis (`LABEL_SPACING`). The file's
+//! minimum, maximum and major unit win.
 
 use super::chart_style::{
     Block, Notes, Paragraphs, Pen, Rect, Shape, TextStyle, Title, Typesetter, child, flag, num,
@@ -29,6 +30,21 @@ const TITLE_GAP: f64 = 4.0;
 const MAX_INTERVALS: f64 = 1000.0;
 /// The most intervals an automatic major unit gives.
 const AUTO_INTERVALS: f64 = 10.0;
+/// How far apart an automatic major unit's labels must sit along their axis:
+/// at least this many times the labels' extent along it (their height on a
+/// vertical axis, their width on a horizontal one). Fitted to Office (visual
+/// check ruling R32, which replaces "ten intervals at every size"): the same
+/// clustered column chart, values up to 18 with 11.97 pt labels, steps by 5
+/// in Office's Word export (a 432 x 252 pt chart whose plot is about 153 pt
+/// tall) and Excel export (plot about 148 pt), and by 2 in its PowerPoint
+/// export (a 720 x 420 pt chart, plot about 321 pt). Two-point steps are
+/// 15.3 pt apart on the Word plot and 32.1 pt on the PowerPoint one; the
+/// 14.4 pt label line needs 18 pt.
+pub(crate) const LABEL_SPACING: f64 = 1.25;
+
+/// Whether an automatic major unit leaves its labels room along the axis;
+/// called with the candidate scale's minimum, maximum and major unit.
+pub(crate) type Room<'a> = &'a mut dyn FnMut(f64, f64, f64) -> bool;
 
 /// What an axis measures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,7 +283,7 @@ impl Axis {
 }
 
 /// A value axis scale.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ValueScale {
     /// The lowest value.
     pub(crate) min: f64,
@@ -355,8 +371,9 @@ fn automatic_ends(low: f64, high: f64, percent: bool) -> (End, End) {
 
 /// The automatic major unit: the smallest 1, 2 or 5 × 10ⁿ that spans `min`
 /// to `max` in at most `AUTO_INTERVALS` intervals once they are rounded out
-/// to it.
-fn round_unit(min: End, max: End) -> f64 {
+/// to it, and whose labels `room` accepts (a single interval is always
+/// accepted: no unit gives fewer).
+fn round_unit(min: End, max: End, room: Room) -> f64 {
     let span = max.value() - min.value();
     if !span.is_finite() || span <= 0.0 {
         return 1.0;
@@ -366,7 +383,11 @@ fn round_unit(min: End, max: End) -> f64 {
     for exponent in first..first + 8 {
         for step in [1.0, 2.0, 5.0] {
             let unit = decimal(step, exponent);
-            if (max.high(unit) - min.low(unit)) / unit <= AUTO_INTERVALS + 1e-9 {
+            let (low, high) = (min.low(unit), max.high(unit));
+            let intervals = (high - low) / unit;
+            if intervals <= AUTO_INTERVALS + 1e-9
+                && (intervals <= 1.0 + 1e-9 || room(low, high, unit))
+            {
                 return unit;
             }
         }
@@ -409,13 +430,18 @@ impl ValueScale {
     /// exception is not what Excel does). A fixed `c:min` or `c:max` stands
     /// in for `Ymin` or `Ymax`. Office does not document the automatic major
     /// unit; it is the smallest 1, 2 or 5 × 10ⁿ giving at most ten intervals
-    /// (`round_unit`), which gives Office's own default charts their axes.
-    pub(crate) fn new(axis: &Axis, low: f64, high: f64, percent: bool) -> Result<Self> {
+    /// whose labels `room` accepts (`round_unit`; the chart accepts a unit
+    /// whose labels sit at least `LABEL_SPACING` times their extent apart),
+    /// which gives Office's own default charts their axes.
+    pub(crate) fn new(axis: &Axis, low: f64, high: f64, percent: bool, room: Room) -> Result<Self> {
         let (auto_min, auto_max) =
             automatic_ends(axis.min.unwrap_or(low), axis.max.unwrap_or(high), percent);
         let min_end = axis.min.map_or(auto_min, End::Fixed);
         let max_end = axis.max.map_or(auto_max, End::Fixed);
-        let mut major = axis.major.unwrap_or_else(|| round_unit(min_end, max_end));
+        let mut major = match axis.major {
+            Some(major) => major,
+            None => round_unit(min_end, max_end, &mut *room),
+        };
         let (mut min, mut max) = (min_end.low(major), max_end.high(major));
         if max <= min {
             let unit = axis.major.unwrap_or_else(|| min.abs().max(1.0));
@@ -425,7 +451,7 @@ impl ValueScale {
                 max = min + unit;
             }
             if axis.major.is_none() {
-                major = round_unit(End::Fixed(min), End::Fixed(max));
+                major = round_unit(End::Fixed(min), End::Fixed(max), room);
             }
         }
         if !min.is_finite() || !max.is_finite() {
@@ -499,7 +525,7 @@ impl ValueScale {
 }
 
 /// A category axis scale.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CategoryScale {
     /// The number of categories.
     pub(crate) count: usize,
@@ -573,7 +599,7 @@ impl CategoryScale {
 }
 
 /// A scale of either kind.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Scale {
     /// A value axis.
     Value(ValueScale),
