@@ -124,8 +124,11 @@ Each case has one status:
 - `ssim` is the score that the pass mark and the baseline use: the frozen
   legacy SSIM, the lowest over the pages. `baseline_ssim` is the score recorded
   in the manifest, measured with the engine version in `baseline_engine`, and
-  `delta` is `ssim − baseline_ssim`. The weighted SSIM, the heatmaps and the
-  geometry figures are diagnostics.
+  `delta` is `ssim − baseline_ssim`. Baselines marked `0.0.28` were measured
+  with the Sprint 2 build, which still carries that version number before its
+  release, not with the `0.0.28` on npmjs.com; re-record them under the next
+  version when it is cut. The weighted SSIM, the heatmaps and the geometry
+  figures are diagnostics.
 - `core` cases are must-pass and `extended` cases are tracked (`experimental`
   cases are only reported). The summary says how many must-pass cases do not
   pass and how many tracked cases pass.
