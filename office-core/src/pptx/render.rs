@@ -81,7 +81,7 @@ fn render_pptx_with_page_budget(
                         elem,
                         &rs.master_rels,
                         offset,
-                        true,
+                        Placement::Slide,
                         &mut page,
                         &mut warnings,
                     )?;
@@ -96,7 +96,7 @@ fn render_pptx_with_page_budget(
                     elem,
                     &rs.layout_rels,
                     offset,
-                    true,
+                    Placement::Slide,
                     &mut page,
                     &mut warnings,
                 )?;
@@ -109,7 +109,7 @@ fn render_pptx_with_page_budget(
                 elem,
                 &rs.rels,
                 offset,
-                true,
+                Placement::Slide,
                 &mut page,
                 &mut warnings,
             )?;
@@ -128,13 +128,30 @@ fn render_pptx_with_page_budget(
     Ok((laid, warnings))
 }
 
+/// Where [`render_elem`] draws an element.
+#[derive(Clone, Copy)]
+enum Placement {
+    /// On the slide, its layout or its master: picture frames snap as
+    /// PowerPoint for the web draws them.
+    Slide,
+    /// Inside a group; `mirrored` says whether the enclosing groups' flips
+    /// together mirror what they draw.
+    Group { mirrored: bool },
+}
+
+impl Placement {
+    fn mirrored(self) -> bool {
+        matches!(self, Placement::Group { mirrored: true })
+    }
+}
+
 fn render_elem(
     doc: &PptxDoc,
     rs: &ResolvedSlide,
     elem: &ShapeElem,
     rels: &HashMap<String, String>,
     offset: (f64, f64),
-    quantize_picture_frame: bool,
+    placement: Placement,
     page: &mut Page,
     warnings: &mut Vec<Warning>,
 ) -> Result<()> {
@@ -229,13 +246,14 @@ fn render_elem(
                 x + outline.text_rect.x_pt + outline.text_rect.w_pt / 2.0,
                 y + outline.text_rect.y_pt + outline.text_rect.h_pt / 2.0,
             );
-            transform_new_items(page, text_start, text_matrix(matrix, xfrm, text_centre));
+            let mirrored = placement.mirrored() != mirrors(xfrm);
+            transform_new_items(page, text_start, text_matrix(matrix, mirrored, text_centre));
             transform_items(page, item_start..text_start, matrix);
         }
         ShapeElem::Picture { props, drawing } => {
             let props = apply_shape_style(props, &rs.theme);
             let authored_xfrm = props.xfrm.unwrap_or_default();
-            let xfrm = if quantize_picture_frame {
+            let xfrm = if matches!(placement, Placement::Slide) {
                 powerpoint_web_picture_frame(authored_xfrm)
             } else {
                 authored_xfrm
@@ -428,8 +446,11 @@ fn render_elem(
             children,
         } => {
             let item_start = page.items.len();
+            let inside = Placement::Group {
+                mirrored: placement.mirrored() != xfrm.is_some_and(mirrors),
+            };
             for child in children {
-                render_elem(doc, rs, child, rels, (0.0, 0.0), false, page, warnings)?;
+                render_elem(doc, rs, child, rels, (0.0, 0.0), inside, page, warnings)?;
             }
             transform_new_items(page, item_start, group_matrix(*xfrm, *child_space, offset));
         }
@@ -1152,18 +1173,27 @@ fn transform_items(page: &mut Page, items: std::ops::Range<usize>, matrix: [f64;
 }
 
 /// Where a shape's text is drawn: its box moves with the shape (`shape`,
-/// the shape's matrix), but the letters are never mirrored. A horizontal
-/// flip only moves the box; a vertical flip also turns the text upside down
-/// (a half turn about the text box's centre `centre`); both flips together
-/// are already a half turn of the whole shape. This is what PowerPoint and
-/// LibreOffice draw: LibreOffice writes `flipV` text with a half-turn text
-/// matrix (`-1 0 0 -1`) and `flipH` text upright in the mirrored box.
-fn text_matrix(shape: [f64; 6], xfrm: Xfrm, centre: (f64, f64)) -> [f64; 6] {
-    if xfrm.flip_h != xfrm.flip_v {
+/// the shape's matrix), but the letters are never mirrored. The whole
+/// transform decides: when the shape's flips and those of the groups around
+/// it together mirror (`mirrored`, an odd number of flips), the text is
+/// mirrored back about its box's centre `centre`, so a horizontal mirror
+/// only moves the box and a vertical one also turns the text upside down (a
+/// half turn). Flips that cancel, or make a half turn, apply to the text as
+/// they are. This is what PowerPoint and LibreOffice draw: LibreOffice
+/// writes `flipV` text with a half-turn text matrix (`-1 0 0 -1`) and
+/// `flipH` text upright in the mirrored box.
+pub(crate) fn text_matrix(shape: [f64; 6], mirrored: bool, centre: (f64, f64)) -> [f64; 6] {
+    if mirrored {
         compose(shape, around_center(centre.0, centre.1, 0.0, true, false))
     } else {
         shape
     }
+}
+
+/// Whether `xfrm`'s flips mirror what it draws: one flip mirrors, and two
+/// make a half turn.
+pub(crate) fn mirrors(xfrm: Xfrm) -> bool {
+    xfrm.flip_h != xfrm.flip_v
 }
 
 fn shape_matrix(x: f64, y: f64, xfrm: Xfrm) -> [f64; 6] {

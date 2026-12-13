@@ -21,7 +21,8 @@ use crate::oxml::theme::Theme;
 use crate::pptx::assemble::{Category, TextDefaults};
 use crate::pptx::geometry::{TextBox, evaluate_shape, shaded_picture_fill};
 use crate::pptx::render::{
-    PaintSource, around_center, compose, group_matrix, is_identity, render_shape_paint,
+    PaintSource, around_center, compose, group_matrix, is_identity, mirrors, render_shape_paint,
+    text_matrix,
 };
 use crate::pptx::style::{apply_font_ref, apply_shape_style, effect_warnings};
 use crate::pptx::textbody::layout_textbody;
@@ -33,6 +34,14 @@ const DATA_CONTENT_TYPE: &str =
     "application/vnd.openxmlformats-officedocument.drawingml.diagramData+xml";
 const DRAWING_CONTENT_TYPE: &str = "application/vnd.ms-office.drawingml.diagramDrawing+xml";
 const IDENTITY: [f64; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// Where the groups around a saved shape put what it draws: their composed
+/// matrix (frame coordinates), and whether their flips together mirror it.
+#[derive(Clone, Copy)]
+struct Placed {
+    matrix: [f64; 6],
+    mirrored: bool,
+}
 
 /// A SmartArt saved drawing: its shapes and the drawing part's
 /// relationships.
@@ -197,7 +206,11 @@ impl DiagramFallback {
             ..Xfrm::default()
         };
         let mut out = Vec::new();
-        self.render_elems(host, &self.elems, IDENTITY, frame, &mut out, warnings)?;
+        let placed = Placed {
+            matrix: IDENTITY,
+            mirrored: false,
+        };
+        self.render_elems(host, &self.elems, placed, frame, &mut out, warnings)?;
         Ok(out)
     }
 
@@ -205,7 +218,7 @@ impl DiagramFallback {
         &self,
         host: &dyn DiagramHost,
         elems: &[DiagramElem],
-        matrix: [f64; 6],
+        placed: Placed,
         frame: Xfrm,
         out: &mut Vec<Positioned>,
         warnings: &mut Vec<Warning>,
@@ -218,14 +231,11 @@ impl DiagramFallback {
                     children,
                 } => {
                     let group = group_matrix(*xfrm, *child_space, (0.0, 0.0));
-                    self.render_elems(
-                        host,
-                        children,
-                        compose(matrix, group),
-                        frame,
-                        out,
-                        warnings,
-                    )?;
+                    let inside = Placed {
+                        matrix: compose(placed.matrix, group),
+                        mirrored: placed.mirrored != xfrm.is_some_and(mirrors),
+                    };
+                    self.render_elems(host, children, inside, frame, out, warnings)?;
                 }
                 DiagramElem::Shape {
                     props,
@@ -236,7 +246,7 @@ impl DiagramFallback {
                     props,
                     text.as_ref(),
                     *text_xfrm,
-                    matrix,
+                    placed,
                     frame,
                     out,
                     warnings,
@@ -256,7 +266,7 @@ impl DiagramFallback {
         props: &ShapeProps,
         text: Option<&TextBody>,
         text_xfrm: Option<Xfrm>,
-        matrix: [f64; 6],
+        placed: Placed,
         frame: Xfrm,
         out: &mut Vec<Positioned>,
         warnings: &mut Vec<Warning>,
@@ -301,7 +311,7 @@ impl DiagramFallback {
 
         // The shape, painted in its box and turned with its rotation and flips.
         let shape_matrix = compose(
-            matrix,
+            placed.matrix,
             around_center(
                 xfrm.x_pt + xfrm.w_pt / 2.0,
                 xfrm.y_pt + xfrm.h_pt / 2.0,
@@ -352,8 +362,10 @@ impl DiagramFallback {
         );
         // The saved text box is placed in the drawing, not in the shape: it
         // turns by its own rotation only. Without one, the text sits in the
-        // geometry's text rectangle and turns with the shape.
-        let (area, text_matrix) = match text_xfrm {
+        // geometry's text rectangle and turns with the shape. Either way the
+        // letters are never mirrored: when the flips around them mirror, the
+        // text is mirrored back about its box's centre, as on a slide.
+        let (area, text_transform) = match text_xfrm {
             Some(text_box) => {
                 if text_box.flip_h || text_box.flip_v {
                     return Err(OfficeError::unsupported(
@@ -361,6 +373,14 @@ impl DiagramFallback {
                         "SmartArt text box is flipped (dsp:txXfrm@flipH/@flipV)",
                     ));
                 }
+                let centre = (
+                    text_box.x_pt + text_box.w_pt / 2.0,
+                    text_box.y_pt + text_box.h_pt / 2.0,
+                );
+                let turned = compose(
+                    placed.matrix,
+                    around_center(centre.0, centre.1, text_box.rot_deg, false, false),
+                );
                 (
                     TextBox {
                         x_pt: text_box.x_pt,
@@ -368,30 +388,23 @@ impl DiagramFallback {
                         w_pt: text_box.w_pt,
                         h_pt: text_box.h_pt,
                     },
-                    compose(
-                        matrix,
-                        around_center(
-                            text_box.x_pt + text_box.w_pt / 2.0,
-                            text_box.y_pt + text_box.h_pt / 2.0,
-                            text_box.rot_deg,
-                            false,
-                            false,
-                        ),
-                    ),
+                    text_matrix(turned, placed.mirrored, centre),
                 )
             }
-            None => (
-                TextBox {
+            None => {
+                let area = TextBox {
                     x_pt: xfrm.x_pt + outline.text_rect.x_pt,
                     y_pt: xfrm.y_pt + outline.text_rect.y_pt,
                     ..outline.text_rect
-                },
-                shape_matrix,
-            ),
+                };
+                let centre = (area.x_pt + area.w_pt / 2.0, area.y_pt + area.h_pt / 2.0);
+                let mirrored = placed.mirrored != mirrors(xfrm);
+                (area, text_matrix(shape_matrix, mirrored, centre))
+            }
         };
         let mut lines = Vec::new();
         place_text(host, &self.rels, &body, area, warnings, &mut lines)?;
-        place(out, lines, text_matrix);
+        place(out, lines, text_transform);
         Ok(())
     }
 }

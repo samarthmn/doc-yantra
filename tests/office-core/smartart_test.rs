@@ -1762,3 +1762,243 @@ fn overflowing_text_keeps_its_anchor() {
         );
     }
 }
+
+/// The text rectangle of a `name` preset `w` × `h` pt, relative to its box.
+fn preset_text_rect(name: &str, w: f64, h: f64) -> (f64, f64, f64, f64) {
+    let props = office_core::oxml::pml::ShapeProps {
+        preset: Some(office_core::oxml::pml::PresetGeometry {
+            name: name.to_string(),
+            adjustments: Vec::new(),
+        }),
+        ..office_core::oxml::pml::ShapeProps::default()
+    };
+    let xfrm = office_core::oxml::pml::Xfrm {
+        w_pt: w,
+        h_pt: h,
+        present: true,
+        ..office_core::oxml::pml::Xfrm::default()
+    };
+    let rect = office_core::pptx::geometry::evaluate_shape(&props, xfrm)
+        .expect("preset evaluates")
+        .text_rect;
+    (rect.x_pt, rect.y_pt, rect.w_pt, rect.h_pt)
+}
+
+/// `children` in a saved-drawing group flipped by `flip` whose box and child
+/// space are both `rect`.
+fn flipped_dsp_group(flip: &str, (x, y, cx, cy): Emu4, children: &str) -> String {
+    format!(
+        r#"<dsp:grpSp><dsp:nvGrpSpPr><dsp:cNvPr id="0" name=""/><dsp:cNvGrpSpPr/></dsp:nvGrpSpPr><dsp:grpSpPr><a:xfrm {flip}><a:off x="{x}" y="{y}"/><a:ext cx="{cx}" cy="{cy}"/><a:chOff x="{x}" y="{y}"/><a:chExt cx="{cx}" cy="{cy}"/></a:xfrm></dsp:grpSpPr>{children}</dsp:grpSp>"#
+    )
+}
+
+/// Asserts, in Word and PowerPoint, that the text "Flipped" in `drawing` is
+/// drawn with the linear part `turn` and that its transform takes `from`
+/// (page points) to `to`.
+fn check_flipped_text(
+    label: &str,
+    drawing: &str,
+    turn: [f64; 4],
+    from: (f64, f64),
+    to: (f64, f64),
+) {
+    for format in FORMATS {
+        let bytes = smartart_package(format, drawing, SmartArtLink::Host);
+        converts(format, &bytes, &format!("{format:?} {label}"));
+        let scene = render_scene(format, &bytes);
+        let runs: Vec<&TextRec> = scene
+            .texts
+            .iter()
+            .filter(|run| run.text.contains("Flipped"))
+            .collect();
+        assert!(!runs.is_empty(), "{format:?} {label}: the text is drawn");
+        for run in runs {
+            let [a, b, c, d, _, _] = run.transform.0;
+            assert_eq!(
+                [a, b, c, d].map(|value| value.round()),
+                turn,
+                "{format:?} {label}: the text is not mirrored"
+            );
+            let moved = run.transform.apply(from);
+            assert!(
+                near(moved.0, to.0, 1e-6) && near(moved.1, to.1, 1e-6),
+                "{format:?} {label}: the text box lands at {moved:?}, not {to:?}"
+            );
+        }
+    }
+}
+
+const UPRIGHT: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+const HALF_TURN: [f64; 4] = [-1.0, 0.0, 0.0, -1.0];
+/// A 200 x 100 pt box 72 pt into the frame: centre (244, 194) on the page.
+const FLIP_BOX: Emu4 = (914_400, 914_400, 2_540_000, 1_270_000);
+const FLIP_CENTRE: (f64, f64) = (244.0, 194.0);
+
+/// A right triangle over [`FLIP_BOX`] saying "Flipped", flipped by `flip`,
+/// with the text box `text_box` or, without one, the geometry's text
+/// rectangle.
+fn flipped_triangle(flip: &str, text_box: Option<Emu4>) -> String {
+    let mut shape = node(
+        preset("rtTriangle", ""),
+        FLIP_BOX,
+        0,
+        vec![text("Flipped", 1800)],
+        FLIP_BOX,
+    );
+    shape.text_box = text_box;
+    shape
+        .xml(0)
+        .replace("<a:xfrm>", &format!("<a:xfrm {flip}>"))
+}
+
+/// Where a text box or text rectangle's centre goes when the box flips
+/// about [`FLIP_CENTRE`].
+fn mirrored_about_centre((x, y): (f64, f64), flip_h: bool, flip_v: bool) -> (f64, f64) {
+    (
+        if flip_h { 2.0 * FLIP_CENTRE.0 - x } else { x },
+        if flip_v { 2.0 * FLIP_CENTRE.1 - y } else { y },
+    )
+}
+
+#[test]
+fn flipped_shapes_without_a_text_box_never_mirror_their_text() {
+    // With no saved text box the text sits in the geometry's text rectangle
+    // and moves with the shape, as on a slide, but the letters are never
+    // mirrored: a horizontal flip only moves them, a vertical flip turns
+    // them upside down, and both flips are a half turn of the whole shape.
+    let (x, y, w, h) = preset_text_rect("rtTriangle", 200.0, 100.0);
+    let centre = (ORIGIN.0 + 72.0 + x + w / 2.0, ORIGIN.1 + 72.0 + y + h / 2.0);
+    for (flip, turn, flip_h, flip_v) in [
+        (r#"flipH="1""#, UPRIGHT, true, false),
+        (r#"flipV="1""#, HALF_TURN, false, true),
+        (r#"flipH="1" flipV="1""#, HALF_TURN, true, true),
+    ] {
+        check_flipped_text(
+            flip,
+            &smartart_drawing(&flipped_triangle(flip, None)),
+            turn,
+            centre,
+            mirrored_about_centre(centre, flip_h, flip_v),
+        );
+    }
+}
+
+#[test]
+fn text_in_flipped_smartart_groups_is_never_mirrored() {
+    // Groups over FLIP_BOX. The whole transform decides, as on a slide: when
+    // the flips of the groups, and of a shape without a text box, together
+    // mirror, the text is mirrored back about its box's centre; flips that
+    // cancel or make a half turn apply to the text as they are. A saved text
+    // box is placed in the drawing, so its shape's own flips never move it.
+    let (flip_h, flip_v, both) = (r#"flipH="1""#, r#"flipV="1""#, r#"flipH="1" flipV="1""#);
+    // The saved text box: the box's top-left quarter, centre (194, 169).
+    let quarter = (914_400, 914_400, 1_270_000, 635_000);
+    let box_centre = (194.0, 169.0);
+    let (x, y, w, h) = preset_text_rect("rtTriangle", 200.0, 100.0);
+    let rect_centre = (ORIGIN.0 + 72.0 + x + w / 2.0, ORIGIN.1 + 72.0 + y + h / 2.0);
+    let cases = [
+        // label, group flip, shape flip, text box, turn, mirrored (h, v)
+        (
+            "flipH group, text box",
+            flip_h,
+            "",
+            Some(quarter),
+            UPRIGHT,
+            (true, false),
+        ),
+        (
+            "flipV group, text box",
+            flip_v,
+            "",
+            Some(quarter),
+            HALF_TURN,
+            (false, true),
+        ),
+        (
+            "flipH and flipV group, text box",
+            both,
+            "",
+            Some(quarter),
+            HALF_TURN,
+            (true, true),
+        ),
+        (
+            "flipH group, flipH shape, text box",
+            flip_h,
+            flip_h,
+            Some(quarter),
+            UPRIGHT,
+            (true, false),
+        ),
+        (
+            "flipH group, plain shape",
+            flip_h,
+            "",
+            None,
+            UPRIGHT,
+            (true, false),
+        ),
+        (
+            "flipV group, plain shape",
+            flip_v,
+            "",
+            None,
+            HALF_TURN,
+            (false, true),
+        ),
+        (
+            "flipH group, flipH shape",
+            flip_h,
+            flip_h,
+            None,
+            UPRIGHT,
+            (false, false),
+        ),
+        (
+            "flipV group, flipV shape",
+            flip_v,
+            flip_v,
+            None,
+            UPRIGHT,
+            (false, false),
+        ),
+        (
+            "flipH group, flipV shape",
+            flip_h,
+            flip_v,
+            None,
+            HALF_TURN,
+            (true, true),
+        ),
+    ];
+    for (label, group_flip, shape_flip, text_box, turn, (flip_h, flip_v)) in cases {
+        let from = if text_box.is_some() {
+            box_centre
+        } else {
+            rect_centre
+        };
+        check_flipped_text(
+            label,
+            &smartart_drawing(&flipped_dsp_group(
+                group_flip,
+                FLIP_BOX,
+                &flipped_triangle(shape_flip, text_box),
+            )),
+            turn,
+            from,
+            mirrored_about_centre(from, flip_h, flip_v),
+        );
+    }
+    // Groups nest: a flipV group in a flipH group is a half turn.
+    check_flipped_text(
+        "flipV group in a flipH group, text box",
+        &smartart_drawing(&flipped_dsp_group(
+            flip_h,
+            FLIP_BOX,
+            &flipped_dsp_group(flip_v, FLIP_BOX, &flipped_triangle("", Some(quarter))),
+        )),
+        HALF_TURN,
+        box_centre,
+        mirrored_about_centre(box_centre, true, true),
+    );
+}

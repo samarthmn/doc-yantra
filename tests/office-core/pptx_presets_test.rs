@@ -1196,3 +1196,137 @@ fn flipped_shape_text_is_never_mirrored() {
         }
     }
 }
+
+/// Every glyph run on a page with the product of the transforms it is drawn
+/// through: a group adds one transform around what its children drew.
+fn glyph_matrices(page: &Page) -> Vec<[f64; 6]> {
+    fn compose(left: [f64; 6], right: [f64; 6]) -> [f64; 6] {
+        let [a1, b1, c1, d1, e1, f1] = left;
+        let [a2, b2, c2, d2, e2, f2] = right;
+        [
+            a1 * a2 + c1 * b2,
+            b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2,
+            b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1,
+            b1 * e2 + d1 * f2 + f1,
+        ]
+    }
+    fn walk(item: &Item, matrix: [f64; 6], out: &mut Vec<[f64; 6]>) {
+        match item {
+            Item::Transform {
+                matrix: inner,
+                item,
+            } => walk(item, compose(matrix, *inner), out),
+            Item::Glyphs(_) => out.push(matrix),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    for positioned in &page.items {
+        walk(&positioned.item, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], &mut out);
+    }
+    out
+}
+
+/// `child` in a group flipped by `flip` whose box and child space are both
+/// the 200 x 100 pt box at (100 pt, 100 pt).
+fn flipped_group(flip: &str, child: &str) -> String {
+    format!(
+        r#"<p:grpSp><p:nvGrpSpPr><p:cNvPr id="10" name="Group 10"/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr><p:grpSpPr><a:xfrm {flip}><a:off x="1270000" y="1270000"/><a:ext cx="2540000" cy="1270000"/><a:chOff x="1270000" y="1270000"/><a:chExt cx="2540000" cy="1270000"/></a:xfrm></p:grpSpPr>{child}</p:grpSp>"#
+    )
+}
+
+#[test]
+fn text_in_flipped_groups_is_never_mirrored() {
+    // The right triangle of flipped_shape_text_is_never_mirrored inside
+    // groups over the same box, centre (200, 150). The whole transform
+    // decides: when the shape's and its groups' flips together mirror (an
+    // odd number of flips), the text is mirrored back about its box's
+    // centre, so a horizontal mirror only moves it and a vertical one turns
+    // it upside down; flips that cancel, or make a half turn, apply to the
+    // text as they are, as PowerPoint draws them.
+    let rect = outline("rtTriangle", 200.0, 100.0).text_rect;
+    let centre = (
+        100.0 + rect.x_pt + rect.w_pt / 2.0,
+        100.0 + rect.y_pt + rect.h_pt / 2.0,
+    );
+    let mirrored = (400.0 - centre.0, 300.0 - centre.1);
+    let (upright, half_turn) = ([1.0, 0.0, 0.0, 1.0], [-1.0, 0.0, 0.0, -1.0]);
+    let shape = |flip: &str| {
+        preset_sp(
+            2,
+            "rtTriangle",
+            (1_270_000, 1_270_000, 2_540_000, 1_270_000),
+            SOLID_AND_LINE,
+            "",
+            "Flipped",
+        )
+        .replace("<a:xfrm>", &format!("<a:xfrm {flip}>"))
+    };
+    let (flip_h, flip_v, both) = (r#"flipH="1""#, r#"flipV="1""#, r#"flipH="1" flipV="1""#);
+    let cases = [
+        (
+            "flipH group, plain shape",
+            flipped_group(flip_h, &shape("")),
+            upright,
+            (mirrored.0, centre.1),
+        ),
+        (
+            "flipV group, plain shape",
+            flipped_group(flip_v, &shape("")),
+            half_turn,
+            (centre.0, mirrored.1),
+        ),
+        (
+            "flipH and flipV group, plain shape",
+            flipped_group(both, &shape("")),
+            half_turn,
+            mirrored,
+        ),
+        (
+            "flipH group, flipH shape",
+            flipped_group(flip_h, &shape(flip_h)),
+            upright,
+            centre,
+        ),
+        (
+            "flipV group, flipV shape",
+            flipped_group(flip_v, &shape(flip_v)),
+            upright,
+            centre,
+        ),
+        (
+            "flipH group, flipV shape",
+            flipped_group(flip_h, &shape(flip_v)),
+            half_turn,
+            mirrored,
+        ),
+        (
+            "flipV group in a flipH group, plain shape",
+            flipped_group(flip_h, &flipped_group(flip_v, &shape(""))),
+            half_turn,
+            mirrored,
+        ),
+    ];
+    for (label, shapes, text_turn, text_centre) in cases {
+        let page = render(&one_shape_pptx(&shapes));
+        let runs = glyph_matrices(&page);
+        assert!(!runs.is_empty(), "{label}: the text is drawn");
+        for [a, b, c, d, e, f] in runs {
+            assert_eq!(
+                [a, b, c, d].map(|value| value.round()),
+                text_turn,
+                "{label}: the text is not mirrored"
+            );
+            let moved = (
+                a * centre.0 + c * centre.1 + e,
+                b * centre.0 + d * centre.1 + f,
+            );
+            assert!(
+                (moved.0 - text_centre.0).abs() < 1e-6 && (moved.1 - text_centre.1).abs() < 1e-6,
+                "{label}: the text box lands at {moved:?}, not {text_centre:?}"
+            );
+        }
+    }
+}

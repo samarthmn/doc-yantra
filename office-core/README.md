@@ -131,10 +131,13 @@ filled paths are painted before line-only ones, so the lines of `chartPlus`,
   theme effect style, are left out. `profile()` and `convert()` both report
   the warning `effect_omitted`; the detail names the effect and the shape.
 - **Flips and text.** A flipped shape's outline is mirrored, its text never
-  is: a left-to-right flip moves the text box with the shape, and a
-  top-to-bottom flip (or both) turns the text half a turn. Text taller than
-  its box keeps its anchor, overflowing evenly above and below when centred
-  and upward when anchored at the bottom.
+  is. The whole transform decides, groups included: when the shape's flips
+  and its groups' flips together mirror (an odd number of flips), a
+  left-to-right mirror moves the text box with the shape and a top-to-bottom
+  one turns the text half a turn; flips that cancel, or make a half turn,
+  apply to the text as they are. Text taller than its box keeps its anchor,
+  overflowing evenly above and below when centred and upward when anchored
+  at the bottom.
 - **Pictures.** A picture whose frame is a non-rectangular preset is clipped
   to that shape's path.
 - **Links.** A shape's `a:hlinkClick` becomes a PDF link over the shape, with
@@ -226,7 +229,9 @@ out. It draws that saved drawing, in Word and in PowerPoint with one renderer
   pitch), the smallest kerned size (`a:rPr/@kern`), a default tab size on text
   without tabs, end-of-paragraph run properties (`a:endParaRPr`, whose size
   sets an empty paragraph's line) and column spacing with one column. Slide
-  text still refuses them. Text without a size is 18 pt.
+  text still refuses them. Text without a size is 18 pt. As on slides, the
+  letters are never mirrored, whether a group or the shape itself is
+  flipped, and text taller than its box keeps its anchor.
 - **Colours.** `a:scrgbClr` and the `a:hueOff`, `a:satOff` and `a:alphaOff`
   transforms (and negative offsets) that Office writes on SmartArt colours
   resolve exactly, wherever DrawingML colours are read. See-through fills,
