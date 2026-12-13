@@ -9,9 +9,12 @@
 //! down to the names each content stream actually uses, so a resource
 //! dictionary shared with dropped pages cannot carry their forms, images or
 //! text into the output. Kept pages keep only the entries that describe the
-//! page itself. The structure tree (structure destinations included),
-//! document parts, document scripts, attachments (associated files included)
-//! and article threads are not carried over.
+//! page itself, and their own annotations: a kept file-attachment annotation
+//! keeps its file (`/FS`), and a kept annotation keeps its associated files
+//! (`/AF`). The structure tree (structure destinations included), document
+//! parts, document scripts, the document's attachment list
+//! (`/EmbeddedFiles`), the associated files of the document and of each page
+//! (their own `/AF`) and article threads are not carried over.
 //!
 //! Content streams are decoded with fixed budgets, PNG and TIFF predictors
 //! included, to find the resource names they use; filters that cannot be

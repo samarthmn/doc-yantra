@@ -902,6 +902,134 @@ fn kept_pages_carry_no_data_about_dropped_pages() {
     }
 }
 
+/// A file specification embedding `content` as `name`.
+fn embedded_file(doc: &mut Document, name: &str, content: &str) -> ObjectId {
+    let file = doc.add_object(flate_stream(
+        dictionary! { "Type" => "EmbeddedFile" },
+        content.as_bytes(),
+    ));
+    doc.add_object(dictionary! {
+        "Type" => "Filespec",
+        "F" => text(name),
+        "UF" => text(name),
+        "EF" => dictionary! { "F" => file },
+    })
+}
+
+/// What the file specification `spec` embeds.
+fn embedded_content(doc: &Document, spec: &Object) -> Vec<u8> {
+    let spec = resolve(doc, spec).as_dict().expect("file specification");
+    let files = resolve(doc, spec.get(b"EF").expect("/EF"))
+        .as_dict()
+        .expect("/EF");
+    let file = resolve(doc, files.get(b"F").expect("/EF /F"));
+    file.as_stream()
+        .expect("embedded file stream")
+        .decompressed_content()
+        .expect("embedded file inflates")
+}
+
+#[test]
+fn kept_pages_keep_their_own_attachments_and_nothing_else() {
+    // A kept page keeps its own annotations: a file-attachment comment keeps
+    // its file, and a comment's associated files (/AF) stay with it. The
+    // document's attachment list (/EmbeddedFiles) and the catalog's /AF are
+    // not carried over, nor is anything a dropped page had attached.
+    let src = pages_pdf(3, |doc, pages, dicts, catalog| {
+        for (index, dict) in dicts.iter_mut().enumerate().take(2) {
+            let n = index as u32 + 1;
+            let file = embedded_file(
+                doc,
+                &format!("page-{n}.txt"),
+                &format!("attached to {}", marker(n)),
+            );
+            let attachment = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "FileAttachment",
+                "Rect" => vec![72.into(), 600.into(), 92.into(), 620.into()],
+                "P" => pages[index],
+                "FS" => file,
+            });
+            let associated = embedded_file(
+                doc,
+                &format!("comment-{n}.txt"),
+                &format!("associated with {}", marker(n)),
+            );
+            let comment = doc.add_object(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Text",
+                "Rect" => vec![72.into(), 500.into(), 92.into(), 520.into()],
+                "P" => pages[index],
+                "AF" => vec![associated.into()],
+            });
+            dict.set("Annots", vec![attachment.into(), comment.into()]);
+        }
+        let listed = embedded_file(doc, "document.txt", "DOCUMENT-ATTACHMENT");
+        let associated = embedded_file(doc, "document-af.txt", "DOCUMENT-ASSOCIATED");
+        catalog.set(
+            "Names",
+            dictionary! {
+                "EmbeddedFiles" => dictionary! {
+                    "Names" => vec![text("document.txt"), listed.into()],
+                },
+            },
+        );
+        catalog.set("AF", vec![associated.into()]);
+    });
+    for (operation, output) in first_page_outputs(&src) {
+        assert_markers(&output, &[1], &[2, 3], operation);
+        let recoverable = recoverable_bytes(&output);
+        for document_file in ["DOCUMENT-ATTACHMENT", "DOCUMENT-ASSOCIATED"] {
+            assert!(
+                !recoverable
+                    .iter()
+                    .any(|run| contains(run, document_file.as_bytes())),
+                "{operation}: {document_file} was carried over"
+            );
+        }
+        let doc = Document::load_mem(&output).expect("output loads");
+        let catalog = doc.catalog().expect("catalog");
+        assert!(
+            !catalog.has(b"AF"),
+            "{operation}: the catalog's /AF was copied"
+        );
+        if let Ok(names) = catalog.get(b"Names") {
+            let names = resolve(&doc, names).as_dict().expect("Names");
+            assert!(
+                !names.has(b"EmbeddedFiles"),
+                "{operation}: the attachment list was copied"
+            );
+        }
+        let page = doc.get_dictionary(doc.get_pages()[&1]).expect("page 1");
+        let annots = resolve(
+            &doc,
+            page.get(b"Annots").expect("page 1 keeps its annotations"),
+        )
+        .as_array()
+        .expect("Annots");
+        let annotation = |subtype: &[u8]| {
+            annots
+                .iter()
+                .map(|annot| resolve(&doc, annot).as_dict().expect("annotation"))
+                .find(|annot| annot.get(b"Subtype").and_then(Object::as_name).ok() == Some(subtype))
+                .unwrap_or_else(|| panic!("{operation}: page 1 lost an annotation"))
+        };
+        let attached = annotation(b"FileAttachment").get(b"FS").expect("/FS stays");
+        assert_eq!(
+            embedded_content(&doc, attached),
+            format!("attached to {}", marker(1)).into_bytes(),
+            "{operation}: the file-attachment comment keeps its file"
+        );
+        let associated = annotation(b"Text").get(b"AF").expect("/AF stays");
+        let associated = resolve(&doc, associated).as_array().expect("/AF array");
+        assert_eq!(
+            embedded_content(&doc, &associated[0]),
+            format!("associated with {}", marker(1)).into_bytes(),
+            "{operation}: the comment keeps its associated file"
+        );
+    }
+}
+
 #[test]
 fn page_entries_that_describe_the_page_stay() {
     let src = pages_pdf(3, |_, _, dicts, _| {

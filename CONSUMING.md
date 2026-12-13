@@ -181,9 +181,12 @@ default colour spaces), so text, pictures and forms of dropped pages are gone
 from every stream, compressed ones included. Named destinations of kept pages
 stay where the input had them, in the name tree or the catalog `/Dests`
 dictionary. A kept page keeps only the entries that describe the page itself
-(boxes, content, rotation, transitions, thumbnail, metadata and the like). The
-structure tree (structure destinations included), document parts, document
-scripts, attachments (associated files included) and article threads are not
+(boxes, content, rotation, transitions, thumbnail, metadata and the like), and
+its own comments, attachments included: a kept file-attachment comment keeps
+its file, and a kept comment keeps its associated files (`/AF`). The structure
+tree (structure destinations included), document parts, document scripts, the
+document's attachment list (`/EmbeddedFiles`), the associated files of the
+document and of each page (their own `/AF`) and article threads are not
 carried over. The document information and the document's XMP metadata are
 carried over unchanged; `set_metadata` changes them, and redaction removes
 them. Content compressed with a PNG or TIFF predictor is read; content that
