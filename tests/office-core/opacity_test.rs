@@ -6,7 +6,7 @@
 //! text; SmartArt in PowerPoint and Word, where a see-through Venn circle
 //! drawn over another circle's text keeps that text visible; chart fills and
 //! lines in Word, PowerPoint and Excel; Excel drawing shapes. Gradient stops
-//! keep today's opaque bands.
+//! stay opaque in one smooth shading.
 
 use office_core::testkit::{
     PPTX_THEME, SmartArtLink, chart_package, one_shape_pptx, preset_sp, smartart_drawing,
@@ -863,10 +863,11 @@ fn excel_shape_fill_and_line_opacity_reach_the_pdf() {
 }
 
 #[test]
-fn gradient_stops_keep_todays_opaque_bands() {
-    // Stops at 20 % and 80 %, both 50 % opaque. Gradients are painted as
-    // solid bands, and see-through bands would show seams where they meet,
-    // so every band stays opaque, including those beyond the end stops.
+fn gradient_stops_stay_opaque_in_one_smooth_shading() {
+    // Stops at 20 % and 80 %, both 50 % opaque. The gradient is one smooth
+    // axial shading clipped to the shape, opaque as before: its colours are
+    // the stops' own, the end colours run on before 20 % and after 80 %, no
+    // flat bands are painted and no transparency state is written.
     let fill = format!(
         r#"<a:gradFill><a:gsLst><a:gs pos="20000">{}</a:gs><a:gs pos="80000">{}</a:gs></a:gsLst><a:lin ang="0" scaled="0"/></a:gradFill>"#,
         srgb("4472C4", Some(50_000)),
@@ -881,8 +882,100 @@ fn gradient_stops_keep_todays_opaque_bands() {
         "",
     ));
     let pdf = converted(OfficeFormat::Pptx, &deck, "gradient");
+    let page = pages(&pdf)[0];
+    assert!(opacity_states(&pdf, page).is_empty());
     let bands: Vec<Paint> = trace(&pdf).into_iter().filter(Paint::fills).collect();
-    assert!(bands.len() >= 32, "{bands:?}");
-    assert!(bands.iter().all(|band| band.ca == 1.0), "{bands:?}");
-    assert!(opacity_states(&pdf, pages(&pdf)[0]).is_empty());
+    assert!(bands.is_empty(), "no flat bands: {bands:?}");
+    let shadings = shadings(&pdf, page);
+    assert_eq!(shadings.len(), 1, "{shadings:?}");
+    let (name, shading) = &shadings[0];
+    assert!(
+        shading.contains("/ShadingType 2") && shading.contains("/Extend [true true]"),
+        "{shading}"
+    );
+    let content = String::from_utf8_lossy(&stream(&pdf, page_content(&pdf, page))).into_owned();
+    assert!(content.contains(&format!("/{name} sh")), "{content}");
+    let function = first_word(shading, "/Function ")
+        .and_then(|id| id.parse().ok())
+        .expect("a shading function");
+    const A: (u8, u8, u8) = ACCENT1;
+    const B: (u8, u8, u8) = (0xED, 0x7D, 0x31);
+    assert_eq!(
+        function_segments(&pdf, function),
+        (vec![(A, A), (A, B), (B, B)], vec![0.2, 0.8])
+    );
+}
+
+/// The page's `/Shading` resources: each name and its shading dictionary.
+fn shadings(pdf: &[u8], page: u32) -> Vec<(String, String)> {
+    let dict = object(pdf, page);
+    let Some((_, rest)) = dict.split_once("/Shading <<") else {
+        return Vec::new();
+    };
+    let block = rest.split_once(">>").expect("end of /Shading").0;
+    let words: Vec<&str> = block.split_whitespace().collect();
+    words
+        .chunks(4)
+        .map(|entry| {
+            let name = entry[0].trim_start_matches('/').to_string();
+            (
+                name,
+                object(pdf, entry[1].parse().expect("a shading reference")),
+            )
+        })
+        .collect()
+}
+
+/// The page's content stream object.
+fn page_content(pdf: &[u8], page: u32) -> u32 {
+    first_word(&object(pdf, page), "/Contents ")
+        .and_then(|id| id.parse().ok())
+        .expect("a content stream")
+}
+
+/// The numbers in `text`'s array after `key`.
+fn numbers_after(text: &str, key: &str) -> Vec<f32> {
+    let rest = text.split_once(key).expect(key).1;
+    let array = rest
+        .split_once('[')
+        .expect("an array")
+        .1
+        .split_once(']')
+        .expect("]")
+        .0;
+    array
+        .split_whitespace()
+        .map(|word| word.parse().expect("a number"))
+        .collect()
+}
+
+/// A shading function segment's start and end colour, as bytes.
+type Segment = ((u8, u8, u8), (u8, u8, u8));
+
+/// A shading function's segments and the bounds between them.
+fn function_segments(pdf: &[u8], id: u32) -> (Vec<Segment>, Vec<f32>) {
+    let text = object(pdf, id);
+    let colour = |key: &str| {
+        let channels: Vec<u8> = numbers_after(&text, key)
+            .iter()
+            .map(|value| (value * 255.0).round() as u8)
+            .collect();
+        (channels[0], channels[1], channels[2])
+    };
+    if text.contains("/FunctionType 2") {
+        return (vec![(colour("/C0"), colour("/C1"))], Vec::new());
+    }
+    assert!(text.contains("/FunctionType 3"), "{text}");
+    let parts = text
+        .split_once("/Functions [")
+        .expect("/Functions")
+        .1
+        .split_once(']')
+        .expect("]")
+        .0
+        .split_whitespace()
+        .step_by(3)
+        .map(|id| function_segments(pdf, id.parse().expect("a function reference")).0[0])
+        .collect();
+    (parts, numbers_after(&text, "/Bounds"))
 }

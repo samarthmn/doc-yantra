@@ -609,52 +609,26 @@ fn render_fill_shaded<S: PaintSource + ?Sized>(
             .map(|(position, color)| (position.clamp(0.0, 1.0), resolve_colorspec(theme, color)))
             .collect();
         resolved.sort_by(|left, right| left.0.total_cmp(&right.0));
-        let radians = angle_deg.to_radians();
-        let horizontal = radians.sin().abs() < 0.001;
-        let vertical = radians.cos().abs() < 0.001;
-        const BANDS: usize = 32;
-        if horizontal || vertical {
-            for band in 0..BANDS {
-                let t0 = band as f64 / BANDS as f64;
-                let t1 = (band + 1) as f64 / BANDS as f64;
-                let color = gradient_color(&resolved, (t0 + t1) / 2.0);
-                let (bx, by, bw, bh) = if horizontal {
-                    (x + w * t0, y, w * (t1 - t0) + 0.02, h)
-                } else {
-                    (x, y + h * t0, w, h * (t1 - t0) + 0.02)
-                };
-                page.items.push(Positioned {
-                    x_pt: bx,
-                    y_pt: by,
-                    item: Item::Rect {
-                        w_pt: bw,
-                        h_pt: bh,
-                        fill: Some(color),
-                        stroke: None,
-                    },
-                });
-            }
-        } else {
-            let (dx, dy) = (radians.cos(), radians.sin());
-            let span = dx.abs() + dy.abs();
-            for row in 0..BANDS {
-                for col in 0..BANDS {
-                    let nx = (col as f64 + 0.5) / BANDS as f64 - 0.5;
-                    let ny = (row as f64 + 0.5) / BANDS as f64 - 0.5;
-                    let t = 0.5 + (nx * dx + ny * dy) / span;
-                    page.items.push(Positioned {
-                        x_pt: x + w * col as f64 / BANDS as f64,
-                        y_pt: y + h * row as f64 / BANDS as f64,
-                        item: Item::Rect {
-                            w_pt: w / BANDS as f64 + 0.02,
-                            h_pt: h / BANDS as f64 + 0.02,
-                            fill: Some(gradient_color(&resolved, t.clamp(0.0, 1.0))),
-                            stroke: None,
-                        },
-                    });
-                }
-            }
-        }
+        // One smooth blend, its colours opaque. The angle turns clockwise
+        // from left-to-right in the box's unit square, which stretches with
+        // the box; the blend runs between the two corners (or edges) the
+        // angle points away from and towards.
+        let (dy, dx) = angle_deg.to_radians().sin_cos();
+        let reach = (dx.abs() + dy.abs()) / 2.0;
+        page.items.push(Positioned {
+            x_pt: x,
+            y_pt: y,
+            item: Item::LinearGradient {
+                w_pt: w,
+                h_pt: h,
+                from: (0.5 - dx * reach, 0.5 - dy * reach),
+                to: (0.5 + dx * reach, 0.5 + dy * reach),
+                stops: resolved
+                    .into_iter()
+                    .map(|(position, color)| (position, Rgba { a: 1.0, ..color }))
+                    .collect(),
+            },
+        });
     } else if let Fill::Pattern {
         preset,
         foreground,
@@ -1124,35 +1098,6 @@ fn pattern_parallel(
             });
             py += spacing;
         }
-    }
-}
-
-/// The colour of a gradient band at `t`. Bands are always opaque: a
-/// gradient is painted as solid bands that overlap a little, so see-through
-/// bands would show seams where they meet, and a stop's opacity is not kept.
-fn gradient_color(stops: &[(f64, Rgba)], t: f64) -> Rgba {
-    let right = stops.partition_point(|(position, _)| *position < t);
-    if right == 0 {
-        return Rgba {
-            a: 1.0,
-            ..stops[0].1
-        };
-    }
-    if right == stops.len() {
-        return Rgba {
-            a: 1.0,
-            ..stops[stops.len() - 1].1
-        };
-    }
-    let (p0, c0) = stops[right - 1];
-    let (p1, c1) = stops[right];
-    let mix = if p1 > p0 { (t - p0) / (p1 - p0) } else { 0.0 };
-    let lerp = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * mix).round() as u8;
-    Rgba {
-        r: lerp(c0.r, c1.r),
-        g: lerp(c0.g, c1.g),
-        b: lerp(c0.b, c1.b),
-        a: 1.0,
     }
 }
 

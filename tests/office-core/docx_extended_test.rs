@@ -64,6 +64,7 @@ fn nested_glyph_baselines(items: &[Positioned]) -> Vec<f64> {
             | Item::Rect { .. }
             | Item::Line { .. }
             | Item::Path { .. }
+            | Item::LinearGradient { .. }
             | Item::Image { .. }
             | Item::CroppedImage { .. }
             | Item::Link { .. } => {}
@@ -93,6 +94,7 @@ fn glyph_positions(items: &[Positioned], origin_x: f64, origin_y: f64) -> Vec<(S
             | Item::Rect { .. }
             | Item::Line { .. }
             | Item::Path { .. }
+            | Item::LinearGradient { .. }
             | Item::Image { .. }
             | Item::CroppedImage { .. }
             | Item::Link { .. } => {}

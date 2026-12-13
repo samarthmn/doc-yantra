@@ -1,6 +1,7 @@
 //! PPTX conversion integration tests.
 
 use office_core::layout::{Item, LinkTarget, Page};
+use office_core::oxml::{Rgb, Rgba};
 use office_core::pptx::{PptxDoc, render_pptx};
 use office_core::testkit::zip_package;
 use office_core::{
@@ -975,6 +976,7 @@ fn item_has_rgb(item: &Item, expected: (u8, u8, u8)) -> bool {
                     .as_ref()
                     .is_some_and(|stroke| matches(&stroke.color))
         }
+        Item::LinearGradient { stops, .. } => stops.iter().any(|(_, color)| matches(color)),
         Item::Clip { items, .. } | Item::Styled { items, .. } => items
             .iter()
             .any(|positioned| item_has_rgb(&positioned.item, expected)),
@@ -1355,33 +1357,93 @@ fn pptx_malformed_rectangular_merge_spans_and_lexemes_fail_closed() {
 }
 
 #[test]
-fn pptx_gradient_fill_renders_multiple_color_bands() {
-    let bytes = minimal_pptx(
-        r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill><a:prstGeom prst="rect"/></p:spPr></p:sp>"#,
-    );
-    let doc = PptxDoc::open(&bytes, &opts()).unwrap();
-    let (laid, _) = render_pptx(&doc).unwrap();
-    fn collect_colors(item: &Item, colors: &mut std::collections::BTreeSet<(u8, u8, u8)>) {
+fn pptx_gradient_fill_is_one_smooth_blend_in_its_direction() {
+    // A red-to-blue gradient on a 216 x 72 pt rectangle is one smooth
+    // blend, not flat bands: exactly red where it starts and blue where it
+    // ends, along the angle (0 runs left to right, 90 degrees top to bottom,
+    // 180 degrees right to left), in the box's own unit square.
+    fn gradients(item: &Item, x: f64, y: f64, out: &mut Vec<(f64, f64, Item)>) {
         match item {
-            Item::Rect {
-                fill: Some(color), ..
-            } => {
-                colors.insert((color.r, color.g, color.b));
-            }
+            Item::LinearGradient { .. } => out.push((x, y, item.clone())),
             Item::Clip { items, .. } => {
                 for child in items {
-                    collect_colors(&child.item, colors);
+                    gradients(&child.item, x + child.x_pt, y + child.y_pt, out);
                 }
             }
-            Item::Transform { item, .. } => collect_colors(item, colors),
+            Item::Transform { item, .. } => gradients(item, x, y, out),
             _ => {}
         }
     }
-    let mut colors = std::collections::BTreeSet::new();
-    for positioned in &laid.pages[0].items {
-        collect_colors(&positioned.item, &mut colors);
+    fn flat_fills(item: &Item) -> usize {
+        match item {
+            Item::Rect { fill: Some(_), .. } => 1,
+            Item::Path { paint, .. } if paint.fill.is_some() => 1,
+            Item::Clip { items, .. } => items.iter().map(|child| flat_fills(&child.item)).sum(),
+            Item::Transform { item, .. } => flat_fills(item),
+            _ => 0,
+        }
     }
-    assert!(colors.len() >= 16, "gradient was flattened: {colors:?}");
+    let red = Rgba::opaque(Rgb::new(0xFF, 0, 0));
+    let blue = Rgba::opaque(Rgb::new(0, 0, 0xFF));
+    for (angle, start, end) in [
+        (0, (0.0, 0.5), (1.0, 0.5)),
+        (5_400_000, (0.5, 0.0), (0.5, 1.0)),
+        (10_800_000, (1.0, 0.5), (0.0, 0.5)),
+        (2_700_000, (0.0, 0.0), (1.0, 1.0)),
+    ] {
+        let bytes = minimal_pptx(&format!(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="{angle}"/></a:gradFill><a:prstGeom prst="rect"/></p:spPr></p:sp>"#
+        ));
+        let doc = PptxDoc::open(&bytes, &opts()).unwrap();
+        let (laid, _) = render_pptx(&doc).unwrap();
+        let mut found = Vec::new();
+        for positioned in &laid.pages[0].items {
+            gradients(
+                &positioned.item,
+                positioned.x_pt,
+                positioned.y_pt,
+                &mut found,
+            );
+        }
+        assert_eq!(found.len(), 1, "angle {angle}: one smooth gradient");
+        let (
+            x,
+            y,
+            Item::LinearGradient {
+                w_pt,
+                h_pt,
+                from,
+                to,
+                stops,
+            },
+        ) = &found[0]
+        else {
+            unreachable!()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            near(*x, 72.0) && near(*y, 72.0),
+            "angle {angle}: at the shape"
+        );
+        assert!(
+            near(*w_pt, 216.0) && near(*h_pt, 72.0),
+            "angle {angle}: the box"
+        );
+        assert!(
+            near(from.0, start.0)
+                && near(from.1, start.1)
+                && near(to.0, end.0)
+                && near(to.1, end.1),
+            "angle {angle}: runs {from:?} to {to:?}"
+        );
+        assert_eq!(*stops, vec![(0.0, red), (1.0, blue)], "angle {angle}");
+        let flat: usize = laid.pages[0]
+            .items
+            .iter()
+            .map(|positioned| flat_fills(&positioned.item))
+            .sum();
+        assert_eq!(flat, 0, "angle {angle}: no flat bands");
+    }
 }
 
 #[test]

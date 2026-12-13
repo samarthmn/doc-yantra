@@ -125,6 +125,24 @@ pub enum Item {
         /// Children positioned relative to the containing [`Positioned`].
         items: Vec<Positioned>,
     },
+    /// A rectangle `(w, h)` with top-left at `(x, y)` painted with a smooth
+    /// linear blend. `from` and `to` are points in the rectangle's own unit
+    /// square (`(0, 0)` its top-left corner, `(1, 1)` its bottom-right): the
+    /// colours blend along that line in those stretched coordinates, each
+    /// stop at its fraction (0 to 1) of the line, and the end colours carry
+    /// on beyond its ends. The colours are painted opaque.
+    LinearGradient {
+        /// Width in points.
+        w_pt: f64,
+        /// Height in points (extends downward from `y`).
+        h_pt: f64,
+        /// Where the blend starts (fraction 0), in the unit square.
+        from: (f64, f64),
+        /// Where the blend ends (fraction 1), in the unit square.
+        to: (f64, f64),
+        /// The stops by fraction, in ascending order; at least two.
+        stops: Vec<(f64, Rgba)>,
+    },
     /// A raster image occupying `(w, h)` with top-left at `(x, y)`.
     Image {
         /// Width in points.

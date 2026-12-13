@@ -12,8 +12,8 @@ use crate::oxml::Rgba;
 use crate::profile::Warning;
 use crate::{OfficeError, Result};
 use pdf_writer::types::{
-    ActionType, AnnotationType, CidFontType, LineCapStyle, LineJoinStyle, MaskType, SystemInfo,
-    TextRenderingMode,
+    ActionType, AnnotationType, CidFontType, FunctionShadingType, LineCapStyle, LineJoinStyle,
+    MaskType, SystemInfo, TextRenderingMode,
 };
 use pdf_writer::writers::WMode;
 use pdf_writer::{Content, Date, Filter, Finish, Name, Pdf, Rect, Ref, Str, TextStr};
@@ -192,6 +192,19 @@ pub(crate) fn emit_with_internal_links(
         let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&content, 6);
         // Each soft mask is an ExtGState naming a transparency-group form.
         let mask_refs: Vec<(Ref, Ref)> = states.masks.iter().map(|_| (alloc(), alloc())).collect();
+        // Each smooth blend is a shading, its colour function and, for more
+        // than one segment, the segments' own functions.
+        let shading_refs: Vec<(Ref, Ref, Vec<Ref>)> = states
+            .shadings
+            .iter()
+            .map(|shading| {
+                let parts = match shading.segments.len() {
+                    1 => Vec::new(),
+                    count => (0..count).map(|_| alloc()).collect(),
+                };
+                (alloc(), alloc(), parts)
+            })
+            .collect();
         let mut page_opacities = Vec::with_capacity(states.opacities.len());
         let mut new_opacities = Vec::new();
         for opacity in &states.opacities {
@@ -244,6 +257,13 @@ pub(crate) fn emit_with_internal_links(
                 }
                 ext_states.finish();
             }
+            if !shading_refs.is_empty() {
+                let mut shadings = res.shadings();
+                for (idx, (shading, _, _)) in shading_refs.iter().enumerate() {
+                    shadings.pair(Name(shading_res_name(idx).as_bytes()), *shading);
+                }
+                shadings.finish();
+            }
         }
         if !page_annots[i].is_empty() {
             p.annotations(page_annots[i].iter().map(|(r, _, _)| *r));
@@ -269,6 +289,9 @@ pub(crate) fn emit_with_internal_links(
             pdf.ext_graphics(state)
                 .non_stroking_alpha(f32::from_bits(opacity.fill))
                 .stroking_alpha(f32::from_bits(opacity.stroke));
+        }
+        for (shading, (id, function, parts)) in states.shadings.iter().zip(&shading_refs) {
+            write_shading(&mut pdf, shading, *id, *function, parts);
         }
     }
 
@@ -943,6 +966,97 @@ struct PendingMask {
     bbox: Rect,
 }
 
+/// A smooth blend a page paints with `sh`: an axial shading whose axis
+/// runs between two points of the unit square the content stream maps onto
+/// the blend's rectangle, and whose colour follows the stops' segments.
+#[derive(Debug)]
+struct PendingShading {
+    /// The axis: start x, y and end x, y in the unit square.
+    coords: [f32; 4],
+    /// At least one segment, in order, together covering 0 to 1.
+    segments: Vec<BlendSegment>,
+}
+
+/// One stretch of a blend: from `start` to `end` along the axis (fractions
+/// 0 to 1) the colour runs from `c0` to `c1` (RGB, 0 to 1 per channel).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct BlendSegment {
+    start: f32,
+    end: f32,
+    c0: [f32; 3],
+    c1: [f32; 3],
+}
+
+/// The segments a blend's stops make: the first stop's colour runs from 0
+/// to it and the last stop's from it to 1, each pair of neighbouring stops
+/// blends between them, and two stops at one place make a sharp edge there.
+/// Positions are clamped to 0 to 1 and ones that are not numbers dropped;
+/// alpha is not kept, a blend is opaque. Empty for no stops.
+fn blend_segments(stops: &[(f64, Rgba)]) -> Vec<BlendSegment> {
+    let mut points: Vec<(f32, [f32; 3])> = stops
+        .iter()
+        .filter(|(position, _)| position.is_finite())
+        .map(|(position, color)| {
+            (
+                position.clamp(0.0, 1.0) as f32,
+                [color.r, color.g, color.b].map(|channel| channel as f32 / 255.0),
+            )
+        })
+        .collect();
+    points.sort_by(|left, right| left.0.total_cmp(&right.0));
+    if let (Some(&(first, c0)), Some(&(last, c1))) = (points.first(), points.last()) {
+        if first > 0.0 {
+            points.insert(0, (0.0, c0));
+        }
+        if last < 1.0 {
+            points.push((1.0, c1));
+        }
+    }
+    points
+        .windows(2)
+        .filter(|pair| pair[1].0 > pair[0].0)
+        .map(|pair| BlendSegment {
+            start: pair[0].0,
+            end: pair[1].0,
+            c0: pair[0].1,
+            c1: pair[1].1,
+        })
+        .collect()
+}
+
+/// Writes `shading` at `id` with its colour function at `function`: one
+/// linear (type 2) function for a single segment, else a stitching (type 3)
+/// function over one linear function per segment, at `parts`.
+fn write_shading(pdf: &mut Pdf, shading: &PendingShading, id: Ref, function: Ref, parts: &[Ref]) {
+    let mut sh = pdf.function_shading(id);
+    sh.shading_type(FunctionShadingType::Axial);
+    sh.color_space().device_rgb();
+    sh.coords(shading.coords);
+    sh.function(function);
+    sh.extend([true, true]);
+    sh.finish();
+    let linear = |pdf: &mut Pdf, id: Ref, segment: &BlendSegment| {
+        pdf.exponential_function(id)
+            .domain([0.0, 1.0])
+            .c0(segment.c0)
+            .c1(segment.c1)
+            .n(1.0);
+    };
+    if let [segment] = shading.segments.as_slice() {
+        linear(pdf, function, segment);
+        return;
+    }
+    for (part, segment) in parts.iter().zip(&shading.segments) {
+        linear(pdf, *part, segment);
+    }
+    let bounds = shading.segments.iter().skip(1).map(|segment| segment.start);
+    pdf.stitching_function(function)
+        .domain([0.0, 1.0])
+        .functions(parts.iter().copied())
+        .bounds(bounds)
+        .encode(shading.segments.iter().flat_map(|_| [0.0, 1.0]));
+}
+
 /// A fill (`/ca`) and stroke (`/CA`) opacity, each 0 to 1, kept as `f32`
 /// bits so that equal values share one ExtGState.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -988,13 +1102,14 @@ impl Opacity {
 }
 
 /// What a page's content stream names in its resources besides fonts and
-/// images: the soft masks it installs (`SM0`, `SM1`, …) and the opacities
-/// it paints with (`Op0`, `Op1`, …, one per distinct pair), in first-use
-/// order.
+/// images: the soft masks it installs (`SM0`, `SM1`, …), the opacities it
+/// paints with (`Op0`, `Op1`, …, one per distinct pair) and the smooth
+/// blends it shades (`Sh0`, `Sh1`, …), in first-use order.
 #[derive(Debug, Default)]
 struct PageStates {
     masks: Vec<PendingMask>,
     opacities: Vec<Opacity>,
+    shadings: Vec<PendingShading>,
 }
 
 impl PageStates {
@@ -1022,7 +1137,7 @@ fn render_page(
 }
 
 /// Renders a page's items into an (uncompressed) content stream, plus the
-/// soft masks and opacities it names.
+/// soft masks, opacities and shadings it names.
 fn render_page_with_states(
     page: &Page,
     subsets: &BTreeMap<FaceId, EmbeddedFont>,
@@ -1167,10 +1282,16 @@ fn draw_soft_mask(
             "a soft mask cannot contain another soft mask".to_string(),
         ));
     }
-    // The mask's form has no resources of its own to name an opacity state.
+    // The mask's form has no resources of its own to name an opacity state
+    // or a shading.
     if !nested.opacities.is_empty() {
         return Err(OfficeError::Internal(
             "a soft mask cannot paint with opacity".to_string(),
+        ));
+    }
+    if !nested.shadings.is_empty() {
+        return Err(OfficeError::Internal(
+            "a soft mask cannot paint a smooth blend".to_string(),
         ));
     }
     const FAR: f64 = 100_000.0;
@@ -1273,6 +1394,21 @@ fn draw_item(
         Item::Path { commands, paint } => {
             draw_path(content, pos, page_h, commands, paint);
         }
+        Item::LinearGradient {
+            w_pt,
+            h_pt,
+            from,
+            to,
+            stops,
+        } => draw_linear_gradient(
+            content,
+            pos,
+            page_h,
+            [*w_pt, *h_pt],
+            [*from, *to],
+            stops,
+            states,
+        ),
         Item::Clip {
             commands,
             fill_rule,
@@ -1453,6 +1589,56 @@ fn draw_rect(
         }
         (None, None) => {}
     }
+}
+
+/// Paints a smooth blend over its `size` (width, height) rectangle at
+/// `pos`: the rectangle clips an axial shading drawn in the rectangle's unit
+/// square, so the blend stretches with the rectangle. A blend with one
+/// colour, or with an axis of no length, is painted flat in its last colour.
+fn draw_linear_gradient(
+    content: &mut Content,
+    pos: &Positioned,
+    page_h: f64,
+    size: [f64; 2],
+    axis: [(f64, f64); 2],
+    stops: &[(f64, Rgba)],
+    states: &mut PageStates,
+) {
+    let [w, h] = size;
+    let [from, to] = axis;
+    let segments = blend_segments(stops);
+    let Some(last) = segments.last() else {
+        return;
+    };
+    if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+        return;
+    }
+    let (left, top) = (pos.x_pt as f32, (page_h - pos.y_pt) as f32);
+    let (width, height) = (w as f32, h as f32);
+    let coords = [from.0, from.1, to.0, to.1];
+    let flat = segments
+        .iter()
+        .all(|segment| segment.c0 == last.c1 && segment.c1 == last.c1);
+    if flat || !coords.iter().all(|value| value.is_finite()) || from == to {
+        let [r, g, b] = last.c1;
+        content.rect(left, top - height, width, height);
+        content.set_fill_rgb(r, g, b);
+        content.fill_nonzero();
+        return;
+    }
+    content.save_state();
+    content.rect(left, top - height, width, height);
+    content.clip_nonzero();
+    content.end_path();
+    // The unit square, y down from its top-left corner, onto the rectangle.
+    content.transform([width, 0.0, 0.0, -height, left, top]);
+    let name = shading_res_name(states.shadings.len());
+    states.shadings.push(PendingShading {
+        coords: coords.map(|value| value as f32),
+        segments,
+    });
+    content.shading(Name(name.as_bytes()));
+    content.restore_state();
 }
 
 fn draw_line(
@@ -2451,6 +2637,9 @@ fn opacity_res_name(idx: usize) -> String {
 fn image_res_name(idx: usize) -> String {
     format!("Im{idx}")
 }
+fn shading_res_name(idx: usize) -> String {
+    format!("Sh{idx}")
+}
 
 /// A convenience used by the CLI/tests to check the header quickly.
 pub fn is_pdf(bytes: &[u8]) -> bool {
@@ -3251,6 +3440,123 @@ mod tests {
             .expect_err("a see-through soft mask must fail closed");
         assert!(
             matches!(&error, OfficeError::Internal(detail) if detail.contains("opacity")),
+            "{error:?}"
+        );
+    }
+
+    fn opaque(r: u8, g: u8, b: u8) -> Rgba {
+        Rgba { r, g, b, a: 1.0 }
+    }
+
+    fn blend(stops: Vec<(f64, Rgba)>) -> Positioned {
+        Positioned {
+            x_pt: 10.0,
+            y_pt: 20.0,
+            item: Item::LinearGradient {
+                w_pt: 40.0,
+                h_pt: 30.0,
+                from: (0.0, 0.5),
+                to: (1.0, 0.5),
+                stops,
+            },
+        }
+    }
+
+    /// A smooth blend is one shading, clipped to its rectangle and drawn in
+    /// the rectangle's unit square (y down), named in the page's shadings.
+    #[test]
+    fn a_smooth_blend_is_one_clipped_shading_in_its_unit_square() {
+        let page = Page {
+            width_pt: 100.0,
+            height_pt: 100.0,
+            items: vec![blend(vec![
+                (0.0, opaque(255, 0, 0)),
+                (1.0, opaque(0, 0, 255)),
+            ])],
+        };
+        let (bytes, states) =
+            render_page_with_states(&page, &BTreeMap::new(), &[]).expect("render page");
+        assert_eq!(
+            String::from_utf8(bytes).expect("ASCII content stream"),
+            "q\n10 50 40 30 re\nW\nn\n40 0 0 -30 10 80 cm\n/Sh0 sh\nQ"
+        );
+        assert_eq!(states.shadings.len(), 1);
+        assert_eq!(states.shadings[0].coords, [0.0, 0.5, 1.0, 0.5]);
+        assert_eq!(
+            states.shadings[0].segments,
+            vec![BlendSegment {
+                start: 0.0,
+                end: 1.0,
+                c0: [1.0, 0.0, 0.0],
+                c1: [0.0, 0.0, 1.0],
+            }]
+        );
+    }
+
+    /// A blend of one colour is a flat fill and needs no shading.
+    #[test]
+    fn a_one_colour_blend_is_a_flat_fill() {
+        let red = opaque(255, 0, 0);
+        let page = Page {
+            width_pt: 100.0,
+            height_pt: 100.0,
+            items: vec![blend(vec![(0.3, red), (0.7, red)])],
+        };
+        let (bytes, states) =
+            render_page_with_states(&page, &BTreeMap::new(), &[]).expect("render page");
+        assert_eq!(
+            String::from_utf8(bytes).expect("ASCII content stream"),
+            "10 50 40 30 re\n1 0 0 rg\nf"
+        );
+        assert!(states.shadings.is_empty());
+    }
+
+    /// The end colours run on to 0 and 1, positions are sorted and clamped,
+    /// and two stops at one place make a sharp edge there.
+    #[test]
+    fn blend_segments_pad_the_ends_and_keep_sharp_edges() {
+        let [green, red, blue, white] = [
+            opaque(0, 255, 0),
+            opaque(255, 0, 0),
+            opaque(0, 0, 255),
+            opaque(255, 255, 255),
+        ];
+        let segment = |start, end, c0: [f32; 3], c1: [f32; 3]| BlendSegment { start, end, c0, c1 };
+        assert_eq!(
+            blend_segments(&[(0.5, red), (0.5, blue), (0.2, green), (1.5, white)]),
+            vec![
+                segment(0.0, 0.2, [0.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
+                segment(0.2, 0.5, [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]),
+                segment(0.5, 1.0, [0.0, 0.0, 1.0], [1.0, 1.0, 1.0]),
+            ]
+        );
+        assert!(blend_segments(&[]).is_empty());
+    }
+
+    /// A soft mask's form has no resources to name a shading, so a blend
+    /// inside one fails closed.
+    #[test]
+    fn a_soft_mask_never_paints_a_smooth_blend() {
+        let shaded = blend(vec![(0.0, opaque(0, 0, 0)), (1.0, opaque(255, 255, 255))]);
+        let page = Page {
+            width_pt: 100.0,
+            height_pt: 100.0,
+            items: vec![Positioned {
+                x_pt: 0.0,
+                y_pt: 0.0,
+                item: Item::Styled {
+                    style: GraphicsStyle {
+                        soft_mask: Some(vec![shaded.clone()]),
+                        ..GraphicsStyle::default()
+                    },
+                    items: vec![shaded],
+                },
+            }],
+        };
+        let error = render_page(&page, &BTreeMap::new(), &[])
+            .expect_err("a shaded soft mask must fail closed");
+        assert!(
+            matches!(&error, OfficeError::Internal(detail) if detail.contains("smooth blend")),
             "{error:?}"
         );
     }

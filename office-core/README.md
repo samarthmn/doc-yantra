@@ -98,7 +98,11 @@ Ecma's notice are in [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md).
 The table has no `upArrow`, so `upArrow` is the table's `downArrow` mirrored
 top to bottom. Guides, adjustments and arcs follow the table, paths marked
 `darken`/`darkenLess`/`lighten`/`lightenLess` are shaded 40%/20% toward black
-or white, and text sits in the preset's text rectangle.
+or white, and text sits in the preset's text rectangle. Two things differ
+from the table, as PowerPoint draws them: `pie`'s text rectangle names its
+top and right guides the wrong way round, so they are swapped back, and
+filled paths are painted before line-only ones, so the lines of `chartPlus`,
+`chartStar` and `chartX` show over the fill.
 
 - **Lines.** Preset and custom dashes, caps, joins and the miter limit become
   PDF line settings. Compound lines (`dbl`, `thickThin`, `thinThick`, `tri`)
@@ -117,13 +121,20 @@ or white, and text sits in the preset's text rectangle.
   stroke opacity (`/CA`), set for that part alone, so a see-through shape
   leaves what lies under it visible; opaque content carries no transparency
   state. A pattern's background and marks each keep their own opacity.
-  Gradient stops are painted opaque, as before: gradients are drawn as bands
-  that overlap a little, and see-through bands would show seams. Word text
-  boxes read only an opaque `a:srgbClr` colour.
+  Gradient stops are painted opaque, as before. Word text boxes read only an
+  opaque `a:srgbClr` colour.
+- **Gradients.** A linear gradient is one smooth PDF shading clipped to the
+  shape, exactly each stop's colour at its stop and blending in between; the
+  angle is taken in the shape's own box, which stretches with the shape.
 - **Soft effects.** Shadows (`a:outerShdw`, `a:innerShdw`, `a:prstShdw`),
   `a:glow`, `a:softEdge` and `a:reflection`, set on the shape or through its
   theme effect style, are left out. `profile()` and `convert()` both report
   the warning `effect_omitted`; the detail names the effect and the shape.
+- **Flips and text.** A flipped shape's outline is mirrored, its text never
+  is: a left-to-right flip moves the text box with the shape, and a
+  top-to-bottom flip (or both) turns the text half a turn. Text taller than
+  its box keeps its anchor, overflowing evenly above and below when centred
+  and upward when anchored at the bottom.
 - **Pictures.** A picture whose frame is a non-rectangular preset is clipped
   to that shape's path.
 - **Links.** A shape's `a:hlinkClick` becomes a PDF link over the shape, with
@@ -157,9 +168,12 @@ the legend).
   unit above `max + (max − min)/20`, and the minimum is zero unless the data
   lie within the top sixth of the maximum, when it is the first major unit at
   or below `min − (max − min)/20` (negative data mirror this). The automatic
-  major unit is the smallest 1, 2 or 5 × 10ⁿ giving at most ten intervals; a
-  100% axis runs 0% to 100% in steps of 10%. The file's minimum, maximum and
-  major unit win; with only an end fixed, the unit is still a round one.
+  major unit is the smallest 1, 2 or 5 × 10ⁿ giving at most ten intervals
+  whose labels have room: each interval is at least 1.25 times as long as a
+  label along the axis (fitted to Office's exports), so a shorter axis takes
+  a larger step. A 100% axis runs 0% to 100% in steps of 10%, 20% or 50% by
+  the same rule. The file's minimum, maximum and major unit win; with only an
+  end fixed, the unit is still a round one.
 - **Styling.** Chart-part `c:spPr` (solid or no fill; line width, colour and
   dash; the opacity of both) and `c:txPr` or rich text (size, bold, italic,
   colour, typeface and rotation) are honoured. A part the file leaves
