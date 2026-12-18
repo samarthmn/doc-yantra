@@ -411,7 +411,7 @@ dependencies = [
 
 [[package]]
 name = "office-core"
-version = "0.0.28"
+version = "0.0.29"
 dependencies = [
  "image",
  "image-core",
@@ -435,7 +435,7 @@ dependencies = [
 
 [[package]]
 name = "office-core-wasm"
-version = "0.0.28"
+version = "0.0.29"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",

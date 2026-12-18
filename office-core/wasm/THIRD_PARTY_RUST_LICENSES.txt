@@ -27,9 +27,9 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
 
 Used by:
-- office-core 0.0.28
-- office-core 0.0.28
-- office-core-wasm 0.0.28
+- office-core 0.0.29
+- office-core 0.0.29
+- office-core-wasm 0.0.29
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
