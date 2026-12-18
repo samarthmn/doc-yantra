@@ -20,7 +20,7 @@ const CORE_UNPACKED_LIMIT = 15 * 1024 * 1024;
 const FONT_PACKED_LIMIT = 145 * 1024 * 1024;
 const FONT_EXTENSION = /\.(?:otc|otf|ttc|ttf|woff2?)$/iu;
 const FORBIDDEN_CORE_PATH = /(^|\/)(?:corpora|corpus|fidelity-corpus|fixtures|fonts|mock-files|src|target|tests?)(?:\/|$)/iu;
-// Every package is public on npmjs.com, staged by trusted publishing from the
+// Every package is public on npmjs.com, published by trusted publishing from the
 // one repository named in each manifest.
 const PACKAGE_REGISTRY = "https://registry.npmjs.org/";
 const PACKAGE_REGISTRY_HOST = "registry.npmjs.org";
