@@ -35,8 +35,8 @@ exact release:
 
 ```jsonc
 // app package.json
-"@samarthmn/doc-yantra": "0.0.28",
-"@samarthmn/doc-yantra-office": "0.0.28"
+"@samarthmn/doc-yantra": "0.0.29",
+"@samarthmn/doc-yantra-office": "0.0.29"
 ```
 
 > Releases stay on the **0.0.x** line. On `0.0.x`, a caret pins the exact patch
@@ -147,7 +147,7 @@ audits every `npm pack`, enforces core/font byte budgets, and runs package smoke
 checks without changing repository or registry state:
 
 ```bash
-scripts/release.sh            # validate the 0.0.28 candidate
+scripts/release.sh            # validate the 0.0.29 candidate
 scripts/release.sh --publish  # push its tag; the workflow stages the packages on npmjs.com
 ```
 

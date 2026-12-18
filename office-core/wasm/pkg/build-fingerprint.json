@@ -1,8 +1,8 @@
 {
   "target": "office",
-  "sourceHash": "69ad47a637c3d03bb3e0104e08116cb8f93dc72c7c3d4b8ab10eaef655903c69",
+  "sourceHash": "df1ad3844f85902f88df18bda8a3f49fff401bf6db55abe2eaf9519bcc784f29",
   "fileCount": 133,
-  "artifactHash": "8f959588936fb5d0fbb23f9dc570989c640fb5cff2057698ac8b30ab19371e46",
+  "artifactHash": "9d677ba3d93f4048d6d454d96e4e949063fbbadae2a9254ee739f691526a2c5a",
   "artifactFileCount": 33,
   "artifacts": [
     {
@@ -27,7 +27,7 @@
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",
-      "sha256": "ffc46ee7b28bc8ba5215ad1bc4bfebb30f8ac18736248cb58f38d67afd0c8f22",
+      "sha256": "d403f64d1c946b8c4e1fb62d742d315090802d8778a28e907d23862d062d61c9",
       "byteLength": 301911
     },
     {
@@ -82,8 +82,8 @@
     },
     {
       "path": "office_core_wasm_bg.wasm",
-      "sha256": "d27d54bbb7b08a76cf30fcc37abb0dce2cc4a2f21d01ce8c21e40e580046731f",
-      "byteLength": 5907188
+      "sha256": "f8e2e3ca5bc227e56cb29dd1adba6fe2b4c3511fae040b739a96c713d1536528",
+      "byteLength": 5908955
     },
     {
       "path": "office_core_wasm_bg.wasm.d.ts",
@@ -92,7 +92,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "2081c0d3e758e76246a717e8f7843ab9e5389cfb79149e42def3b1721843d928",
+      "sha256": "06e5d528b72604ebb3dbf29652e551890e7ab8f907501d31992a588a3706322b",
       "byteLength": 2354
     },
     {
