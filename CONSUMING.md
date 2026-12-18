@@ -314,13 +314,12 @@ Versions remain lockstep on the `0.0.x` line and published versions are
 immutable. The default release preparation is side-effect-free. Once the exact
 candidate commit is reviewed, `--publish` pushes its version tag. The tag starts
 the release workflow, which uses npm trusted publishing (no stored npm token) to
-stage the four packages on npmjs.com and creates the GitHub release. Its
+publish the four packages to npmjs.com and creates the GitHub release. Its
 `verify` job runs every check, rebuilds the adapter and test-installs the
-release downloads without publish rights; only the `stage` job after it, which
+release downloads without publish rights; only the `publish` job after it, which
 installs nothing but the pinned npm and runs only the repository's own scripts,
-can publish. Nothing is live until the owner approves each staged package with
-`npm stage approve <stage-id>` and a second factor; the workflow log prints each
-stage id with its tarball integrity.
+can publish. The packages go live as soon as that job publishes them; the
+workflow log prints each live package with its tarball integrity.
 
 ```bash
 node scripts/package-audit.mjs

@@ -40,28 +40,37 @@ test("fidelity fetches one fixed PDFium build with a platform checksum gate", ()
   assert.match(fetch, /tr '\[:upper:\]' '\[:lower:\]'/u, "uppercase checksum input must work with macOS shasum output");
 });
 
-test("publisher stages only tarballs absent from the registry, after auditing them", async () => {
+test("publisher publishes only tarballs absent from the registry, after auditing them", async () => {
   const commands = [];
+  const integrity = `sha512-${createHash("sha512").update("fonts tarball").digest("base64")}`;
+  // Packages publish in order, so after n publishes the first n are live.
+  const order = ["@samarthmn/doc-yantra-fonts", "@samarthmn/doc-yantra", "@samarthmn/doc-yantra-office", "@samarthmn/dockosha-provider-docyantra"];
+  let publishedCount = 0;
   const result = await publishPackages({
     root,
     dryRun: false,
+    wait: async () => {},
     run(command, args) {
       commands.push([command, args]);
       if (command === process.execPath) return { stdout: "package audit passed" };
       if (args[0] === "--version") return { stdout: "11.15.0" };
       if (args[0] === "pack") return packedResult(args, "fonts.tgz", "fonts tarball");
-      if (args[0] === "view") return { stdout: "not found", stderr: "npm error code E404", status: 1 };
-      if (args[0] === "stage" && args[1] === "publish") {
-        return { stdout: `+ candidate@0.0.0 (staged with id stage-${commands.length})\n` };
+      if (args[0] === "view") {
+        const name = args[1].slice(0, args[1].lastIndexOf("@"));
+        if (order.indexOf(name) < publishedCount) return { stdout: JSON.stringify(integrity) };
+        return { stdout: "not found", stderr: "npm error code E404", status: 1 };
+      }
+      if (args[0] === "publish") {
+        publishedCount += 1;
+        return { stdout: "+ candidate@0.0.0\n" };
       }
       throw new Error(`unexpected command: ${command} ${args.join(" ")}`);
     },
   });
-  assert.equal(result.staged.length, 4);
+  assert.equal(result.published.length, 4);
   assert.equal(result.skipped.length, 0);
-  assert.ok(result.staged.every(({ stageId }) => /^stage-\d+$/u.test(stageId)), "every stage id is reported");
-  assert.equal(commands.filter(([, args]) => args[0] === "stage").length, 4);
-  assert.equal(commands.some(([, args]) => args[0] === "publish"), false, "never npm publish");
+  assert.equal(commands.filter(([, args]) => args[0] === "publish").length, 4);
+  assert.equal(commands.some(([, args]) => args[0] === "stage"), false, "never npm stage");
   const auditAt = commands.findIndex(([command]) => command === process.execPath);
   const firstRegistryLookup = commands.findIndex(([, args]) => args[0] === "view");
   assert.ok(auditAt >= 0 && auditAt < firstRegistryLookup, "the packed tarballs must be audited before registry decisions");
@@ -81,16 +90,16 @@ test("publisher skips an exact existing integrity but refuses a mismatched immut
           view += 1;
           return { stdout: JSON.stringify(view === 1 ? localIntegrity : "sha512-different") };
         }
-        throw new Error("staging must not start after an integrity mismatch");
+        throw new Error("publishing must not start after an integrity mismatch");
       },
     }),
     /integrity mismatch/u,
   );
 });
 
-test("publisher validates every immutable registry slot before staging any package", async () => {
+test("publisher validates every immutable registry slot before publishing any package", async () => {
   let view = 0;
-  let stages = 0;
+  let publishes = 0;
   await assert.rejects(
     publishPackages({
       root,
@@ -103,16 +112,16 @@ test("publisher validates every immutable registry slot before staging any packa
           if (view === 1) return { stderr: "npm error code E404", status: 1 };
           return { stdout: JSON.stringify("sha512-different") };
         }
-        if (args[0] === "stage") {
-          stages += 1;
-          return { stdout: "+ candidate@0.0.0 (staged with id stage-1)\n" };
+        if (args[0] === "publish") {
+          publishes += 1;
+          return { stdout: "+ candidate@0.0.0\n" };
         }
         throw new Error(`unexpected command: ${args[0]}`);
       },
     }),
     /integrity mismatch/u,
   );
-  assert.equal(stages, 0, "an immutable mismatch must abort before the first stage");
+  assert.equal(publishes, 0, "an immutable mismatch must abort before the first publish");
 });
 
 test("publisher rejects an npm-reported integrity that does not match its packed bytes", async () => {
@@ -235,7 +244,7 @@ test("adapter lock contract rejects engine tarballs without SHA-512 SRI", () => 
   }
 });
 
-test("publisher refuses an npm without npm stage before packing anything", async () => {
+test("publisher refuses an npm without trusted publishing before packing anything", async () => {
   const commands = [];
   await assert.rejects(
     publishPackages({
@@ -243,16 +252,16 @@ test("publisher refuses an npm without npm stage before packing anything", async
       audit() {},
       run(command, args) {
         commands.push([command, args]);
-        if (args[0] === "--version") return { stdout: "11.5.1" };
+        if (args[0] === "--version") return { stdout: "11.5.0" };
         throw new Error(`an old npm must be refused before ${args[0]}`);
       },
     }),
-    /npm >= 11\.15\.0 is required for npm stage; found 11\.5\.1/u,
+    /npm >= 11\.5\.1 is required for trusted publishing; found 11\.5\.0/u,
   );
   assert.deepEqual(commands.map(([, args]) => args[0]), ["--version"]);
 });
 
-test("publisher dry run packs in dependency order and never stages or publishes", async () => {
+test("publisher dry run packs in dependency order and never publishes", async () => {
   const commands = [];
   const result = await publishPackages({
     root,
@@ -266,12 +275,12 @@ test("publisher dry run packs in dependency order and never stages or publishes"
       throw new Error(`dry-run must not execute ${args[0]}`);
     },
   });
-  assert.deepEqual(result.wouldStage.map(({ name }) => name), [
+  assert.deepEqual(result.wouldPublish.map(({ name }) => name), [
     "@samarthmn/doc-yantra-fonts",
     "@samarthmn/doc-yantra",
     "@samarthmn/doc-yantra-office",
     "@samarthmn/dockosha-provider-docyantra",
   ]);
   assert.equal(commands.some(([, args]) => args[0] === "publish" || args[0] === "stage"), false);
-  assert.deepEqual(result.staged, []);
+  assert.deepEqual(result.published, []);
 });

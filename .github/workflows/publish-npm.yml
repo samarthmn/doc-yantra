@@ -5,7 +5,7 @@ on:
     tags:
       - "0.0.*"
 
-# Trusted publishing: npm exchanges the stage job's GitHub OIDC token for a
+# Trusted publishing: npm exchanges the publish job's GitHub OIDC token for a
 # short-lived publish credential, so no npm token is stored anywhere. The owner
 # registers this exact workflow file name (publish-npm.yml) as the trusted
 # publisher of each package. Nothing is granted by default; each job asks for
@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: 22.14.0
           package-manager-cache: false
-      # npm stage first shipped in npm 11.15.0; trusted publishing needs 11.5.1.
+      # Pinned npm; trusted publishing needs 11.5.1 or later.
       - name: Install pinned npm
         run: npm install --global npm@11.15.0
       - name: Set up pinned Rust toolchain
@@ -96,7 +96,7 @@ jobs:
           node scripts/verify-font-cdn.mjs
 
       # The digest covers the checksums of the three core tarballs and the font
-      # package; the stage job uploads its downloads only if they match it.
+      # package; the publish job uploads its downloads only if they match it.
       - name: Build and verify named consumer release assets
         id: assets
         run: |
@@ -112,7 +112,7 @@ jobs:
   # The only job that can publish. It starts after verify passed and runs
   # nothing but the pinned npm, git, gh, zip and this repository's own scripts:
   # no other install, build or third-party tool.
-  stage:
+  publish:
     needs: verify
     if: ${{ startsWith(github.ref, 'refs/tags/0.0.') && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
@@ -130,7 +130,7 @@ jobs:
           node-version: 22.14.0
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
-      # npm stage first shipped in npm 11.15.0; trusted publishing needs 11.5.1.
+      # Pinned npm; trusted publishing needs 11.5.1 or later.
       - name: Install pinned npm
         run: npm install --global --ignore-scripts npm@11.15.0
 
@@ -177,10 +177,10 @@ jobs:
         env:
           VERIFIED_ASSETS: ${{ needs.verify.outputs.assets }}
 
-      # The script audits the exact tarballs, stages each package and prints its
-      # stage id; nothing is live until the owner runs
-      # npm stage approve <stage-id> with a second factor.
-      - name: Stage integrity-addressed packages on npmjs.com
+      # The script audits the exact tarballs, checks every registry slot first,
+      # publishes each package (live straight away) and confirms its live
+      # integrity.
+      - name: Publish integrity-addressed packages to npmjs.com
         run: node scripts/publish-npm.mjs
 
       - name: Create or update GitHub release

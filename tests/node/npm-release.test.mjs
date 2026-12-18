@@ -66,7 +66,7 @@ function fakeNpm({ live = {} } = {}) {
   const commands = [];
   const integrities = new Map();
   const byDirectory = new Map(PACKAGES.map(([relative, name]) => [join(root, relative), name]));
-  let stages = 0;
+  const published = new Set();
   function run(command, args, options = {}) {
     commands.push([command, ...args]);
     assert.equal(command, "npm", `unexpected command: ${command}`);
@@ -82,36 +82,36 @@ function fakeNpm({ live = {} } = {}) {
     }
     if (args[0] === "view") {
       const name = args[1].slice(0, args[1].lastIndexOf("@"));
-      const state = live[name];
+      const state = published.has(name) ? "same" : live[name];
       if (state === undefined) {
         return { status: 1, stderr: `npm error code E404\nnpm error 404 No match found for version ${VERSION}\n` };
       }
       return { stdout: `${JSON.stringify(state === "same" ? integrities.get(name) : state)}\n` };
     }
-    if (args[0] === "stage" && args[1] === "publish") {
-      stages += 1;
-      const name = PACKAGES.find(([, candidate]) => tarballName(candidate) === basename(args[2]))?.[1];
-      return { stdout: `+ ${name}@${VERSION} (staged with id stage-${stages})\n` };
+    if (args[0] === "publish") {
+      const name = PACKAGES.find(([, candidate]) => tarballName(candidate) === basename(args[1]))?.[1];
+      published.add(name);
+      return { stdout: `+ ${name}@${VERSION}\n` };
     }
     throw new Error(`unexpected npm command: ${args.join(" ")}`);
   }
   return { run, commands, integrities };
 }
 
-function stageCommands(commands) {
+function publishCommands(commands) {
   return commands
-    .filter(([, subcommand]) => subcommand === "stage")
-    .map(([command, subcommand, action, tarball, ...rest]) => {
+    .filter(([, subcommand]) => subcommand === "publish")
+    .map(([command, subcommand, tarball, ...rest]) => {
       assert.ok(
         tarball.startsWith(`${join(root, "tmp")}${sep}`),
-        `staged tarballs must come from the repository tmp/: ${tarball}`,
+        `published tarballs must come from the repository tmp/: ${tarball}`,
       );
-      return [command, subcommand, action, basename(tarball), ...rest];
+      return [command, subcommand, basename(tarball), ...rest];
     });
 }
 
-function expectedStage(name) {
-  return ["npm", "stage", "publish", tarballName(name), "--registry", NPM_REGISTRY, "--access", "public"];
+function expectedPublish(name) {
+  return ["npm", "publish", tarballName(name), "--registry", NPM_REGISTRY, "--access", "public"];
 }
 
 // The release workflow's jobs: job id -> the job's lines, without comment lines.
@@ -147,18 +147,18 @@ const RELEASE_JOB_IF =
 test("publish workflow uses trusted publishing", () => {
   const workflow = read(".github/workflows/publish-npm.yml");
   const jobs = workflowJobs(workflow);
-  assert.deepEqual([...jobs.keys()], ["verify", "stage"]);
+  assert.deepEqual([...jobs.keys()], ["verify", "publish"]);
   // Nothing by default; each job asks for what it needs.
   assert.match(workflow, /^permissions: \{\}$/mu);
   assert.equal(workflow.match(/^\s*permissions:/gmu)?.length, 1 + jobs.size, "one permissions block per job");
   assert.deepEqual(jobPermissions(jobs.get("verify")), ["contents: read"]);
-  assert.deepEqual(jobPermissions(jobs.get("stage")), ["contents: write", "id-token: write"]);
-  assert.equal(workflow.match(/id-token:\s*write/gu)?.length, 1, "only the staging job can ask for the OIDC token");
+  assert.deepEqual(jobPermissions(jobs.get("publish")), ["contents: write", "id-token: write"]);
+  assert.equal(workflow.match(/id-token:\s*write/gu)?.length, 1, "only the publish job can ask for the OIDC token");
   assert.doesNotMatch(workflow, /packages:\s*write/u);
   assert.doesNotMatch(workflow, /NODE_AUTH_TOKEN/u);
   assert.doesNotMatch(workflow, /secrets\./u);
   assert.deepEqual(
-    [...jobs.get("stage").matchAll(/registry-url:\s*(\S+)/gu)].map((match) => match[1]),
+    [...jobs.get("publish").matchAll(/registry-url:\s*(\S+)/gu)].map((match) => match[1]),
     [NPM_REGISTRY],
   );
   assert.deepEqual(
@@ -170,13 +170,13 @@ test("publish workflow uses trusted publishing", () => {
 
 test("the job that can publish installs and builds nothing but the pinned npm", () => {
   const jobs = workflowJobs(read(".github/workflows/publish-npm.yml"));
-  assert.deepEqual([...jobs.keys()], ["verify", "stage"]);
+  assert.deepEqual([...jobs.keys()], ["verify", "publish"]);
   const verify = jobs.get("verify");
-  const stage = jobs.get("stage");
-  // Both jobs run only for an owner-pushed 0.0.x tag, and staging only after verify passed.
+  const publish = jobs.get("publish");
+  // Both jobs run only for an owner-pushed 0.0.x tag, and publishing only after verify passed.
   assert.ok(verify.includes(`    ${RELEASE_JOB_IF}\n`), "verify job: owner and tag check");
-  assert.ok(stage.includes(`    ${RELEASE_JOB_IF}\n`), "stage job: owner and tag check");
-  assert.match(stage, /^ {4}needs: verify$/mu);
+  assert.ok(publish.includes(`    ${RELEASE_JOB_IF}\n`), "publish job: owner and tag check");
+  assert.match(publish, /^ {4}needs: verify$/mu);
   for (const [name, job] of jobs) {
     assert.match(job, /git merge-base --is-ancestor "\$GITHUB_SHA" origin\/main/u, `${name}: commit-on-main check`);
     assert.match(job, /manifest\.version !== version/u, `${name}: tag and lockstep version check`);
@@ -203,53 +203,53 @@ test("the job that can publish installs and builds nothing but the pinned npm", 
     verify,
     /run: \|\n\s+scripts\/build-adapter\.sh\n\s+git diff --exit-code -- packages\/dockosha-provider\/dist packages\/dockosha-provider\/build-fingerprint\.json\n/u,
   );
-  // The pinned npm is the staging job's only install, and no install script
+  // The pinned npm is the publish job's only install, and no install script
   // runs during it.
   const npmInstall = "run: npm install --global --ignore-scripts npm@11.15.0";
   assert.deepEqual(
-    stage
+    publish
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => /\bnpm (?:install|i)\b/u.test(line)),
     [npmInstall],
   );
-  const stageRuns = stage.replace(npmInstall, "");
+  const publishRuns = publish.replace(npmInstall, "");
   assert.doesNotMatch(
-    stageRuns,
+    publishRuns,
     /build-adapter|\bcargo\b|\brustup\b|verify-release-assets|\bnpm (?:install|i|ci|exec|run|update)\b|\bnpx\b|\bpnpm\b|\byarn\b|\bpip\b|\bcurl\b|\bwget\b|\btsc\b/u,
-    "the staging job runs only the pinned npm, git, gh, zip and the repository's own scripts",
+    "the publish job runs only the pinned npm, git, gh, zip and the repository's own scripts",
   );
   assert.deepEqual(
-    [...stage.matchAll(/uses:\s*(\S+)/gu)].map((match) => match[1]),
+    [...publish.matchAll(/uses:\s*(\S+)/gu)].map((match) => match[1]),
     [
       "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1",
       "actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38",
     ],
   );
 
-  // The staging job rebuilds the release downloads with first-party code and
+  // The publish job rebuilds the release downloads with first-party code and
   // uploads them only if they match the ones the verify job installed and ran.
   assert.match(verify, /^ {6}assets: \$\{\{ steps\.assets\.outputs\.digest \}\}$/mu);
   assert.match(verify, /^ {8}id: assets$/mu);
   assert.match(verify, /echo "digest=\$DIGEST" >> "\$GITHUB_OUTPUT"/u);
-  assert.match(stage, /VERIFIED_ASSETS: \$\{\{ needs\.verify\.outputs\.assets \}\}/u);
-  assert.match(stage, /"\$DIGEST" != "\$VERIFIED_ASSETS"/u);
+  assert.match(publish, /VERIFIED_ASSETS: \$\{\{ needs\.verify\.outputs\.assets \}\}/u);
+  assert.match(publish, /"\$DIGEST" != "\$VERIFIED_ASSETS"/u);
   const digest = /DIGEST="\$\(.*\)"$/mu;
-  assert.equal(verify.match(digest)?.[0], stage.match(digest)?.[0], "both jobs compute the digest the same way");
+  assert.equal(verify.match(digest)?.[0], publish.match(digest)?.[0], "both jobs compute the digest the same way");
   assert.ok(
-    stage.indexOf("node scripts/create-release-assets.mjs") < stage.indexOf("run: node scripts/publish-npm.mjs"),
-    "the downloads are checked before anything is staged",
+    publish.indexOf("node scripts/create-release-assets.mjs") < publish.indexOf("run: node scripts/publish-npm.mjs"),
+    "the downloads are checked before anything is published",
   );
 });
 
-test("the publisher requires the lowest npm that has npm stage", () => {
+test("the publisher requires the lowest npm that has trusted publishing", () => {
   const workflow = read(".github/workflows/publish-npm.yml");
   assert.match(workflow, /node-version:\s*22\.14\.0/u);
   assert.match(workflow, /npm install --global npm@11\.15\.0/u);
-  assert.doesNotThrow(() => publisher.assertRuntimeFloors({ nodeVersion: "22.14.0", npmVersion: "11.15.0" }));
+  assert.doesNotThrow(() => publisher.assertRuntimeFloors({ nodeVersion: "22.14.0", npmVersion: "11.5.1" }));
   assert.throws(
-    () => publisher.assertRuntimeFloors({ nodeVersion: "22.14.0", npmVersion: "11.14.1" }),
-    /npm >= 11\.15\.0 is required/u,
+    () => publisher.assertRuntimeFloors({ nodeVersion: "22.14.0", npmVersion: "11.5.0" }),
+    /npm >= 11\.5\.1 is required/u,
   );
   assert.throws(
     () => publisher.assertRuntimeFloors({ nodeVersion: "22.13.1", npmVersion: "11.15.0" }),
@@ -257,40 +257,46 @@ test("the publisher requires the lowest npm that has npm stage", () => {
   );
 });
 
-test("publish script stages the four packages on npmjs.com", async () => {
-  // Nothing is live yet: all four are staged, font pack first, adapter last.
+test("publish script publishes the four packages to npmjs.com and confirms them live", async () => {
+  // Font pack first, adapter last; each goes live straight away.
   const fresh = fakeNpm();
-  const result = await publisher.publishPackages({ root, audit() {}, run: fresh.run });
-  assert.deepEqual(stageCommands(fresh.commands), PACKAGES.map(([, name]) => expectedStage(name)));
-  assert.equal(fresh.commands.some(([, subcommand]) => subcommand === "publish"), false, "never npm publish");
+  const result = await publisher.publishPackages({ root, audit() {}, run: fresh.run, wait: async () => {} });
+  assert.deepEqual(publishCommands(fresh.commands), PACKAGES.map(([, name]) => expectedPublish(name)));
+  assert.equal(fresh.commands.some(([, subcommand]) => subcommand === "stage"), false, "never npm stage");
   for (const [, ...args] of fresh.commands.filter(([, subcommand]) => subcommand === "view")) {
     assert.deepEqual(args.slice(-2), ["--registry", NPM_REGISTRY]);
   }
+  // Every package is looked up before the first publish and again after its own.
+  const firstPublish = fresh.commands.findIndex(([, subcommand]) => subcommand === "publish");
+  assert.equal(
+    fresh.commands.slice(0, firstPublish).filter(([, subcommand]) => subcommand === "view").length,
+    PACKAGES.length,
+  );
+  assert.equal(fresh.commands.filter(([, subcommand]) => subcommand === "view").length, PACKAGES.length * 2);
   assert.deepEqual(
-    result.staged.map(({ name, version, stageId, integrity }) => [name, version, stageId, integrity]),
-    PACKAGES.map(([, name], index) => [name, VERSION, `stage-${index + 1}`, fresh.integrities.get(name)]),
+    result.published.map(({ name, version, integrity }) => [name, version, integrity]),
+    PACKAGES.map(([, name]) => [name, VERSION, fresh.integrities.get(name)]),
   );
   const report = publisher.formatReport(result).join("\n");
-  for (const { name, stageId, integrity } of result.staged) {
-    // npm stage view shows the staged tarball's SHA-1 shasum; the report must match it.
+  for (const { name, integrity } of result.published) {
     const shasum = createHash("sha1").update(Buffer.from(`${name} tarball`)).digest("hex");
-    assert.match(report, new RegExp(`^\\s*npm stage approve ${stageId}\\b.*${name}@${VERSION}.*${shasum}`, "mu"));
+    assert.match(report, new RegExp(`^published: ${name}@${VERSION} \\(shasum ${shasum}, integrity `, "mu"));
     assert.ok(report.includes(integrity), `report must name the integrity of ${name}`);
   }
 
-  // A version already live with the same integrity is skipped, not staged again.
+  // A version already live with the same integrity is skipped, not published again.
   const partly = fakeNpm({ live: { "@samarthmn/doc-yantra-fonts": "same" } });
-  const resumed = await publisher.publishPackages({ root, audit() {}, run: partly.run });
+  const resumed = await publisher.publishPackages({ root, audit() {}, run: partly.run, wait: async () => {} });
   assert.deepEqual(resumed.skipped.map(({ name }) => name), ["@samarthmn/doc-yantra-fonts"]);
-  assert.deepEqual(stageCommands(partly.commands), PACKAGES.slice(1).map(([, name]) => expectedStage(name)));
+  assert.deepEqual(publishCommands(partly.commands), PACKAGES.slice(1).map(([, name]) => expectedPublish(name)));
 
-  // A live version with another integrity is immutable: fail before staging anything.
+  // A live version with another integrity is immutable: fail before publishing anything.
   const conflicting = fakeNpm({ live: { "@samarthmn/doc-yantra-office": `sha512-${"A".repeat(86)}==` } });
   await assert.rejects(
-    publisher.publishPackages({ root, audit() {}, run: conflicting.run }),
+    publisher.publishPackages({ root, audit() {}, run: conflicting.run, wait: async () => {} }),
     /immutable integrity mismatch for @samarthmn\/doc-yantra-office@/u,
   );
-  assert.deepEqual(stageCommands(conflicting.commands), []);
+  assert.deepEqual(publishCommands(conflicting.commands), []);
 });
 
 test("every package is public on npmjs.com", () => {
@@ -352,17 +358,17 @@ test("the adapter lock resolves engines from npmjs.com only", () => {
   }
 });
 
-test("a 0.0.x tag stages the lockstep release on npmjs.com and creates a GitHub release", () => {
+test("a 0.0.x tag publishes the lockstep release to npmjs.com and creates a GitHub release", () => {
   const workflow = read(".github/workflows/publish-npm.yml");
   const jobs = workflowJobs(workflow);
   const timeoutMinutes = Number(jobs.get("verify")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]);
   assert.ok(timeoutMinutes >= 60, `verify job timeout must cover cold Rust builds, found ${timeoutMinutes} minutes`);
-  assert.ok(Number(jobs.get("stage")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]) > 0, "stage job timeout");
+  assert.ok(Number(jobs.get("publish")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]) > 0, "publish job timeout");
   assert.match(workflow, /push:\s*\n\s+tags:\s*\n\s+- ["']0\.0\.\*["']/u);
-  assert.match(jobs.get("stage"), /run: node scripts\/publish-npm\.mjs$/mu);
+  assert.match(jobs.get("publish"), /run: node scripts\/publish-npm\.mjs$/mu);
   assert.doesNotMatch(workflow, /node --test|cargo test/u, "test suites run outside publishing");
-  assert.match(jobs.get("stage"), /gh release (?:create|upload)/u);
-  assert.match(jobs.get("stage"), /GH_TOKEN:\s*\$\{\{ github\.token \}\}/u);
+  assert.match(jobs.get("publish"), /gh release (?:create|upload)/u);
+  assert.match(jobs.get("publish"), /GH_TOKEN:\s*\$\{\{ github\.token \}\}/u);
   assert.match(jobs.get("verify"), /run: \|\n\s+scripts\/build-adapter\.sh\n/u);
   assert.match(
     jobs.get("verify"),
@@ -373,6 +379,7 @@ test("a 0.0.x tag stages the lockstep release on npmjs.com and creates a GitHub 
     /(?:pdf|office)-core\/wasm\/build\.sh/u,
     "the tag job must publish the reviewed artifacts instead of replacing them with runner-specific WASM",
   );
+  // Only the audited script publishes; the workflow never runs npm publish itself.
   assert.doesNotMatch(workflow, /\bnpm (?:stage )?publish\b|npm-production|NPM_TOKEN/u);
 });
 
@@ -430,5 +437,5 @@ test("the release script can safely push the prepared version tag", () => {
   assert.match(release, /git tag "\$VERSION"/u);
   assert.match(release, /git push --atomic origin main "\$VERSION"/u);
   assert.match(release, /npmjs\.com/u);
-  assert.match(release, /npm stage approve <stage-id>/u);
+  assert.doesNotMatch(release, /npm stage/u);
 });
