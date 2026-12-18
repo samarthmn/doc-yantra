@@ -1,12 +1,14 @@
 import "./package-features.test.mjs";
 import "./office.test.mjs";
 import "./office-coverage.test.mjs";
+import "./failure-list.test.mjs";
 import "./release-contract.test.mjs";
 import "./doc-yantra-font-provider.test.mjs";
 import "./font-cdn-tools.test.mjs";
-import "./github-packages-release.test.mjs";
+import "./npm-release.test.mjs";
 import "./license-metadata.test.mjs";
 import "./redact-package.test.mjs";
+import "./pdf-exports.test.mjs";
 import "./worker-pdf.test.mjs";
 import "./worker-office.test.mjs";
 import "./worker-client-contract.test.mjs";

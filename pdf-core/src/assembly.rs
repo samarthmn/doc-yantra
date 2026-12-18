@@ -287,74 +287,81 @@ pub fn merge(pdfs: &[&[u8]]) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-/// Splits a PDF into one single-page PDF per page.
+/// Splits a PDF into one single-page PDF per page. Each part is rebuilt from
+/// its own page only (see [`crate::prune`]).
 pub fn split(pdf: &[u8]) -> Result<Vec<Vec<u8>>> {
-    let mut doc = load_doc(pdf)?;
-    let page_map = doc.get_pages();
-    if page_map.is_empty() {
+    split_limited(pdf, usize::MAX, usize::MAX)
+}
+
+/// [`split`] with limits: more than `max_parts` pages, or parts that add up
+/// to more than `max_total_bytes`, fail with [`PdfCoreError::ResourceLimit`]
+/// (the page count is checked before any part is built).
+pub fn split_limited(pdf: &[u8], max_parts: usize, max_total_bytes: usize) -> Result<Vec<Vec<u8>>> {
+    let mut doc = crate::meta::load_for_write(pdf)?;
+    let page_count = doc.get_pages().len();
+    if page_count == 0 {
         return Err(PdfCoreError::InvalidInput("document has no pages".into()));
     }
+    if page_count > max_parts {
+        return Err(resource_limit(format!(
+            "split would make {page_count} parts; the limit is {max_parts}"
+        )));
+    }
     materialize_inherited_attributes(&mut doc)?;
+    let source = crate::prune::Source::new(&doc)?;
 
-    let mut parts = Vec::with_capacity(page_map.len());
-    for page_id in page_map.into_values() {
-        let mut single = doc.clone();
-        rebuild_page_tree(&mut single, &[page_id])?;
-        parts.push(save_doc(single)?);
+    let mut parts = Vec::with_capacity(source.page_count());
+    let mut total = 0usize;
+    for index in 0..source.page_count() {
+        let part = source.build(&[index], "split")?;
+        total = total.saturating_add(part.len());
+        if total > max_total_bytes {
+            return Err(resource_limit(format!(
+                "split output exceeds the {max_total_bytes}-byte limit"
+            )));
+        }
+        parts.push(part);
     }
     Ok(parts)
 }
 
-/// Returns a new PDF containing only `pages` (1-based, in the order given).
+/// Returns a new PDF containing only `pages` (1-based, in the order given),
+/// rebuilt from those pages only (see [`crate::prune`]). A page selected more
+/// than once becomes distinct page objects.
 pub fn extract_pages(pdf: &[u8], pages: &[u32]) -> Result<Vec<u8>> {
-    let mut doc = load_doc(pdf)?;
-    let page_map = doc.get_pages();
-    validate_page_numbers(pages, page_map.len())?;
+    let mut doc = crate::meta::load_for_write(pdf)?;
+    let page_count = doc.get_pages().len();
+    validate_page_numbers(pages, page_count)?;
     materialize_inherited_attributes(&mut doc)?;
-
-    let mut selected = page_ids_for(&page_map, pages.iter().copied())?;
-    // A page selected more than once must become distinct page OBJECTS: a
-    // /Kids array naming the same object twice is no longer a tree (PDF
-    // 32000-1 §7.7.3.2), and later per-page edits (e.g. rotation) would hit
-    // the shared dict once per occurrence. The page dict is copied; content
-    // and resource references may stay shared.
-    let mut seen: BTreeSet<ObjectId> = BTreeSet::new();
-    for page_id in selected.iter_mut() {
-        if !seen.insert(*page_id) {
-            let copy = doc.get_dictionary(*page_id)?.clone();
-            *page_id = doc.add_object(Object::Dictionary(copy));
-        }
-    }
-    rebuild_page_tree(&mut doc, &selected)?;
-    save_doc(doc)
+    let source = crate::prune::Source::new(&doc)?;
+    let selection: Vec<usize> = pages.iter().map(|&number| number as usize - 1).collect();
+    source.build(&selection, "extract")
 }
 
-/// Returns a new PDF with `pages` (1-based) removed.
+/// Returns a new PDF with `pages` (1-based) removed, rebuilt from the kept
+/// pages only (see [`crate::prune`]).
 pub fn delete_pages(pdf: &[u8], pages: &[u32]) -> Result<Vec<u8>> {
-    let mut doc = load_doc(pdf)?;
-    let page_map = doc.get_pages();
-    validate_page_numbers(pages, page_map.len())?;
+    let mut doc = crate::meta::load_for_write(pdf)?;
+    let page_count = doc.get_pages().len();
+    validate_page_numbers(pages, page_count)?;
 
     let to_delete: BTreeSet<u32> = pages.iter().copied().collect();
-    if to_delete.len() == page_map.len() {
+    if to_delete.len() == page_count {
         return Err(PdfCoreError::InvalidInput(
             "cannot delete all pages of a document".into(),
         ));
     }
     materialize_inherited_attributes(&mut doc)?;
-
-    let kept: Vec<ObjectId> = page_map
-        .iter()
-        .filter(|(number, _)| !to_delete.contains(number))
-        .map(|(_, id)| *id)
+    let source = crate::prune::Source::new(&doc)?;
+    let selection: Vec<usize> = (0..page_count)
+        .filter(|index| !to_delete.contains(&(*index as u32 + 1)))
         .collect();
-    rebuild_page_tree(&mut doc, &kept)?;
-    save_doc(doc)
+    source.build(&selection, "delete")
 }
 
 /// Reorders pages to `order` (1-based; must be a permutation of all pages).
 pub fn reorder_pages(pdf: &[u8], order: &[u32]) -> Result<Vec<u8>> {
-    let mut doc = load_doc(pdf)?;
+    let mut doc = crate::meta::load_for_write(pdf)?;
     let page_map = doc.get_pages();
     let page_count = page_map.len();
 
@@ -384,7 +391,9 @@ pub fn reorder_pages(pdf: &[u8], order: &[u32]) -> Result<Vec<u8>> {
 
     let ordered = page_ids_for(&page_map, order.iter().copied())?;
     rebuild_page_tree(&mut doc, &ordered)?;
-    save_doc(doc)
+    let output = save_doc(doc)?;
+    validate_output_pdf(&output, page_count, "reorder")?;
+    Ok(output)
 }
 
 /// Rotates pages by `degrees` (multiple of 90). `pages = None` rotates all.
@@ -395,8 +404,9 @@ pub fn rotate_pages(pdf: &[u8], pages: Option<&[u32]>, degrees: i32) -> Result<V
         )));
     }
 
-    let mut doc = load_doc(pdf)?;
+    let mut doc = crate::meta::load_for_write(pdf)?;
     let page_map = doc.get_pages();
+    let page_count = page_map.len();
     let targets: Vec<ObjectId> = match pages {
         Some(numbers) => {
             validate_page_numbers(numbers, page_map.len())?;
@@ -420,7 +430,9 @@ pub fn rotate_pages(pdf: &[u8], pages: Option<&[u32]>, degrees: i32) -> Result<V
         let rotation = (existing + i64::from(degrees)).rem_euclid(360);
         doc.get_dictionary_mut(page_id)?.set("Rotate", rotation);
     }
-    save_doc(doc)
+    let output = save_doc(doc)?;
+    validate_output_pdf(&output, page_count, "rotate")?;
+    Ok(output)
 }
 
 // ---------------------------------------------------------------------------

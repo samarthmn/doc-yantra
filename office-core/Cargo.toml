@@ -40,6 +40,7 @@ unicode-bidi = "0.3"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 text-core = { path = "../text-core" }
+image-core = { path = "../image-core" }
 pdf-writer = "0.15"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # `benchmark` is an empty upstream feature that exposes the audited integer FDCT.
@@ -63,6 +64,10 @@ exclude = ["wasm"]
 [[test]]
 name = "cff_pdfjs_compat_test"
 path = "../tests/office-core/cff_pdfjs_compat_test.rs"
+
+[[test]]
+name = "chart_test"
+path = "../tests/office-core/chart_test.rs"
 
 [[test]]
 name = "cjk_autospace_bold_test"
@@ -117,6 +122,10 @@ name = "numbering_style_override_test"
 path = "../tests/office-core/numbering_style_override_test.rs"
 
 [[test]]
+name = "opacity_test"
+path = "../tests/office-core/opacity_test.rs"
+
+[[test]]
 name = "opc_test"
 path = "../tests/office-core/opc_test.rs"
 
@@ -129,8 +138,16 @@ name = "pptx_test"
 path = "../tests/office-core/pptx_test.rs"
 
 [[test]]
+name = "pptx_presets_test"
+path = "../tests/office-core/pptx_presets_test.rs"
+
+[[test]]
 name = "public_compat_test"
 path = "../tests/office-core/public_compat_test.rs"
+
+[[test]]
+name = "smartart_test"
+path = "../tests/office-core/smartart_test.rs"
 
 [[test]]
 name = "wml_test"

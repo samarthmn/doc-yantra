@@ -17,27 +17,33 @@ workers re-register cached bytes without repeating successful font downloads.
 The checked-in manifest uses exact public engine pins and an optional exact
 font-pack peer. The release script aligns the adapter, both engines, and font
 package on one `0.0.x` version when it cuts a
-lockstep release. For ordinary local verification against the currently pinned
-engines:
+lockstep release. To build and test against the two engine packages committed
+in this checkout, run from the repository root:
 
 ```bash
+scripts/build-adapter.sh
 cd packages/dockosha-provider
-pnpm install
-pnpm test
+node --test test/*.test.mjs
 ```
 
-The TypeScript build emits CommonJS JavaScript and declarations under `dist/`.
-From DocKosha, install it transiently without changing tracked manifests:
+`scripts/build-adapter.sh` packs both engines from this checkout, installs
+them as tarballs together with the adapter's other dependencies from
+npmjs.com, builds `dist/`, and restamps `build-fingerprint.json`. The
+TypeScript build emits CommonJS JavaScript and declarations under `dist/`.
+The lockfile records the integrity of the engine packages committed in this
+checkout, while `pnpm install` downloads the published ones from npmjs.com, so
+it fails whenever the committed engines have changed since the last release.
 
-```bash
-npm install --no-save /absolute/path/to/doc-yantra/packages/dockosha-provider
-```
+To try the adapter in a consumer such as DocKosha, pack all four packages with
+`scripts/pack-local.sh <out-dir>` and install the tarballs without saving them;
+never add a `file:` or `link:` dependency. See
+[Local development](https://github.com/samarthmn/doc-yantra/blob/HEAD/CONSUMING.md#local-development).
 
 ## Publishing in lockstep
 
 The adapter releases with both engines and the optional font pack on the same
 immutable `0.0.x` version. Maintainers run the repository preparation gate,
-then push the reviewed version tag to start the GitHub Packages workflow:
+then push the reviewed version tag to start the release workflow:
 
 ```bash
 scripts/release.sh
@@ -46,8 +52,10 @@ scripts/release.sh --publish
 
 The gate audits the committed `dist/` against its source fingerprint and packs
 all four candidates without changing Git or registry state. The owner-only tag
-workflow publishes to GitHub Packages after checking every immutable version
-and tarball integrity.
+workflow checks every immutable version and tarball integrity on npmjs.com,
+then stages the four packages there with trusted publishing and prints each
+stage id. Nothing is live until the owner approves each one with
+`npm stage approve <stage-id>`.
 
 ## Font delivery
 

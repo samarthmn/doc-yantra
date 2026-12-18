@@ -360,14 +360,14 @@ const CATALOG: &[CatalogFont] = &[
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FontLock {
+pub(crate) struct FontLock {
     version: u32,
     #[serde(default)]
     fonts: Vec<LockedFont>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct LockedFont {
+pub(crate) struct LockedFont {
     id: String,
     family: String,
     cdn_version: String,
@@ -752,19 +752,27 @@ fn pan_cjk_request_target(request: &FontRequest) -> Option<&'static str> {
         .find_map(office_core::fonts::pan_cjk_substitution_target)
 }
 
-pub(crate) fn refresh_lock(sources: &[(String, Vec<u8>)]) -> Result<usize> {
-    let fetcher = HttpFetcher::new()?;
+/// One committed corpus source whose fonts `lock-fonts` pins.
+pub(crate) struct LockSource {
+    pub(crate) name: String,
+    pub(crate) format: office_core::OfficeFormat,
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// The artifacts the sources need plus the permanent fallbacks, keyed by
+/// download URL. Reads the documents only; nothing is fetched.
+pub(crate) fn desired_lock_artifacts(
+    sources: &[LockSource],
+) -> Result<BTreeMap<String, LockedFont>> {
     let mut desired = BTreeMap::new();
-    for (case_name, source) in sources {
-        let requests = office_core::font_requests(
-            source,
-            office_core::OfficeFormat::Docx,
-            &ConvertOptions::default(),
-        )
-        .with_context(|| format!("discover fonts for fidelity case {case_name}"))?;
+    for source in sources {
+        let case_name = &source.name;
+        let requests =
+            office_core::font_requests(&source.bytes, source.format, &ConvertOptions::default())
+                .with_context(|| format!("discover fonts for fidelity case {case_name}"))?;
         let (requests, _) = provider_requests(
-            source,
-            office_core::OfficeFormat::Docx,
+            &source.bytes,
+            source.format,
             &ConvertOptions::default(),
             &requests,
         )?;
@@ -779,6 +787,52 @@ pub(crate) fn refresh_lock(sources: &[(String, Vec<u8>)]) -> Result<usize> {
             desired.entry(font.url()).or_insert(font);
         }
     }
+    Ok(desired)
+}
+
+/// The locked artifacts a narrowed refresh keeps: every `existing` entry
+/// for a face (catalog id, subset, weight and style) that no `desired`
+/// artifact refreshes.
+pub(crate) fn unlisted_lock_entries(
+    existing: &FontLock,
+    desired: &BTreeMap<String, LockedFont>,
+) -> Vec<LockedFont> {
+    let face = |font: &LockedFont| {
+        (
+            font.id.clone(),
+            font.subset.clone(),
+            font.weight,
+            font.style.clone(),
+        )
+    };
+    let refreshed = desired.values().map(face).collect::<BTreeSet<_>>();
+    existing
+        .fonts
+        .iter()
+        .filter(|font| !refreshed.contains(&face(font)))
+        .cloned()
+        .collect()
+}
+
+/// Refetches and pins the artifacts `sources` need. With `keep_unlisted`
+/// (a refresh narrowed to some formats), locked artifacts the sources do not
+/// cover stay as they are, so the other formats' runs keep their fonts.
+pub(crate) fn refresh_lock(sources: &[LockSource], keep_unlisted: bool) -> Result<usize> {
+    let desired = desired_lock_artifacts(sources)?;
+    let kept = if keep_unlisted {
+        match fs::read_to_string(lock_path()) {
+            Ok(contents) => {
+                let existing: FontLock =
+                    toml::from_str(&contents).context("parse the existing fidelity fonts.lock")?;
+                unlisted_lock_entries(&existing, &desired)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(error).context("read the existing fidelity fonts.lock"),
+        }
+    } else {
+        Vec::new()
+    };
+    let fetcher = HttpFetcher::new()?;
 
     let cache_dir = cache_dir();
     fs::create_dir_all(&cache_dir)
@@ -796,6 +850,7 @@ pub(crate) fn refresh_lock(sources: &[(String, Vec<u8>)]) -> Result<usize> {
             .with_context(|| format!("seed fidelity cache for {url}"))?;
         fonts.push(font);
     }
+    fonts.extend(kept);
     fonts.sort_by(|left, right| {
         left.id
             .cmp(&right.id)
@@ -1342,6 +1397,69 @@ mod tests {
             resolution_mode: ResolutionMode::Compatible,
             ..ConvertOptions::default()
         }
+    }
+
+    #[test]
+    fn lock_artifacts_cover_presentation_and_workbook_sources() {
+        let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/corpus");
+        let sources = [
+            (
+                "pptx/company-overview/source.pptx",
+                office_core::OfficeFormat::Pptx,
+            ),
+            (
+                "xlsx/inventory/source.xlsx",
+                office_core::OfficeFormat::Xlsx,
+            ),
+        ]
+        .map(|(path, format)| LockSource {
+            name: path.into(),
+            format,
+            bytes: fs::read(corpus.join(path)).expect("read corpus source"),
+        });
+
+        let desired = desired_lock_artifacts(&sources)
+            .expect("presentation and workbook sources are read as their own formats");
+
+        // Their Calibri text resolves to the engine's bundled Carlito, so
+        // only the permanent fallbacks are downloaded.
+        let permanent = desired_lock_artifacts(&[]).expect("permanent artifacts");
+        assert_eq!(
+            desired.keys().collect::<Vec<_>>(),
+            permanent.keys().collect::<Vec<_>>()
+        );
+
+        // The format label decides how the bytes are read.
+        let mislabelled = LockSource {
+            name: "docx/plain-paragraphs labelled pptx".into(),
+            format: office_core::OfficeFormat::Pptx,
+            bytes: fs::read(corpus.join("docx/plain-paragraphs/source.docx"))
+                .expect("read corpus source"),
+        };
+        assert!(desired_lock_artifacts(&[mislabelled]).is_err());
+    }
+
+    #[test]
+    fn a_narrowed_refresh_keeps_the_other_locked_artifacts() {
+        let refreshed = locked_font("a".repeat(64));
+        let mut other = locked_font("b".repeat(64));
+        other.id = "tinos".into();
+        other.family = "Tinos".into();
+        let existing = FontLock {
+            version: 1,
+            fonts: vec![refreshed.clone(), other],
+        };
+        let desired = BTreeMap::from([(refreshed.url(), refreshed)]);
+
+        let kept = unlisted_lock_entries(&existing, &desired);
+
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].id, "tinos");
+        assert_eq!(
+            kept[0].sha256,
+            "b".repeat(64),
+            "kept entries keep their pins"
+        );
     }
 
     #[test]

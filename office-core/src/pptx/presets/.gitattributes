@@ -1,0 +1,2 @@
+# The Ecma table is committed byte for byte (CRLF and BOM included); never convert it.
+presetShapeDefinitions.xml -text

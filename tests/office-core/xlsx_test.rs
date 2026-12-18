@@ -139,11 +139,23 @@ fn xlsx_with_drawing(drawing: &str, drawing_rels: &str) -> Vec<u8> {
 }
 
 fn xlsx_with_drawing_image(drawing: &str, drawing_rels: &str, image: Option<&[u8]>) -> Vec<u8> {
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDraw"/></worksheet>"#;
+    xlsx_with_sheet_drawing(sheet, None, drawing, drawing_rels, image)
+}
+
+/// A one-sheet workbook whose sheet (`sheet`, which must reference the
+/// drawing as `rIdDraw`) carries `drawing`, with optional styles and image.
+fn xlsx_with_sheet_drawing(
+    sheet: &str,
+    styles: Option<&str>,
+    drawing: &str,
+    drawing_rels: &str,
+    image: Option<&[u8]>,
+) -> Vec<u8> {
     let content_types = r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>"#;
     let root_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#;
     let workbook = r#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#;
     let workbook_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#;
-    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><drawing r:id="rIdDraw"/></worksheet>"#;
     let sheet_rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdDraw" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>"#;
     let mut parts = vec![
         ("[Content_Types].xml", content_types.as_bytes()),
@@ -160,6 +172,9 @@ fn xlsx_with_drawing_image(drawing: &str, drawing_rels: &str, image: Option<&[u8
     ];
     if let Some(image) = image {
         parts.push(("xl/media/image1.png", image));
+    }
+    if let Some(styles) = styles {
+        parts.push(("xl/styles.xml", styles.as_bytes()));
     }
     zip_package(&parts)
 }
@@ -573,7 +588,8 @@ fn one_cell_anchored_picture_with_source_crop_renders() {
     let (laid, _) = render_xlsx(&doc).unwrap();
     assert_eq!(laid.images.len(), 1);
     let original =
-        image::load_from_memory(&std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap()).unwrap();
+        image::load_from_memory(&std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap())
+            .unwrap();
     let cropped_width = match &laid.images[0] {
         EncodedImage::Jpeg { width, .. }
         | EncodedImage::Rgb8 { width, .. }
@@ -1150,7 +1166,11 @@ fn two_cell_picture_anchor_uses_cell_geometry() {
         })
         .unwrap();
     assert!((width - 48.0).abs() < 0.5, "width={width}");
-    assert!((height - 15.0).abs() < 0.1, "height={height}");
+    // One row of the cell grid the engine draws: a default 15 pt row is
+    // painted 14.52 pt tall (Excel for the web's printed line box). This
+    // used to expect the authored 15 pt; drawings now land on the drawn grid
+    // (visual check ruling R33).
+    assert!((height - 14.52).abs() < 0.01, "height={height}");
 }
 
 #[test]
@@ -1425,4 +1445,258 @@ fn legacy_note_client_visibility_must_agree_with_css() {
         );
         assert!(convert(&bytes, OfficeFormat::Xlsx, &opts()).is_err());
     }
+}
+
+// --- DK-22: GIF and TIFF pictures ---------------------------------------------
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+fn office_probe(path: &str) -> Vec<u8> {
+    std::fs::read(format!("../tests/fixtures/office-probes/{path}"))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+/// A picture fixture with the extension and content type it is stored under.
+fn picture_file(name: &str) -> (Vec<u8>, &'static str, &'static str) {
+    let bytes = std::fs::read(format!("{PICTURES}/{name}"))
+        .unwrap_or_else(|error| panic!("read {name}: {error}"));
+    if name.ends_with(".gif") {
+        (bytes, "gif", "image/gif")
+    } else {
+        (bytes, "tiff", "image/tiff")
+    }
+}
+
+fn sheet_pictures(bytes: &[u8]) -> (Vec<office_core::testkit::PlacedPicture>, Vec<EncodedImage>) {
+    let doc = XlsxDoc::open(bytes, &opts()).expect("open picture workbook");
+    let (laid, _) = render_xlsx(&doc).expect("render picture workbook");
+    (
+        office_core::testkit::placed_pictures(&laid.pages[0].items),
+        laid.images,
+    )
+}
+
+fn image_samples(image: &EncodedImage) -> (u32, u32, bool, &[u8]) {
+    match image {
+        EncodedImage::Rgb8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, false, data.as_slice()),
+        EncodedImage::Rgba8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, true, data.as_slice()),
+        EncodedImage::Jpeg { .. } => panic!("a decoded picture is not a JPEG"),
+    }
+}
+
+/// Asserts the workbook converts with `profile()` agreeing and draws its
+/// pictures exactly where `control` (the same workbook with a PNG) draws them.
+fn assert_sheet_placed_like(
+    bytes: &[u8],
+    control: &[u8],
+    case: &str,
+) -> (Vec<office_core::testkit::PlacedPicture>, Vec<EncodedImage>) {
+    let predicted = profile(bytes, OfficeFormat::Xlsx).expect("profile");
+    assert!(predicted.supported, "{case}: {:?}", predicted.reasons);
+    convert(bytes, OfficeFormat::Xlsx, &opts()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    let (placed, images) = sheet_pictures(bytes);
+    let (expected, _) = sheet_pictures(control);
+    assert_eq!(placed.len(), 1, "{case}: {placed:?}");
+    assert_eq!(placed, expected, "{case}");
+    (placed, images)
+}
+
+#[test]
+fn gif_and_tiff_convert_as_excel_pictures() {
+    let control = office_probe("controls/ctl-xlsx-pic-png.xlsx");
+    let (control_placed, control_images) = sheet_pictures(&control);
+    let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+    for name in [
+        "gif.gif",
+        "gif-transparent.gif",
+        "gif-animated.gif",
+        "tif-lzw.tiff",
+        "tiff-none-cmyk.tiff",
+        "tiff-packbits-palette.tiff",
+        "tiff-deflate-gray16.tiff",
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        let (placed, images) = assert_sheet_placed_like(&workbook, &control, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        let expected_size = if name.starts_with("tiff-") {
+            (64, 40)
+        } else {
+            (240, 160)
+        };
+        assert_eq!((width, height), expected_size, "{name}");
+        assert_eq!(alpha, name.contains("transparent"), "{name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, control_samples, "{name}");
+        }
+    }
+    for probe in [
+        "images/img-xlsx-pic-gif.xlsx",
+        "images/img-xlsx-pic-tif-lzw.xlsx",
+    ] {
+        assert_sheet_placed_like(&office_probe(probe), &control, probe);
+    }
+
+    // Cropped pictures are cut from the decoded GIF or TIFF like a PNG.
+    let cropped = office_core::testkit::replace_in_part(
+        &control,
+        "xl/drawings/drawing1.xml",
+        r#"<a:blip r:embed="rId1"/>"#,
+        r#"<a:blip r:embed="rId1"/><a:srcRect l="25000" t="10000" r="25000" b="10000"/>"#,
+    );
+    let (cropped_placed, cropped_images) = sheet_pictures(&cropped);
+    let cropped_samples = image_samples(&cropped_images[cropped_placed[0].image.0]).3;
+    for name in ["gif.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&cropped, &bytes, extension, content_type);
+        let (placed, images) = assert_sheet_placed_like(&workbook, &cropped, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        assert_eq!((width, height, alpha), (120, 128, true), "cropped {name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, cropped_samples, "cropped {name}");
+        }
+    }
+}
+
+#[test]
+fn xlsx_gif_and_tiff_outside_the_list_fail_typed() {
+    let control = office_probe("controls/ctl-xlsx-pic-png.xlsx");
+    for (name, reason) in [
+        ("tiff-bigtiff.tiff", "unsupported_image_encoding"),
+        ("tiff-old-jpeg.tiff", "unsupported_image_encoding"),
+        ("gif-over-limit.gif", "image_dimensions_exceed_limit"),
+        ("tiff-truncated.tiff", "image_decode_failure"),
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let workbook =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_xlsx_image_reason(&workbook, reason);
+    }
+}
+
+/// A two-cell picture anchor from the top-left corner of cell (`from_col`,
+/// `from_row`) to the top-left corner of cell (`to_col`, `to_row`), 0-based.
+fn two_cell_picture(from: (u32, u32), to: (u32, u32)) -> String {
+    format!(
+        r#"<?xml version="1.0"?><xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><xdr:twoCellAnchor><xdr:from><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from><xdr:to><xdr:col>{}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to><xdr:pic><xdr:nvPicPr/><xdr:blipFill><a:blip r:embed="rIdImg"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill><xdr:spPr><a:prstGeom prst="rect"/></xdr:spPr></xdr:pic><xdr:clientData/></xdr:twoCellAnchor></xdr:wsDr>"#,
+        from.0, from.1, to.0, to.1
+    )
+}
+
+/// A page's filled cell rectangles (top-left corners) and pictures (left,
+/// top, right, bottom).
+type FillsAndPictures = (Vec<(f64, f64)>, Vec<(f64, f64, f64, f64)>);
+
+/// Every page's filled cells and pictures.
+fn grid_and_pictures(bytes: &[u8]) -> Vec<FillsAndPictures> {
+    let doc = XlsxDoc::open(bytes, &opts()).unwrap();
+    let (laid, _) = render_xlsx(&doc).unwrap();
+    laid.pages
+        .iter()
+        .map(|page| {
+            let fills = page
+                .items
+                .iter()
+                .filter_map(|item| match item.item {
+                    Item::Rect { fill: Some(_), .. } => Some((item.x_pt, item.y_pt)),
+                    _ => None,
+                })
+                .collect();
+            let pictures = page
+                .items
+                .iter()
+                .filter_map(|item| match item.item {
+                    Item::Image { w_pt, h_pt, .. } => {
+                        Some((item.x_pt, item.y_pt, item.x_pt + w_pt, item.y_pt + h_pt))
+                    }
+                    _ => None,
+                })
+                .collect();
+            (fills, pictures)
+        })
+        .collect()
+}
+
+const FILLED_STYLES: &str = r#"<?xml version="1.0"?><styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><fonts count="1"><font><sz val="11"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFDD80"/></patternFill></fill></fills><borders count="1"><border/></borders><cellXfs count="2"><xf fontId="0" fillId="0" borderId="0"/><xf fontId="0" fillId="1" borderId="0"/></cellXfs></styleSheet>"#;
+
+const IMAGE_RELS: &str = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rIdImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#;
+
+fn assert_on_corner(label: &str, corner: (f64, f64), cell: (f64, f64)) {
+    assert!(
+        (corner.0 - cell.0).abs() < 1e-6 && (corner.1 - cell.1).abs() < 1e-6,
+        "{label}: picture corner {corner:?} is not on the cell grid corner {cell:?}"
+    );
+}
+
+#[test]
+fn two_cell_anchor_corners_land_on_the_cell_grid() {
+    // B2 and D5 are filled; the picture runs from B2's top-left corner to
+    // D5's. Between them: column B is 20 characters wide and C has the
+    // default width; row 3 is 30 pt tall, row 4 is hidden and row 2 has the
+    // default height. The picture's corners land exactly where the cells
+    // are drawn.
+    let sheet = r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><cols><col min="2" max="2" width="20" customWidth="1"/></cols><sheetData><row r="2"><c r="B2" s="1"><v>1</v></c></row><row r="3" ht="30" customHeight="1"><c r="A3"><v>3</v></c></row><row r="4" hidden="1"><c r="A4"><v>4</v></c></row><row r="5"><c r="D5" s="1"><v>5</v></c></row></sheetData><drawing r:id="rIdDraw"/></worksheet>"#;
+    let image = std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap();
+    let bytes = xlsx_with_sheet_drawing(
+        sheet,
+        Some(FILLED_STYLES),
+        &two_cell_picture((1, 1), (3, 4)),
+        IMAGE_RELS,
+        Some(&image),
+    );
+    let pages = grid_and_pictures(&bytes);
+    let (fills, pictures) = &pages[0];
+    assert_eq!(fills.len(), 2, "B2 and D5 are filled: {fills:?}");
+    assert_eq!(pictures.len(), 1);
+    let (left, top, right, bottom) = pictures[0];
+    assert_on_corner("top-left", (left, top), fills[0]);
+    assert_on_corner("bottom-right", (right, bottom), fills[1]);
+}
+
+#[test]
+fn two_cell_anchor_on_a_later_page_lands_on_that_page_grid() {
+    // 80 rows of numbers: the picture starts on page 2, from A61's top-left
+    // corner to C64's, both filled.
+    let mut rows = String::new();
+    for row in 1..=80 {
+        let style = if row == 61 || row == 64 {
+            r#" s="1""#
+        } else {
+            ""
+        };
+        let cell = if row == 64 { "C" } else { "A" };
+        rows.push_str(&format!(
+            r#"<row r="{row}"><c r="{cell}{row}"{style}><v>{row}</v></c></row>"#
+        ));
+    }
+    let sheet = format!(
+        r#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>{rows}</sheetData><drawing r:id="rIdDraw"/></worksheet>"#
+    );
+    let image = std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap();
+    let bytes = xlsx_with_sheet_drawing(
+        &sheet,
+        Some(FILLED_STYLES),
+        &two_cell_picture((0, 60), (2, 63)),
+        IMAGE_RELS,
+        Some(&image),
+    );
+    let pages = grid_and_pictures(&bytes);
+    assert!(pages.len() >= 2, "the sheet runs onto a second page");
+    assert!(pages[0].1.is_empty(), "the picture is not on page 1");
+    let (fills, pictures) = &pages[1];
+    assert_eq!(fills.len(), 2, "A61 and C64 are filled: {fills:?}");
+    assert_eq!(pictures.len(), 1);
+    let (left, top, right, bottom) = pictures[0];
+    assert_on_corner("top-left", (left, top), fills[0]);
+    assert_on_corner("bottom-right", (right, bottom), fills[1]);
 }

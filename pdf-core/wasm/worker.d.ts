@@ -101,8 +101,22 @@ export interface RedactPdfInput extends PdfInput {
 }
 
 export interface RedactionWarning {
-  code: 'over_redaction';
-  kind: 'text' | 'inline_image' | 'image_xobject' | 'form_xobject' | 'vector_path' | 'shading' | 'annotation' | 'widget';
+  /**
+   * `over_redaction`: an area also removed content that only partly overlapped
+   * it. The `*_removed` codes each report one kind of hidden document data
+   * that redaction removed because it can hold a copy of the redacted text;
+   * they appear at most once, with kind `document` and page 0.
+   */
+  code: 'over_redaction'
+    | 'document_info_removed'
+    | 'xmp_metadata_removed'
+    | 'attachments_removed'
+    | 'bookmarks_removed'
+    | 'named_destinations_removed'
+    | 'page_labels_removed'
+    | 'thumbnails_removed'
+    | 'piece_info_removed';
+  kind: 'text' | 'inline_image' | 'image_xobject' | 'form_xobject' | 'vector_path' | 'shading' | 'annotation' | 'widget' | 'document';
   /** Zero-based page index; runtime guarantees a bounded integer >= 0. */
   page: number;
   message?: string;
@@ -111,7 +125,97 @@ export interface RedactionWarning {
 export interface RedactionResult {
   pdf: Uint8Array;
   pageCount: number;
+  /** At most 1,024 warnings, in a stable order by page. */
   warnings: RedactionWarning[];
+}
+
+/** Options are a JSON object string; page numbers are 1-based. */
+export interface PdfOptionsInput extends PdfInput {
+  optionsJson: string;
+}
+
+/** Operations whose options are all optional accept a missing `optionsJson`. */
+export interface OptionalPdfOptionsInput extends PdfInput {
+  optionsJson?: string;
+}
+
+export type StampPosition =
+  | "bottom-right"
+  | "bottom-center"
+  | "bottom-left"
+  | "top-right"
+  | "top-center"
+  | "top-left";
+
+/** `stampPageNumbers` options (as JSON). */
+export interface StampPageNumbersOptions {
+  /** `{page}`, `{total}` and `{page:0N}` placeholders; default `{page}`. */
+  template?: string;
+  position?: StampPosition;
+  /** 6 to 72; default 10. */
+  fontSizePt?: number;
+  /** Number printed on the first page; default 1. */
+  startAt?: number;
+}
+
+/** `stampBates` options (as JSON). */
+export interface StampBatesOptions {
+  prefix?: string;
+  suffix?: string;
+  /** 1 to 16; default 6. Wider numbers print in full. */
+  digits?: number;
+  startAt?: number;
+  position?: StampPosition;
+  fontSizePt?: number;
+}
+
+/** `extractPages` and `deletePages` options (as JSON). */
+export interface PageListOptions {
+  pages: number[];
+}
+
+/** `reorderPages` options (as JSON): every page exactly once. */
+export interface ReorderPagesOptions {
+  order: number[];
+}
+
+/** `rotatePages` options (as JSON). */
+export interface RotatePagesOptions {
+  pages: number[];
+  degrees: 90 | 180 | 270;
+}
+
+/** `setMetadata` options (as JSON): a string sets, `null` clears, a missing
+ * key keeps the field. */
+export interface SetMetadataOptions {
+  title?: string | null;
+  author?: string | null;
+  subject?: string | null;
+  keywords?: string | null;
+  creator?: string | null;
+  producer?: string | null;
+}
+
+export interface PdfMetadataResult {
+  title: string | null;
+  author: string | null;
+  subject: string | null;
+  keywords: string | null;
+  creator: string | null;
+  producer: string | null;
+  hasXmp: boolean;
+}
+
+/** `imagesToPdf` options (as JSON). */
+export interface ImagesToPdfOptions {
+  pageSize?: "letter" | "letterLandscape" | "a4";
+  marginPt?: number;
+}
+
+export interface ImagesToPdfInput extends TimedWorkerInput {
+  /** PNG, JPEG, WebP, GIF or TIFF bytes; one page each, at most 1,000. */
+  images: WorkerBinary[];
+  optionsJson?: string;
 }
 
 export interface PdfEngineWorker {
@@ -123,6 +227,17 @@ export interface PdfEngineWorker {
   redactPdf(input: RedactPdfInput): Promise<Uint8Array>;
   redactPdfWithReport(input: RedactPdfInput): Promise<RedactionResult>;
   pageCount(input: PdfInput): Promise<number>;
+  stampPageNumbers(input: OptionalPdfOptionsInput): Promise<Uint8Array>;
+  stampBates(input: OptionalPdfOptionsInput): Promise<Uint8Array>;
+  extractPages(input: PdfOptionsInput): Promise<Uint8Array>;
+  deletePages(input: PdfOptionsInput): Promise<Uint8Array>;
+  reorderPages(input: PdfOptionsInput): Promise<Uint8Array>;
+  rotatePages(input: PdfOptionsInput): Promise<Uint8Array>;
+  /** One single-page PDF per page; more than 1,000 pages is `resource_limit`. */
+  splitPdf(input: OptionalPdfOptionsInput): Promise<Uint8Array[]>;
+  getMetadata(input: OptionalPdfOptionsInput): Promise<PdfMetadataResult>;
+  setMetadata(input: PdfOptionsInput): Promise<Uint8Array>;
+  imagesToPdf(input: ImagesToPdfInput): Promise<Uint8Array>;
   validatePdf(input: PdfInput): Promise<string>;
   close(): Promise<void>;
   engineVersion(): Promise<string>;

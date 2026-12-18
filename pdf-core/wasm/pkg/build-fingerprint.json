@@ -1,9 +1,9 @@
 {
   "target": "pdf",
-  "sourceHash": "ed588ee9a43f54a2f246b58c16ea9cd2d22aac65f36d5282df6f6f400169420d",
-  "fileCount": 43,
-  "artifactHash": "df712fd076f09064e7f1378f5f648c0f7d048b31766e9b79914c16cc02fd165f",
-  "artifactFileCount": 22,
+  "sourceHash": "9df9142fe73e3c9e3a76a842bfa6d237f356334e1c20984e1bf930d16aa63f60",
+  "fileCount": 50,
+  "artifactHash": "85a5b4f0a12dadd0ef3868b1beb365a7e07e7f22b85ad145928b12c0c99dab5b",
+  "artifactFileCount": 23,
   "artifacts": [
     {
       "path": "COMMERCIAL-LICENSING.md",
@@ -21,14 +21,19 @@
       "byteLength": 1453
     },
     {
+      "path": "README.md",
+      "sha256": "d45d54bc348c837f0739a61c84f79512182196d0860e14739a8df1bab5d84065",
+      "byteLength": 5011
+    },
+    {
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "c40108638b2bae2d6c45753d3993dbb0fee4127e4b84f042e3d5b6762c424c01",
-      "byteLength": 1256
+      "sha256": "7feac1d173b4711a166e721fa9666977f66a3483bcc874a6b4bc554b104636e4",
+      "byteLength": 5580
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",
-      "sha256": "2cb2100db542e9de1978c37fae6b30ee5d01b39025b4d025631339a27bea87ac",
-      "byteLength": 302127
+      "sha256": "c187315df0557725f83df5a9eb13c35531c544576e172fc613e4819fb1f7eee5",
+      "byteLength": 316392
     },
     {
       "path": "font-manifest.json",
@@ -47,28 +52,28 @@
     },
     {
       "path": "package.json",
-      "sha256": "03977d8c04359db464e9a21ddc834f483bb97931eac8360f6a5586701b42eaff",
-      "byteLength": 1858
+      "sha256": "f5dffa437887d2386fc1a457a063647c071bed5904fc64885f78c61de008a339",
+      "byteLength": 1900
     },
     {
       "path": "pdf_core_wasm.d.ts",
-      "sha256": "bad618d8139ed3a03e7ba1b2557451dd7ea7ab90318ee8c2b9727d13bb9f008d",
-      "byteLength": 2435
+      "sha256": "1cfcf390bfb5dd8ef095999b63e82088a1da9f51e5d40bf7522621020331d420",
+      "byteLength": 4927
     },
     {
       "path": "pdf_core_wasm.js",
-      "sha256": "7a933c7c689ff68f27f8b1e9f0b19dc54e5db788fa02e4cf0b33d6da4c116b59",
-      "byteLength": 18309
+      "sha256": "5dceae0748902f4bd039e5f2b785e89a284e8aff496ba63862f19bc95abd9a2d",
+      "byteLength": 27481
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "9f54fbf6c92304f23ad6b0ec9f1be3546661207c59d5a22a77ef62a30e02f4e2",
-      "byteLength": 6045653
+      "sha256": "9c9c90053fe7fbff482f1fbce1c246665ebaec3b31dda68af847c765540812d6",
+      "byteLength": 6822692
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "71cc75aac8324728af86ae65ca2e870526136f9f2440e38a247b6171f49eedc0",
-      "byteLength": 1633
+      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
+      "byteLength": 2712
     },
     {
       "path": "web/package.json",
@@ -77,18 +82,18 @@
     },
     {
       "path": "web/pdf_core_wasm.d.ts",
-      "sha256": "6710de3734587ab47663a706147d9c222227f6e756e0567291b49ce9c3d675c2",
-      "byteLength": 5011
+      "sha256": "80443b4b5c56359660177d800cfb08a4771a334faa7152624af0730484492865",
+      "byteLength": 8582
     },
     {
       "path": "web/pdf_core_wasm.js",
-      "sha256": "e978bd720ea04b4aef9c40f968228e084b7a66275ca864e31e7712a544d4a95b",
-      "byteLength": 21170
+      "sha256": "5c14976e683b8a62921c8b86d9485706efb717b8aada79db3ff140eea605329c",
+      "byteLength": 30032
     },
     {
       "path": "web/pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "71cc75aac8324728af86ae65ca2e870526136f9f2440e38a247b6171f49eedc0",
-      "byteLength": 1633
+      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
+      "byteLength": 2712
     },
     {
       "path": "worker-client.cjs",
@@ -102,18 +107,18 @@
     },
     {
       "path": "worker-ops.cjs",
-      "sha256": "deda86114ce5141ca70a21fc2bde7dbabc2c01fff8bcf0350ab0904e1c22dd16",
-      "byteLength": 1035
+      "sha256": "ca9fac9a446d0becf1f32943fb55e780cedd642ecfe772e394ad605fb0726ff9",
+      "byteLength": 1869
     },
     {
       "path": "worker.d.ts",
-      "sha256": "a236083c5824e37240ddb7a5483d02b2de39d1086a380a8574a34489f981e690",
-      "byteLength": 4760
+      "sha256": "23a3562ea61d38252f6c5102b91477bd1125fec1ab0489924aeb845dcdfef2e2",
+      "byteLength": 8387
     },
     {
       "path": "worker.js",
-      "sha256": "c85f108d34aa46e2f82962c715d45609c1d9c22e014a735de361a299e204c863",
-      "byteLength": 16962
+      "sha256": "4277b3d08c821249a88da794ef244625def1e2d9a5dbda7568942c2c1e77dd1b",
+      "byteLength": 20698
     }
   ]
 }

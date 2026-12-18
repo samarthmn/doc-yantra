@@ -16,8 +16,8 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `assembly` | merge, split, extract/delete/reorder pages, rotate |
 | `watermark` | text/image/hybrid watermarks (single + grid, rotation, opacity) — an exact port of DocYantra's pdf-lib algorithm; page-number / Bates stamping |
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
-| `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF — replaces the Chromium html-to-pdf route for csv/md |
-| `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, and mandatory reload verification |
+| `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
+| `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
 
@@ -96,6 +96,35 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   fonts retain conservative metrics. No heuristic shrinking is applied.
   Non-text content can require whole-object removal. `RedactOutput::warnings`
   reports `over_redaction` with an object kind when removal exceeds the selection.
+- **Pure redaction removes hidden document data:** the trailer `/Info`
+  dictionary, every XMP `/Metadata` stream, embedded files (`/EmbeddedFiles`,
+  `/AF`, `/EF`, `/RF`) and file-attachment annotations with their pop-ups and
+  replies, outlines, named destinations (`/Dests`; links and GoTo actions that
+  named one are rewritten to the explicit destination first), `/PageLabels`,
+  page `/Thumb` images and `/PieceInfo`. Each carrier type removed adds one
+  warning with kind `document` and page 0: `document_info_removed`,
+  `xmp_metadata_removed`, `attachments_removed`, `bookmarks_removed`,
+  `named_destinations_removed`, `page_labels_removed`, `thumbnails_removed`,
+  `piece_info_removed`. Portfolios (`/Collection`) return `Unsupported`.
+  Reports hold at most `MAX_REDACTION_WARNINGS` (1,024) warnings; document
+  warnings always stay and extra `over_redaction` warnings are dropped.
+- **Pure redaction searches for hidden copies:** the removed glyphs are spelled
+  through their fonts (ToUnicode, CMap, encoding and glyph names) into runs of
+  redacted text, joined with the text of removed annotations and field values.
+  Verification refuses the output if any carrier above remains, or if a
+  redacted text of four or more characters appears, in UTF-8, UTF-16 or
+  PDFDocEncoding, in a string or decoded stream outside the page content
+  (content streams, resources, appearance streams and `/DR` are page content,
+  except resource entries that nothing uses and what only they would draw;
+  images, image-codec streams and date strings are skipped). Flate and LZW
+  streams are decoded with their PNG or TIFF predictors; damaged data is an
+  error, and a stream outside the page content that cannot be decoded refuses
+  the output. Each such stream is searched as stored and as decoded, and
+  stored bytes its filters do not read, other than white space (bytes after a
+  filter's end marker, or anything but hex digits before an ASCIIHex `>`),
+  count as a stream that cannot be decoded; the Flate checksum is not checked.
+  Glyphs whose font gives no Unicode spelling cannot be searched for. Text
+  split by a gap wider than one em is searched as separate runs.
 - **Pure redaction fails closed:** unresolved content, geometry, fonts, or
   malformed streams return `Unsupported`. Intersecting image/vector content and
   annotations are removed, orphaned streams are pruned, and the saved output is
@@ -116,7 +145,13 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   support (deferred).
 - **`generate::images_to_pdf` embeds raw RGB** (no Flate) to avoid a deflate
   dependency — large photos produce large PDFs. Switch to FlateDecode when a
-  deflate crate is added.
+  deflate crate is added. GIF and TIFF go through `image-core` (DK-22): a
+  header over 50,000,000 pixels is refused with `resource_limit` before any
+  pixel memory is reserved, a kind outside its list (tiled or floating-point
+  TIFF, old-style JPEG, BigTIFF, Group 3 fax) with `unsupported_feature`
+  naming the kind, and broken bytes with `invalid_input`. CMYK becomes RGB by
+  the plain formula, without colour management. `images_to_pdf` is not
+  exported by the wasm package yet.
 - **Encryption** is RC4-128 (what lopdf 0.42 writes today); AES-256 deferred.
 - Merge drops bookmarks/outlines (v1).
 

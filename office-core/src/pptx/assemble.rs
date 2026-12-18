@@ -5,8 +5,8 @@
 use crate::drawing::chart::Chart;
 use crate::drawing::diagram::{DiagramFallback, DiagramStore};
 use crate::drawing::image::{
-    ImageBudget, decode_required_with_budget, image_resident_bytes, rgba_variant_reservation,
-    validate_crop_units,
+    ImageBudget, core_picture_size, decode_core_picture, decode_required_with_budget,
+    image_resident_bytes, rgba_variant_reservation, validate_crop_units,
 };
 use crate::fonts::FontDb;
 use crate::layout::{DocDates, EncodedImage, ImageId, LinkTarget};
@@ -466,22 +466,15 @@ impl PptxDoc {
         })
     }
 
-    /// Resolves a SmartArt data relationship to its pre-rendered fallback.
+    /// Resolves a SmartArt frame's data relationship (against the slide's
+    /// `rels`) to Office's saved drawing, or the typed reason it has none
+    /// (see [`DiagramStore::resolve`]).
     pub fn diagram(
         &self,
         rels: &HashMap<String, String>,
         rel_id: &str,
-    ) -> Option<&DiagramFallback> {
-        self.diagrams.drawing(rels, rel_id)
-    }
-
-    /// Returns a typed reason when SmartArt has no usable drawing fallback.
-    pub fn diagram_error(
-        &self,
-        rels: &HashMap<String, String>,
-        rel_id: &str,
-    ) -> Option<(UnsupportedCode, String)> {
-        self.diagrams.error(rels, rel_id)
+    ) -> std::result::Result<&DiagramFallback, (UnsupportedCode, String)> {
+        self.diagrams.resolve(rels, rel_id)
     }
 
     /// Returns a typed reason when an OLE preview is absent or vector-only.
@@ -497,7 +490,10 @@ impl PptxDoc {
             ));
         };
         let content_type = self.content_types_by_part.get(part).map(String::as_str);
-        if matches!(content_type, Some("image/png" | "image/jpeg" | "image/jpg")) {
+        if matches!(
+            content_type,
+            Some("image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/tiff")
+        ) {
             return self.image_error(rels, rel_id, None);
         }
         let (code, label) = match content_type {
@@ -812,26 +808,40 @@ fn decode_crops(
             );
             continue;
         };
-        let Ok(reader) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
-        else {
-            errors.insert(
-                key,
-                (
-                    UnsupportedCode::ImageDecodeFailure,
-                    format!("image {part} cannot be decoded for cropping"),
-                ),
-            );
-            continue;
-        };
-        let Ok((width, height)) = reader.into_dimensions() else {
-            errors.insert(
-                key,
-                (
-                    UnsupportedCode::ImageDecodeFailure,
-                    format!("image {part} dimensions cannot be decoded for cropping"),
-                ),
-            );
-            continue;
+        let (width, height) = if let Some(size) = core_picture_size(bytes) {
+            // GIF and TIFF headers are read by image-core (DK-22).
+            match size {
+                Ok(size) => size,
+                Err(OfficeError::Unsupported { code, detail }) => {
+                    errors.insert(key, (code, format!("image {part}: {detail}")));
+                    continue;
+                }
+                Err(_) => continue,
+            }
+        } else {
+            let Ok(reader) =
+                image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+            else {
+                errors.insert(
+                    key,
+                    (
+                        UnsupportedCode::ImageDecodeFailure,
+                        format!("image {part} cannot be decoded for cropping"),
+                    ),
+                );
+                continue;
+            };
+            let Ok(size) = reader.into_dimensions() else {
+                errors.insert(
+                    key,
+                    (
+                        UnsupportedCode::ImageDecodeFailure,
+                        format!("image {part} dimensions cannot be decoded for cropping"),
+                    ),
+                );
+                continue;
+            };
+            size
         };
         let left = (u64::from(width) * crop.left as u64 / 100_000) as u32;
         let top = (u64::from(height) * crop.top as u64 / 100_000) as u32;
@@ -858,12 +868,15 @@ fn decode_crops(
             Err(_) => continue,
         };
         let cropped_image = match budget.admit_variant(reservation, || {
-            let image = image::load_from_memory(bytes).map_err(|error| {
-                OfficeError::unsupported(
-                    UnsupportedCode::ImageDecodeFailure,
-                    format!("image {part} cannot be decoded for cropping: {error}"),
-                )
-            })?;
+            let image = match decode_core_picture(bytes) {
+                Some(picture) => picture.map_err(|error| error.context(format!("image {part}")))?,
+                None => image::load_from_memory(bytes).map_err(|error| {
+                    OfficeError::unsupported(
+                        UnsupportedCode::ImageDecodeFailure,
+                        format!("image {part} cannot be decoded for cropping: {error}"),
+                    )
+                })?,
+            };
             let data = image
                 .crop_imm(left, top, crop_width, crop_height)
                 .into_rgba8()

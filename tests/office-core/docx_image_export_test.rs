@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 use office_core::{ConvertOptions, OfficeFormat, convert};
 
 const COMPLEX_DOCX: &[u8] = include_bytes!("../../tests/fixtures/corpus/docx/complex/source.docx");
-const COMPLEX_TRUTH: &[u8] = include_bytes!("../../tests/fixtures/corpus/docx/complex/ground-truth.pdf");
+const COMPLEX_TRUTH: &[u8] =
+    include_bytes!("../../tests/fixtures/corpus/docx/complex/ground-truth.pdf");
 const ANCHORS_DOCX: &[u8] =
     include_bytes!("../../tests/fixtures/corpus/docx/gdocs-anchors-toc/source.docx");
 

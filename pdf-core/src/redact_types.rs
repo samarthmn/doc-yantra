@@ -58,15 +58,41 @@ pub struct RedactOutput {
     pub pdf: Vec<u8>,
     /// Number of pages in the rewritten PDF.
     pub page_count: u32,
-    /// Notices for whole-object removals that exceeded requested rectangles.
+    /// Notices for whole-object removals that exceeded requested rectangles,
+    /// and one notice per kind of hidden document data that was removed.
+    /// [`crate::redact_pure::redact_pure`] returns at most
+    /// [`MAX_REDACTION_WARNINGS`] of them.
     pub warnings: Vec<RedactionWarning>,
 }
+
+/// Most warnings [`crate::redact_pure::redact_pure`] returns. Every
+/// document-data warning is kept; `over_redaction` warnings past the limit
+/// are dropped in sorted order. The rewritten PDF is the same either way.
+pub const MAX_REDACTION_WARNINGS: usize = 1024;
 
 /// Closed machine-readable warning codes emitted by redaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RedactionWarningCode {
     /// A whole PDF object exceeded the requested rectangle and was removed.
     OverRedaction,
+    /// The document information dictionary (title, author, subject, keywords
+    /// and other properties) was removed.
+    DocumentInfoRemoved,
+    /// XMP metadata streams were removed.
+    XmpMetadataRemoved,
+    /// Embedded files, associated files and file-attachment annotations were
+    /// removed.
+    AttachmentsRemoved,
+    /// The bookmarks (document outline) were removed.
+    BookmarksRemoved,
+    /// Named destinations were removed.
+    NamedDestinationsRemoved,
+    /// Custom page labels were removed.
+    PageLabelsRemoved,
+    /// Embedded page thumbnails were removed.
+    ThumbnailsRemoved,
+    /// Private application data (`/PieceInfo`) was removed.
+    PieceInfoRemoved,
 }
 
 impl RedactionWarningCode {
@@ -74,6 +100,14 @@ impl RedactionWarningCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OverRedaction => "over_redaction",
+            Self::DocumentInfoRemoved => "document_info_removed",
+            Self::XmpMetadataRemoved => "xmp_metadata_removed",
+            Self::AttachmentsRemoved => "attachments_removed",
+            Self::BookmarksRemoved => "bookmarks_removed",
+            Self::NamedDestinationsRemoved => "named_destinations_removed",
+            Self::PageLabelsRemoved => "page_labels_removed",
+            Self::ThumbnailsRemoved => "thumbnails_removed",
+            Self::PieceInfoRemoved => "piece_info_removed",
         }
     }
 }
@@ -97,6 +131,9 @@ pub enum RedactionObjectKind {
     Annotation,
     /// A widget annotation and its field subtree.
     Widget,
+    /// Document-level data outside the pages (metadata, attachments,
+    /// navigation). Warnings of this kind carry page `0`.
+    Document,
 }
 
 impl RedactionObjectKind {
@@ -111,6 +148,7 @@ impl RedactionObjectKind {
             Self::Shading => "shading",
             Self::Annotation => "annotation",
             Self::Widget => "widget",
+            Self::Document => "document",
         }
     }
 
@@ -124,6 +162,7 @@ impl RedactionObjectKind {
             Self::Shading => "shading",
             Self::Annotation => "annotation",
             Self::Widget => "widget",
+            Self::Document => "document data",
         }
     }
 }

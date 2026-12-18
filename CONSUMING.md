@@ -1,6 +1,6 @@
 # Consuming DocYantra
 
-DocYantra publishes four packages to GitHub Packages. The first-party
+DocYantra publishes four public packages on npmjs.com. The first-party
 source and wrapper code is licensed under AGPL-3.0-or-later in [`LICENSE`](LICENSE).
 Enterprise licensing is available only through a separate signed agreement;
 see [`COMMERCIAL-LICENSING.md`](COMMERCIAL-LICENSING.md).
@@ -10,6 +10,9 @@ For deployment, offline fonts, source builds, and operational verification, see
 application, follow [DocKosha self-hosting](https://github.com/samarthmn/doc-kosha/blob/HEAD/docs/self-hosting.md).
 
 ## Install
+
+The packages are public on npmjs.com. Install them like any other npm package:
+no token, `.npmrc` entry or registry setting is needed.
 
 Pin all required packages to the same release candidate (currently `0.0.28`):
 
@@ -23,32 +26,16 @@ Pin all required packages to the same release candidate (currently `0.0.28`):
 }
 ```
 
-Configure the `@samarthmn` scope in the consuming repository and authenticate
-with a GitHub token that can read packages:
+DocKosha explicitly installs the matching font package even though the engine
+packages declare it as an optional peer.
 
-```ini
-@samarthmn:registry=https://npm.pkg.github.com
-```
-
-For pnpm 11 consumers, also declare the scoped registry in
-`pnpm-workspace.yaml` (merge this into an existing file):
-
-```yaml
-registries:
-  default: https://registry.npmjs.org/
-  "@samarthmn": https://npm.pkg.github.com/
-```
-
-Keep authentication in user-level npm configuration or the CI environment,
-never in either committed configuration file. GitHub Actions consumers need
-`packages: read`, registry authentication, and repository read access to all
-four packages. DocKosha explicitly installs the matching font package even
-though the engine packages declare it as an optional peer.
-
-When migrating an older lockfile, replace stale DocYantra entries containing
-npmjs tarball URLs with registry-resolved entries; do not hand-edit their
-integrity values or disable supply-chain checks. Validate the result with a
-fresh `pnpm install --frozen-lockfile`.
+Earlier releases were served from GitHub Packages; `0.0.28` is also on
+npmjs.com, byte-identical to its GitHub Packages copy. To move a consumer,
+delete the `@samarthmn` scope mapping from `.npmrc` and from `registries` in
+`pnpm-workspace.yaml`, remove the GitHub token kept for it, and let the package
+manager re-resolve the four DocYantra lockfile entries from npmjs.com. Their
+integrity values do not change; never hand-edit them or disable supply-chain
+checks. Validate the result with a fresh `pnpm install --frozen-lockfile`.
 
 Fonts are optional and are never installed by default. For an offline
 deployment, add the separate font pack at the same version:
@@ -63,10 +50,29 @@ font provider.
 
 ## Local development
 
-Build and pack the four candidates locally, then install the resulting sibling
-tarballs in a disposable consumer project. Do not add sibling, `file:`, or
-`link:` dependencies to a committed application manifest. Package audits and
-smoke checks should pass before a candidate is shared.
+To try engine changes in a consumer before they are released, build and pack
+all four packages from your doc-yantra checkout into an empty folder:
+
+```bash
+scripts/pack-local.sh tmp/local-engine
+```
+
+The script copies the current source, including uncommitted changes, into
+`tmp/pack-local/` and builds there: both wasm engines with their `build.sh`,
+then the adapter with `scripts/build-adapter.sh`. The committed `pkg/` and
+`dist/` folders are never touched. The folder you name receives the four
+tarballs and `local-engine.json`, which records the version, the commit,
+whether the checkout had local changes (`dirty`), and each tarball's package
+name, file name and integrity. A run takes a few minutes, mostly spent in
+`wasm-opt`; the first run also compiles every Rust dependency, which later
+runs reuse from `tmp/pack-local/`.
+
+Install the tarballs in the consumer without saving them, for example
+`npm install --no-save <folder>/*.tgz`, or in a disposable copy of the
+consumer. Never commit a `file:` or `link:` dependency, or a manifest or
+lockfile that points at local tarballs. Local packs are for testing only: the
+wasm bytes depend on the build machine and checkout path, so a local pack is
+never a release candidate.
 
 ## API overview
 
@@ -79,14 +85,221 @@ browser ESM entry point.
 exports for DOCX/PPTX/XLSX, plus host font registration and worker APIs. It is
 fontless by default and fails closed outside its supported envelope.
 
+PowerPoint shapes are drawn from Ecma's ECMA-376 preset table (all 187 preset
+types), with dashed, compound and arrow-ended lines, theme styles, picture
+frames and shape links. A shadow, glow, soft edge or reflection is left out and
+both the profile and the conversion carry the warning `effect_omitted`, whose
+detail names the effect and the shape. 3D shapes still refuse with
+`unknown_element` and warped text with `word_art`. See
+[`office-core/README.md`](office-core/README.md#powerpoint-shapes).
+
+Charts in Word, PowerPoint and Excel files are drawn from the values cached in
+the file: column and bar (clustered, stacked, 100%), line (markers, smoothed),
+area (stacked too), pie, doughnut and scatter, and a column or bar chart with a
+line on one or two value axes. Negative values, axis minimum, maximum and step,
+reversed axes, every legend position, data labels (value, category,
+percentage, series name) and colours varied by point are drawn, the chart's
+own fills, lines and text styles are honoured, and chart typefaces join
+`office_font_requests()`. Styling the engine cannot match (gradient, pattern or
+picture fills on chart parts, shadows and other effects) is left out and both
+the profile and the conversion carry the warning `chart_style_omitted`, whose
+detail names what was left out and where. Bubble, radar, stock, surface and 3D
+charts, trendlines, error bars, up/down bars, drop and high-low lines,
+logarithmic scales, pie explosion and any other mix of chart types refuse with
+`chart`, naming the part (for example `trendline on series 2`). See
+[`office-core/README.md`](office-core/README.md#charts).
+
+SmartArt in Word and PowerPoint files is drawn from the drawing Office saves
+next to the diagram (`diagrams/drawingN.xml`), found through the relationships
+of the slide or Word part that holds it first, then the diagram data part's.
+Its shapes are drawn like PowerPoint shapes, theme styles included, and its
+text keeps Office's lines, size, bold, colour, alignment and text box; Word and
+PowerPoint give the same picture. SmartArt text joins
+`office_font_requests()`. SmartArt with no saved drawing refuses with
+`smart_art`, and SmartArt on an Excel sheet with `anchored_drawing`. See
+[`office-core/README.md`](office-core/README.md#smartart).
+
+A see-through DrawingML colour (`a:alpha`) keeps its opacity in the PDF: on
+slide shapes, lines, text, tables and backgrounds, SmartArt, chart parts and
+Excel drawing shapes, fills and text paint with the PDF fill opacity (`/ca`)
+and lines with the stroke opacity (`/CA`), through an ExtGState set for that
+part alone. Opaque content carries no transparency state, and gradient stops
+are still painted opaque. See
+[`office-core/README.md`](office-core/README.md#powerpoint-shapes).
+
+GIF and TIFF pictures convert wherever PNG and JPEG do: Word inline and
+floating pictures, PowerPoint pictures, picture fills and backgrounds, and
+Excel pictures. A GIF shows its first frame with its transparency kept; a TIFF
+shows page 1 when it is uncompressed, LZW, Deflate, PackBits, JPEG or Group 4
+fax, in black and white, grey (8 or 16 bit), palette colour, RGB, RGBA or
+CMYK. CMYK is turned into RGB with the plain formula, without colour
+management, so a CMYK picture's embedded ICC profile is not applied and its
+colours can differ from Office's. The bytes decide the type: TIFF
+bytes labelled PNG still refuse with `unsupported_image_encoding`. Other kinds
+(tiled or floating-point TIFF, old-style JPEG, BigTIFF, Group 3 fax) refuse
+with `unsupported_image_encoding`, naming the kind; broken pictures refuse
+with `image_decode_failure`, and a picture over 50 million pixels with
+`image_dimensions_exceed_limit`, read from its header before any pixel memory
+is reserved. See
+[`office-core/README.md`](office-core/README.md#gif-and-tiff-pictures).
+
+### Page tools, stamps, metadata and images to PDF
+
+The Node and browser builds export these; the worker offers the same as
+`stampPageNumbers`, `stampBates`, `extractPages`, `deletePages`,
+`reorderPages`, `rotatePages`, `splitPdf`, `getMetadata`, `setMetadata` and
+`imagesToPdf` (input `{ pdf, optionsJson }`, or `{ images, optionsJson }`).
+Each PDF export takes `(pdf, options_json)` like `redact_pdf`, where
+`options_json` is a JSON object; unknown keys are refused. Page numbers are
+1-based.
+
+| Export | Options | Returns |
+| --- | --- | --- |
+| `stamp_page_numbers` | `template` (`{page}`, `{total}`, `{page:0N}`; default `{page}`, at most 256 characters), `position` (`bottom-right` default, `bottom-center`, `bottom-left`, `top-right`, `top-center`, `top-left`), `fontSizePt` (6 to 72, default 10), `startAt` (default 1) | PDF bytes |
+| `stamp_bates` | `prefix`, `suffix` (at most 64 characters each, no `{` or `}`), `digits` (1 to 16, default 6; wider numbers print in full), `startAt`, `position`, `fontSizePt` | PDF bytes |
+| `extract_pages` | `pages`: `[1, 3]` in output order; a repeated page becomes a second copy | PDF bytes |
+| `delete_pages` | `pages`: `[2]`; deleting every page is refused | PDF bytes |
+| `reorder_pages` | `order`: `[3, 1, 2]`, every page exactly once | PDF bytes |
+| `rotate_pages` | `pages`: `[2]` (not empty), `degrees`: `90`, `180` or `270` clockwise | PDF bytes |
+| `split_pdf` | `{}` | array of single-page PDFs |
+| `get_metadata` | `{}` | `{ title, author, subject, keywords, creator, producer, hasXmp }`, missing fields `null` |
+| `set_metadata` | `title`, `author`, `subject`, `keywords`, `creator`, `producer`: a string sets, `null` clears, a missing key keeps | PDF bytes |
+| `images_to_pdf(images, options_json)` | `images`: an array of PNG, JPEG, WebP, GIF or TIFF byte arrays, taken the way `merge_pdfs` takes PDFs; options `pageSize` (`letter` default, `letterLandscape`, `a4`), `marginPt` (default 54; a wider margin is cut to a third of the shorter page side) | PDF bytes |
+
+Stamps draw upright where the page is seen: `/Rotate` is allowed for and the
+visible box (CropBox within MediaBox) is used. Latin text is set in Helvetica;
+any other text uses the registered fonts (the worker registers the ones the
+text needs), and a character no font covers fails with `missing_glyph`, never
+`?`. Control characters are refused.
+
+Extract, delete and split rebuild the output from the kept pages only:
+outline items, named destinations, links and the opening action that point at
+a dropped page are removed (kept children of a removed outline item move up),
+page labels are renumbered, form fields keep only widgets on kept pages, and
+resource dictionaries keep only what each kept page draws (plus the page's
+default colour spaces), so text, pictures and forms of dropped pages are gone
+from every stream, compressed ones included. Named destinations of kept pages
+stay where the input had them, in the name tree or the catalog `/Dests`
+dictionary. A kept page keeps only the entries that describe the page itself
+(boxes, content, rotation, transitions, thumbnail, metadata and the like), and
+its own comments, attachments included: a kept file-attachment comment keeps
+its file, and a kept comment keeps its associated files (`/AF`). The structure
+tree (structure destinations included), document parts, document scripts, the
+document's attachment list (`/EmbeddedFiles`), the associated files of the
+document and of each page (their own `/AF`) and article threads are not
+carried over. The document information and the document's XMP metadata are
+carried over unchanged; `set_metadata` changes them, and redaction removes
+them. Content compressed with a PNG or TIFF predictor is read; content that
+uses a filter the page tools cannot read, or whose compressed data is damaged,
+refuses with `unsupported_feature`.
+
+`set_metadata` writes the Info dictionary and keeps an existing XMP packet in
+step (`dc:title`, `dc:creator`, `dc:description`, `dc:subject`,
+`pdf:Keywords`, `pdf:Producer`, `xmp:CreatorTool`); other XMP is kept. A file
+without XMP gets none, and a packet that cannot be read is replaced by a new
+one. Values are limited to 32 KiB each.
+
+Limits and errors:
+
+- Inputs: each PDF or picture at most 100 MiB, options JSON at most 1 MiB,
+  page lists at most 10,000 entries; more gives `resource_limit`.
+- `split_pdf` refuses more than 1,000 pages, and `images_to_pdf` more than
+  1,000 pictures, a picture set over 200 MiB, a picture over 50 million pixels
+  or a PDF over 200 MiB (checked from the picture headers before decoding), all
+  with `resource_limit`.
+- Bad input gives `invalid_input`: not a PDF, bad JSON or options, an empty
+  selection, page 0 or past the end, a repeated page in `order`, deleting every
+  page, bad degrees, position or size, a negative margin.
+- Write operations refuse files protected against opening or against changes
+  (owner password only) with `password_protected`; `get_metadata` reads any
+  file that opens without a password.
+- A damaged PDF gives `malformed_container`.
+
+There is no text export: read a PDF's text with pdf.js.
+
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.28`
 dependency; there is no provider-selection environment variable or fallback.
+Its `createPdfTools(engine)` wraps a PDF worker's page tools, stamps, metadata
+and images to PDF as `(input, options) => Promise<…>` functions; each returns
+`{ ok: true, … }` or a failure in the provider's engine-error shape (stamps
+report the `watermark` operation, page tools and metadata `merge`, and images
+to PDF `conversion`).
 
 ```js
 const pdf = require("@samarthmn/doc-yantra");
 const output = pdf.text_to_pdf("hello from DocYantra");
 ```
+
+### Redaction
+
+`redact_pdf(pdf, areas_json)` returns the redacted PDF and
+`redact_pdf_with_report(pdf, areas_json)` returns `{ pdf, pageCount, warnings }`;
+the worker offers them as `redactPdf` and `redactPdfWithReport` (input
+`{ pdf, areasJson }`). `areas_json` is an array of at most 800
+`{ pageIndex, left, top, width, height }` objects: `pageIndex` counts from 0
+and the other four are percentages of the page as it is displayed.
+
+Redaction removes what is drawn under each area from the page itself, not
+just covers it. It also removes, from the whole file, the hidden document data
+that can hold a copy of the redacted text:
+
+- the document information (title, author, subject, keywords and the other
+  properties) and every XMP metadata packet;
+- attached files: the file list, `/AF` file associations and file-attachment
+  comments, with their pop-ups and replies;
+- bookmarks (the outline);
+- named destinations; links and actions that used a name now point at their
+  page directly;
+- page labels;
+- page thumbnails;
+- private application data (`/PieceInfo`).
+
+A PDF portfolio (`/Collection`) is refused with `unsupported_feature`, because
+its content is the attached files that redaction removes.
+
+Before it returns, redaction reloads its output and checks it again. None of
+the data above may be left, and no string or stream outside the page content
+may hold a redacted text of four or more characters, written in UTF-8, UTF-16
+or PDFDocEncoding; a compressed stream is searched both as stored and as
+decoded, PNG and TIFF predictors included. A stream outside the page content
+that the check cannot decode refuses the file, except picture data (JPEG, JPEG
+2000, JBIG2 and CCITT fax), which decodes to pixels, not text. So does a
+stream that stores anything its filters do not read, other than white space:
+bytes after the end of its data, or bytes other than hex digits in ASCIIHex
+data. Redacted texts are the words of the removed glyphs, as far as their
+fonts name them, and the text of removed comments and form fields. A removed
+glyph whose font gives it no Unicode spelling cannot be spelled, so copies of
+such text elsewhere in the file are not looked for; the data above is removed
+either way. Page content (each page's drawing, its fonts and pictures, and the
+look of kept comments and fields) is not searched, so the same words may still
+show where they were not redacted. A resource a page lists but nothing uses (a
+form, pattern, shading, font, graphics state, colour space or marked-content
+property list), with what only it would draw, is not page content and is
+searched. Dates and pictures are not searched. A hit, or a stream the check
+cannot decode, refuses the file with `unsupported_feature` instead of
+returning it, and the error never quotes the text.
+
+Each warning is `{ code, page, kind, message }`. `over_redaction` (kind
+`text`, `inline_image`, `image_xobject`, `form_xobject`, `vector_path`,
+`shading`, `annotation` or `widget`) says an area also removed content that
+only partly overlapped it. Each kind of document data that was removed adds
+one warning with kind `document` and page `0`:
+
+| Code | Removed |
+| --- | --- |
+| `document_info_removed` | document information |
+| `xmp_metadata_removed` | XMP metadata |
+| `attachments_removed` | attached files |
+| `bookmarks_removed` | bookmarks |
+| `named_destinations_removed` | named destinations |
+| `page_labels_removed` | page labels |
+| `thumbnails_removed` | page thumbnails |
+| `piece_info_removed` | private application data |
+
+Codes are at most 64 characters and messages at most 512. A report holds at
+most 1,024 warnings: the document warnings always stay, and `over_redaction`
+warnings past the limit are dropped.
 
 ## Safety and limits
 
@@ -99,8 +312,15 @@ Worker APIs isolate the engine and expose structured failures.
 
 Versions remain lockstep on the `0.0.x` line and published versions are
 immutable. The default release preparation is side-effect-free. Once the exact
-candidate commit is reviewed, `--publish` pushes its version tag; the tag starts
-the GitHub Packages and GitHub release workflow.
+candidate commit is reviewed, `--publish` pushes its version tag. The tag starts
+the release workflow, which uses npm trusted publishing (no stored npm token) to
+stage the four packages on npmjs.com and creates the GitHub release. Its
+`verify` job runs every check, rebuilds the adapter and test-installs the
+release downloads without publish rights; only the `stage` job after it, which
+installs nothing but the pinned npm and runs only the repository's own scripts,
+can publish. Nothing is live until the owner approves each staged package with
+`npm stage approve <stage-id>` and a second factor; the workflow log prints each
+stage id with its tarball integrity.
 
 ```bash
 node scripts/package-audit.mjs

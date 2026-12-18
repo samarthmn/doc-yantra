@@ -5,15 +5,15 @@ This repo is DocKosha's **PDF engine** and its distributable
 
 | Path                                 | What it is                                                                                                                                                                                                                                                                                     |
 | ------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `pdf-core/`                          | The Rust engine: merge, split, watermark, metadata, CSV/Markdown/text/image → PDF, and pure-Rust redaction (Zone 1), plus pdfium-backed raster/extract/forms and legacy redaction cross-validation (Zone 2, native-only). See [`pdf-core/README.md`](pdf-core/README.md).                      |
+| `pdf-core/`                          | The Rust engine: merge, split, extract, delete, reorder and rotate pages, watermark, page-number and Bates stamps, metadata (Info and XMP), CSV/Markdown/text/image → PDF, and pure-Rust redaction (Zone 1), plus pdfium-backed raster/extract/forms and legacy redaction cross-validation (Zone 2, native-only). See [`pdf-core/README.md`](pdf-core/README.md).                      |
 | `pdf-core/wasm/`                     | The **`@samarthmn/doc-yantra`** npm package (built output committed at `pdf-core/wasm/pkg`; consumers never need Rust). Two modules: main (Node CJS), `./web` (browser ESM); both expose Zone 1, including fail-closed redaction. Office→PDF is provided by the separate Office package below. |
-| `office-core/`                       | The pure-Rust **Office → PDF** engine: DOCX/PPTX/XLSX layout + PDF emission, fail-closed envelope, DocProfile router contract. No LibreOffice/Chromium/pdfium in the conversion path. See [`office-core/README.md`](office-core/README.md).                                                    |
+| `office-core/`                       | The pure-Rust **Office → PDF** engine: DOCX/PPTX/XLSX layout + PDF emission, fail-closed envelope, DocProfile router contract. PowerPoint's 187 preset shapes come from Ecma's ECMA-376 table; column, bar, line, area, pie, doughnut, scatter and column-line combo charts are drawn from their cached values; SmartArt in Word and PowerPoint files is drawn from the drawing Office saves with it; see-through fills, lines and text keep their opacity; GIF and TIFF pictures convert wherever PNG and JPEG do. No LibreOffice/Chromium/pdfium in the conversion path. See [`office-core/README.md`](office-core/README.md). |
 | `office-core/wasm/`                  | The **`@samarthmn/doc-yantra-office`** npm package (Node CJS + browser ESM). `office_profile()` / `office_to_pdf()` / `register_font()`. DocKosha routes all office conversions here; envelope misses fail closed (no LibreOffice anywhere).                                                   |
 | `packages/dockosha-provider/`        | The **`@samarthmn/dockosha-provider-docyantra`** TypeScript adapter. Its committed `dist/` and exact engine pins release in lockstep with both wasm engines.                                                                                                                                   |
 | `packages/doc-yantra-fonts/`         | The optional **`@samarthmn/doc-yantra-fonts`** offline pack. It owns the one canonical copy of all 17 hash-pinned distribution fonts and their licences; neither engine package contains font binaries.                                                                                        |
 | `.github/workflows/publish-wasm.yml` | PR/manual readiness checks: rebuilds and audits the four lockstep packages without publishing.                                                                                                                                                                                                 |
-| `.github/workflows/publish-npm.yml`  | Tag-triggered GitHub Packages publication and GitHub release creation after immutable version and tarball checks.                                                                                                                                                                               |
-| `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/` and `fidelity/` (Rust integration tests), and `fixtures/` (shared documents and the fidelity corpus). See [`tests/README.md`](tests/README.md). |
+| `.github/workflows/publish-npm.yml`  | Tag-triggered staging of the four packages on npmjs.com (trusted publishing) and GitHub release creation after immutable version and tarball checks; the owner approves each staged package. A `verify` job without publish rights runs the checks and builds; only the `stage` job after it can publish.                         |
+| `tests/`                             | Every test suite and fixture: `node/` (package regression suite), `smoke/` (self-contained package checks), `pdf-core/`, `office-core/`, `text-core/`, `image-core/` and `fidelity/` (Rust integration tests), `failure-list/` (the Office failure list and its `--check`), and `fixtures/` (shared documents, the fidelity corpus and the Office probe files). See [`tests/README.md`](tests/README.md). |
 
 The first-party source and wrapper code is licensed under the AGPL-3.0-or-later
 terms in [`LICENSE`](LICENSE). Enterprise licensing is available only through a
@@ -29,15 +29,12 @@ See
 ## Quick start (consume the package)
 
 Deployment and offline use: **[SELF-HOSTING.md](SELF-HOSTING.md)**.
-Full API and install guide: **[CONSUMING.md](CONSUMING.md)**. Configure the scoped GitHub
-Packages registry, then consume the exact release:
-
-```ini
-@samarthmn:registry=https://npm.pkg.github.com
-```
+Full API and install guide: **[CONSUMING.md](CONSUMING.md)**. The packages are
+public on npmjs.com, so no token or registry setting is needed; consume the
+exact release:
 
 ```jsonc
-// app package.json — @samarthmn resolves from GitHub Packages
+// app package.json
 "@samarthmn/doc-yantra": "0.0.28",
 "@samarthmn/doc-yantra-office": "0.0.28"
 ```
@@ -46,9 +43,11 @@ Packages registry, then consume the exact release:
 > (`^0.0.7` resolves only `0.0.7`), so pin the exact version and bump it in the
 > consumer each time a new patch is published.
 
-For local engine iteration, build and pack the workspace packages into a
-disposable consumer project; keep application manifests on GitHub Packages
-versions.
+For local engine iteration, `scripts/pack-local.sh <out-dir>` builds and packs
+all four packages from the current source; install the tarballs in the
+consumer without saving them (see
+[Local development](CONSUMING.md#local-development)). Keep application
+manifests on released versions.
 
 The default install is fontless. Unicode text operations resolve only the
 required exact faces, in this order: memory cache, persistent cache, installed
@@ -75,6 +74,14 @@ box relative to US-Letter (Letter output is byte-identical to the historical
 fixed 320pt lattice; slide-sized and other non-Letter pages get the same
 visual stamp density instead of one sparse row). Explicit spacing values are
 honored exactly as before.
+
+Redaction removes what lies under each area from the page, not just covers it.
+It also removes the hidden document data that can hold a copy of the redacted
+text: the document information (title, author and the other properties), XMP
+metadata, attached files, bookmarks, named destinations, page labels, page
+thumbnails and private application data (`/PieceInfo`). It refuses PDF
+portfolios, checks its output again before returning it, and reports each kind
+of data it removed as a warning. See [Redaction](CONSUMING.md#redaction).
 
 ## Developing the engine
 
@@ -108,7 +115,7 @@ Cargo stores compiled dependencies and build artifacts in `target/` directories.
 From the repository root, remove all DocYantra `target/` directories with:
 
 ```bash
-find pdf-core office-core text-core -type d -name target -prune -exec rm -rf {} +
+find pdf-core office-core text-core image-core -type d -name target -prune -exec rm -rf {} +
 ```
 
 Recreate the active crates' artifacts when needed by rebuilding them:
@@ -117,7 +124,7 @@ Recreate the active crates' artifacts when needed by rebuilding them:
 for manifest in \
   pdf-core/Cargo.toml pdf-core/wasm/Cargo.toml \
   office-core/Cargo.toml office-core/wasm/Cargo.toml \
-  text-core/Cargo.toml; do
+  text-core/Cargo.toml image-core/Cargo.toml; do
   cargo build --manifest-path "$manifest"
 done
 ```
@@ -141,12 +148,26 @@ checks without changing repository or registry state:
 
 ```bash
 scripts/release.sh            # validate the 0.0.28 candidate
-scripts/release.sh --publish  # push its tag and start GitHub Packages release
+scripts/release.sh --publish  # push its tag; the workflow stages the packages on npmjs.com
 ```
 
-Published versions are immutable. The owner-only workflow performs the GitHub
-Packages reuse check and publishes only after all four audited tarballs are
-prepared.
+Published versions are immutable. The owner-only workflow authenticates with
+npm trusted publishing (no stored npm token), checks each version against
+npmjs.com, and stages all four audited tarballs with `npm stage publish`.
+Nothing is live until the owner approves each one with
+`npm stage approve <stage-id>` and a second factor; the workflow prints every
+stage id with its tarball integrity.
+
+The workflow has two jobs. `verify` can read the repository but cannot
+publish: it checks the tag, the versions and the licence notices, verifies the
+fingerprints, rebuilds the adapter (its `npm install` and `tsc` run here) and
+fails if `dist/` would change, audits the packages, and installs the two
+release downloads into a clean project to try them. `stage` starts only after
+`verify` passes and is the only job that can ask for the trusted-publishing
+token. It installs nothing but the pinned npm and runs only git, gh, zip and
+this repository's own scripts: it checks the tag and versions again, rebuilds
+the downloads and refuses them unless their package checksums match the ones
+`verify` tried, stages the packages and creates the GitHub release.
 
 The release script runs package-integrity and smoke checks before publishing
 the release tag. Full test suites run in the PR/manual readiness workflow.

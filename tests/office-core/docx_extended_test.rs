@@ -56,12 +56,15 @@ fn nested_glyph_baselines(items: &[Positioned]) -> Vec<f64> {
     for positioned in items {
         match &positioned.item {
             Item::Glyphs(_) => baselines.push(positioned.y_pt),
-            Item::Clip { items, .. } => baselines.extend(nested_glyph_baselines(items)),
+            Item::Clip { items, .. } | Item::Styled { items, .. } => {
+                baselines.extend(nested_glyph_baselines(items))
+            }
             Item::Transform { .. }
             | Item::SemanticText(_)
             | Item::Rect { .. }
             | Item::Line { .. }
             | Item::Path { .. }
+            | Item::LinearGradient { .. }
             | Item::Image { .. }
             | Item::CroppedImage { .. }
             | Item::Link { .. } => {}
@@ -79,16 +82,19 @@ fn glyph_positions(items: &[Positioned], origin_x: f64, origin_y: f64) -> Vec<(S
                 origin_x + positioned.x_pt,
                 origin_y + positioned.y_pt,
             )),
-            Item::Clip { items, .. } => glyphs.extend(glyph_positions(
-                items,
-                origin_x + positioned.x_pt,
-                origin_y + positioned.y_pt,
-            )),
+            Item::Clip { items, .. } | Item::Styled { items, .. } => {
+                glyphs.extend(glyph_positions(
+                    items,
+                    origin_x + positioned.x_pt,
+                    origin_y + positioned.y_pt,
+                ))
+            }
             Item::Transform { .. }
             | Item::SemanticText(_)
             | Item::Rect { .. }
             | Item::Line { .. }
             | Item::Path { .. }
+            | Item::LinearGradient { .. }
             | Item::Image { .. }
             | Item::CroppedImage { .. }
             | Item::Link { .. } => {}
@@ -2752,4 +2758,268 @@ fn fixture_word_default_math_preferences_stay_in_envelope() {
             })
         ));
     }
+}
+
+// --- DK-22: GIF and TIFF pictures ---------------------------------------------
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+/// Pictures in the decode matrix that stay refused, with each one's reason.
+const REFUSED_PICTURES: [(&str, &str, &str); 9] = [
+    (
+        "tiff-tiled.tiff",
+        "unsupported_image_encoding",
+        "tiled TIFF",
+    ),
+    (
+        "tiff-float.tiff",
+        "unsupported_image_encoding",
+        "floating-point",
+    ),
+    (
+        "tiff-old-jpeg.tiff",
+        "unsupported_image_encoding",
+        "old-style JPEG",
+    ),
+    ("tiff-bigtiff.tiff", "unsupported_image_encoding", "BigTIFF"),
+    ("tiff-group3.tiff", "unsupported_image_encoding", "Group 3"),
+    (
+        "tiff-over-limit.tiff",
+        "image_dimensions_exceed_limit",
+        "50000000",
+    ),
+    (
+        "gif-over-limit.gif",
+        "image_dimensions_exceed_limit",
+        "50000000",
+    ),
+    ("tiff-truncated.tiff", "image_decode_failure", "TIFF"),
+    ("gif-truncated.gif", "image_decode_failure", "GIF"),
+];
+
+fn office_probe(path: &str) -> Vec<u8> {
+    std::fs::read(format!("../tests/fixtures/office-probes/{path}"))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+/// Every GIF and TIFF in the decode matrix that must convert, with its bytes.
+fn listed_pictures() -> Vec<(String, Vec<u8>)> {
+    let mut pictures: Vec<(String, Vec<u8>)> = std::fs::read_dir(PICTURES)
+        .expect("picture fixtures")
+        .map(|entry| entry.expect("picture entry").path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("gif" | "tiff")
+            )
+        })
+        .map(|path| {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            (name, std::fs::read(&path).expect("read picture"))
+        })
+        .filter(|(name, _)| !REFUSED_PICTURES.iter().any(|(refused, ..)| refused == name))
+        .collect();
+    pictures.sort();
+    pictures
+}
+
+/// `(extension, content type)` a picture file is stored under.
+fn picture_type(name: &str) -> (&'static str, &'static str) {
+    if name.ends_with(".gif") {
+        ("gif", "image/gif")
+    } else {
+        ("tiff", "image/tiff")
+    }
+}
+
+/// The pictures page 1 draws, with the decoded images.
+fn docx_page_pictures(
+    bytes: &[u8],
+) -> (
+    Vec<office_core::testkit::PlacedPicture>,
+    Vec<office_core::layout::EncodedImage>,
+) {
+    let doc = WordDoc::open(bytes, &ConvertOptions::default()).expect("open picture document");
+    let laid = layout_docx(&doc).expect("lay out picture document").0;
+    (
+        office_core::testkit::placed_pictures(&laid.pages[0].items),
+        laid.images,
+    )
+}
+
+fn pixel_size(image: &office_core::layout::EncodedImage) -> (u32, u32, bool) {
+    match image {
+        office_core::layout::EncodedImage::Jpeg { width, height, .. }
+        | office_core::layout::EncodedImage::Rgb8 { width, height, .. } => (*width, *height, false),
+        office_core::layout::EncodedImage::Rgba8 { width, height, .. } => (*width, *height, true),
+    }
+}
+
+/// Asserts the document converts with `profile()` agreeing and draws its
+/// pictures exactly where `control` (the same file with a PNG) draws them.
+fn assert_placed_like(bytes: &[u8], control: &[u8], case: &str) {
+    let predicted = profile(bytes, OfficeFormat::Docx).expect("profile");
+    assert!(predicted.supported, "{case}: {:?}", predicted.reasons);
+    convert(bytes, OfficeFormat::Docx, &ConvertOptions::default())
+        .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    let (placed, _) = docx_page_pictures(bytes);
+    let (expected, _) = docx_page_pictures(control);
+    assert_eq!(placed.len(), 1, "{case}: {placed:?}");
+    assert_eq!(placed, expected, "{case}");
+}
+
+#[test]
+fn gif_and_tiff_convert_as_word_inline_and_floating_pictures() {
+    for placement in ["inline", "anchor"] {
+        let control = office_probe(&format!("controls/ctl-docx-{placement}-png.docx"));
+        for picture in [
+            "gif.gif",
+            "gif-transparent.gif",
+            "gif-animated.gif",
+            "tif-lzw.tiff",
+        ] {
+            let bytes = std::fs::read(format!("{PICTURES}/{picture}")).unwrap();
+            let (extension, content_type) = picture_type(picture);
+            let document =
+                office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+            let case = format!("{placement} {picture}");
+            assert_placed_like(&document, &control, &case);
+            let (placed, images) = docx_page_pictures(&document);
+            let transparent = picture == "gif-transparent.gif";
+            assert_eq!(
+                pixel_size(&images[placed[0].image.0]),
+                (240, 160, transparent),
+                "{case}"
+            );
+        }
+    }
+    // The committed probes are the same files the generator writes.
+    for (probe, control) in [
+        (
+            "images/img-docx-inline-gif.docx",
+            "controls/ctl-docx-inline-png.docx",
+        ),
+        (
+            "images/img-docx-inline-tif-lzw.docx",
+            "controls/ctl-docx-inline-png.docx",
+        ),
+    ] {
+        assert_placed_like(&office_probe(probe), &office_probe(control), probe);
+    }
+}
+
+#[test]
+fn every_listed_gif_and_tiff_kind_converts_as_a_word_picture() {
+    let control = office_probe("controls/ctl-docx-inline-png.docx");
+    let pictures = listed_pictures();
+    assert_eq!(pictures.len(), 44, "decode matrix changed");
+    for (name, bytes) in pictures {
+        let (extension, content_type) = picture_type(&name);
+        let document =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_placed_like(&document, &control, &name);
+        let (placed, images) = docx_page_pictures(&document);
+        let (width, height, alpha) = pixel_size(&images[placed[0].image.0]);
+        let expected_size = if name.starts_with("tiff-") {
+            (64, 40)
+        } else {
+            (240, 160)
+        };
+        assert_eq!((width, height), expected_size, "{name}");
+        let expect_alpha =
+            name.contains("rgba") || name.contains("alpha") || name == "gif-transparent.gif";
+        assert_eq!(alpha, expect_alpha, "{name}");
+    }
+}
+
+#[test]
+fn gif_and_tiff_outside_the_list_fail_typed_in_word() {
+    let control = office_probe("controls/ctl-docx-inline-png.docx");
+    for (name, reason, named) in REFUSED_PICTURES {
+        let bytes = std::fs::read(format!("{PICTURES}/{name}")).unwrap();
+        let (extension, content_type) = picture_type(name);
+        let document =
+            office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_docx_image_reason(&document, reason);
+        let predicted = profile(&document, OfficeFormat::Docx).unwrap();
+        assert!(
+            predicted
+                .reasons
+                .iter()
+                .any(|found| found.detail.contains(named)),
+            "{name}: the reason does not name {named}: {:?}",
+            predicted.reasons
+        );
+    }
+
+    // The bytes decide the type, whatever the part is called.
+    let gif = std::fs::read(format!("{PICTURES}/gif.gif")).unwrap();
+    let tiff = std::fs::read(format!("{PICTURES}/tif-lzw.tiff")).unwrap();
+    let png = std::fs::read(format!("{PICTURES}/png.png")).unwrap();
+    for (bytes, extension, content_type) in [
+        (&gif, "tiff", "image/tiff"),
+        (&tiff, "gif", "image/gif"),
+        (&png, "gif", "image/gif"),
+        (&png, "tiff", "image/tiff"),
+    ] {
+        let document = office_core::testkit::with_picture(&control, bytes, extension, content_type);
+        assert_docx_image_reason(&document, "unsupported_image_encoding");
+    }
+    assert_docx_image_reason(
+        &office_probe("images/img-docx-inline-tif-labelled-png.docx"),
+        "unsupported_image_encoding",
+    );
+    let not_a_picture = office_core::testkit::with_picture(&control, b"GIF", "gif", "image/gif");
+    assert_docx_image_reason(&not_a_picture, "image_decode_failure");
+}
+
+#[test]
+fn docx_ole_preview_may_be_a_gif_or_tiff() {
+    let body = r#"<w:p><w:r><w:object><v:shape style="width:72pt;height:36pt"><v:imagedata r:id="preview"/></v:shape><o:OLEObject xmlns:o="urn:schemas-microsoft-com:office:office" r:id="embeddedOle" ProgID="Package"/></w:object></w:r></w:p>"#;
+    for (picture, extension) in [("gif.gif", "gif"), ("tif-lzw.tiff", "tiff")] {
+        let rels = format!(
+            r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="preview" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/ole-preview.{extension}"/><Relationship Id="embeddedOle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/oleObject" Target="embeddings/object1.bin"/></Relationships>"#
+        );
+        let bytes = std::fs::read(format!("{PICTURES}/{picture}")).unwrap();
+        let part = format!("word/media/ole-preview.{extension}");
+        let document = package_with_parts(
+            body,
+            &rels,
+            vec![
+                (part.as_str(), bytes),
+                ("word/embeddings/object1.bin", b"OLE".to_vec()),
+            ],
+        );
+        let document = add_content_type(&document, extension, picture_type(picture).1);
+        assert_profile_convert_agree(&document);
+        let (placed, _) = docx_page_pictures(&document);
+        assert_eq!(placed.len(), 1, "{picture}: {placed:?}");
+    }
+}
+
+/// The package with one more `Default` content type.
+fn add_content_type(package: &[u8], extension: &str, content_type: &str) -> Vec<u8> {
+    let source = office_core::opc::Package::open(package).unwrap();
+    let parts: Vec<(String, Vec<u8>)> = source
+        .part_names()
+        .map(|name| {
+            let bytes = source.part(name).unwrap().to_vec();
+            if name == "[content_types].xml" {
+                let text = String::from_utf8(bytes).unwrap().replace(
+                    "</Types>",
+                    &format!(
+                        r#"<Default Extension="{extension}" ContentType="{content_type}"/></Types>"#
+                    ),
+                );
+                (name.to_string(), text.into_bytes())
+            } else {
+                (name.to_string(), bytes)
+            }
+        })
+        .collect();
+    let parts: Vec<(&str, &[u8])> = parts
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+        .collect();
+    zip_package(&parts)
 }

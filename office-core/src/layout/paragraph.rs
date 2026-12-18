@@ -2259,17 +2259,38 @@ fn flatten_run(
                         anchor: d.anchor,
                         inline_layout: inline_layout(),
                     });
-                } else if d.drawing.graphic_uri.as_deref() == Some(crate::oxml::dml::URI_DIAGRAM)
-                    && let Some((w, h)) = d.drawing.extent_pt
-                    && let Some(rel_id) = &d.drawing.graphic_rel_id
-                    && let Some(diagram) = doc.diagram(rels, rel_id)
-                {
+                } else if d.drawing.graphic_uri.as_deref() == Some(crate::oxml::dml::URI_DIAGRAM) {
+                    // SmartArt: Office's saved drawing, drawn by the renderer
+                    // PowerPoint uses (DK-21).
+                    let (w, h) = d.drawing.extent_pt.ok_or_else(|| {
+                        OfficeError::unsupported(
+                            UnsupportedCode::SmartArt,
+                            "SmartArt drawing has no extent",
+                        )
+                    })?;
+                    let rel_id = d.drawing.graphic_rel_id.as_deref().ok_or_else(|| {
+                        OfficeError::unsupported(
+                            UnsupportedCode::SmartArt,
+                            "SmartArt drawing has no data relationship",
+                        )
+                    })?;
+                    let diagram = doc
+                        .diagram(rels, rel_id)
+                        .map_err(|(code, detail)| OfficeError::unsupported(code, detail))?;
+                    let mut drawn = Vec::new();
+                    // A Word SmartArt frame has no flips.
+                    let host = super::assemble::WordDiagramHost(doc);
+                    let items = diagram.render(&host, w, h, false, &mut drawn)?;
+                    for warning in drawn {
+                        if !warnings.contains(&warning) {
+                            warnings.push(warning);
+                        }
+                    }
                     atoms.push(Atom::Composite {
                         w_pt: w,
                         h_pt: h,
                         baseline_pt: None,
-                        items: diagram
-                            .render(&doc.fonts, &doc.theme, w, h)?
+                        items: items
                             .into_iter()
                             .map(|item| LineItem {
                                 x_pt: item.x_pt,
@@ -2285,6 +2306,11 @@ fn flatten_run(
                     && let Some(rel_id) = &d.drawing.graphic_rel_id
                     && let Some(chart) = doc.chart(rels, rel_id)
                 {
+                    for warning in chart.warnings() {
+                        if !warnings.contains(warning) {
+                            warnings.push(warning.clone());
+                        }
+                    }
                     atoms.push(Atom::Composite {
                         w_pt: w,
                         h_pt: h,

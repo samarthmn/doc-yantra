@@ -9,15 +9,16 @@ use pdf_core::testkit::sample_pdf;
 
 // Produced with pypdf 6.x from tests/fixtures/samples/pdf/file1.pdf using an empty user
 // password and a non-empty owner password. Old PyMuPDF shipped decrypted output.
-const OWNER_LOCKED: &[u8] = include_bytes!("../../tests/fixtures/samples/pdf/owner-locked-empty-user-pw.pdf");
+const OWNER_LOCKED: &[u8] =
+    include_bytes!("../../tests/fixtures/samples/pdf/owner-locked-empty-user-pw.pdf");
 
 #[test]
-fn owner_locked_page_count_and_extract_succeed() {
+fn owner_locked_page_count_succeeds_and_page_tools_refuse_it() {
     assert_eq!(page_count(OWNER_LOCKED).expect("page count"), 1);
-    let extracted = extract_pages(OWNER_LOCKED, &[1]).expect("extract page");
-    let doc = Document::load_mem(&extracted).expect("reload extracted output");
-    assert_eq!(doc.get_pages().len(), 1);
-    assert!(!doc.is_encrypted());
+    // DK-23 (spec Q41): page tools refuse change-protected files the way
+    // metadata writes do, instead of emitting an unprotected copy.
+    let error = extract_pages(OWNER_LOCKED, &[1]).expect_err("extract is refused");
+    assert_eq!(error.stable_code(), "password_protected");
 }
 
 #[test]

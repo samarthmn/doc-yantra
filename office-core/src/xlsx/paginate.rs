@@ -3,8 +3,8 @@
 
 use crate::drawing::chart::Chart;
 use crate::drawing::image::{
-    ImageBudget, decode_required_with_budget, image_resident_bytes, rgba_variant_reservation,
-    validate_crop_units,
+    ImageBudget, decode_core_picture, decode_required_with_budget, image_resident_bytes,
+    rgba_variant_reservation, validate_crop_units,
 };
 use crate::fonts::FontDb;
 use crate::layout::{DocDates, EncodedImage, ImageId};
@@ -65,7 +65,7 @@ pub(crate) enum XlsxDrawing {
     },
     Chart {
         anchor: DrawingAnchor,
-        chart: Chart,
+        chart: Box<Chart>,
     },
 }
 
@@ -291,7 +291,10 @@ fn resolve_drawings(
                 continue;
             };
             match Chart::parse(xml) {
-                Ok(chart) => drawings.push(XlsxDrawing::Chart { anchor, chart }),
+                Ok(chart) => drawings.push(XlsxDrawing::Chart {
+                    anchor,
+                    chart: Box::new(chart),
+                }),
                 Err(OfficeError::Unsupported { code, detail }) => {
                     reasons.push(DrawingReason { code, detail });
                 }
@@ -622,7 +625,7 @@ fn parse_xdr_shape(
         .and_then(|node| node.attribute("prst"))
         .unwrap_or("rect")
         .to_string();
-    if !crate::pptx::geometry::supports_preset(&preset) {
+    if !crate::pptx::geometry::supports_legacy_preset(&preset) {
         return Err(DrawingReason {
             code: UnsupportedCode::ShapeGeometry,
             detail: format!("unsupported xlsx preset:{preset}"),
@@ -806,12 +809,15 @@ fn crop_xlsx_image(
         let reservation = rgba_variant_reservation(width, height, crop_width, crop_height)?;
         let source_resident = image_resident_bytes(&image);
         let cropped = budget.admit_variant(reservation, || {
-            let decoded = image::load_from_memory(bytes).map_err(|error| {
-                OfficeError::unsupported(
-                    UnsupportedCode::ImageDecodeFailure,
-                    format!("image cannot be decoded for cropping: {error}"),
-                )
-            })?;
+            let decoded = match decode_core_picture(bytes) {
+                Some(picture) => picture?,
+                None => image::load_from_memory(bytes).map_err(|error| {
+                    OfficeError::unsupported(
+                        UnsupportedCode::ImageDecodeFailure,
+                        format!("image cannot be decoded for cropping: {error}"),
+                    )
+                })?,
+            };
             let data = decoded
                 .crop_imm(left, top, crop_width, crop_height)
                 .into_rgba8()

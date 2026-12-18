@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 #
 # Builds the office-core WebAssembly package (both targets) and stamps the npm
-# metadata for GitHub Packages. Mirrors pdf-core/wasm/build.sh. The output
-# (pkg/) is committed so consumers and CI install without a Rust toolchain.
+# metadata for a public package on npmjs.com. Mirrors pdf-core/wasm/build.sh.
+# The output (pkg/) is committed so consumers and CI install without a Rust
+# toolchain.
 #
 #   pkg/       Node/server build (CJS)
 #   pkg/web/   browser build (ESM, wasm-pack --target web)
@@ -92,6 +93,8 @@ cp fontsource-provider-web.js pkg/web/fontsource-provider.js
 cp fontsource-provider.d.ts pkg/web/fontsource-provider.d.ts
 cp ../../LICENSE ../../COMMERCIAL-LICENSING.md ../../THIRD_PARTY_NOTICES.md pkg/
 cp THIRD_PARTY_RUST_LICENSES.txt pkg/
+# The package page on npmjs.com shows this README.
+cp README.md pkg/README.md
 
 REPO_URL="git+https://github.com/${OWNER}/${REPO}.git" PKG_NAME="${PKG_NAME}" \
 node -e '
@@ -104,8 +107,8 @@ node -e '
   j.peerDependenciesMeta = { ...(j.peerDependenciesMeta || {}), "@samarthmn/doc-yantra-fonts": { optional: true } };
   j.main = "index.cjs";
   j.types = "index.d.ts";
-  j.publishConfig = { registry: "https://npm.pkg.github.com" };
-  j.files = Array.from(new Set([...(j.files || []), "web", "index.cjs", "index.d.ts", "font-provider.cjs", "font-provider.d.ts", "fontsource-provider.cjs", "fontsource-provider.d.ts", "noto-fallback.cjs", "noto-fallback.d.ts", "worker.js", "worker.d.ts", "worker-client.cjs", "worker-entry.cjs", "worker-ops.cjs", "build-fingerprint.json", "LICENSE", "COMMERCIAL-LICENSING.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_RUST_LICENSES.txt"]));
+  j.publishConfig = { access: "public", registry: "https://registry.npmjs.org/" };
+  j.files = Array.from(new Set([...(j.files || []), "README.md", "web", "index.cjs", "index.d.ts", "font-provider.cjs", "font-provider.d.ts", "fontsource-provider.cjs", "fontsource-provider.d.ts", "noto-fallback.cjs", "noto-fallback.d.ts", "worker.js", "worker.d.ts", "worker-client.cjs", "worker-entry.cjs", "worker-ops.cjs", "build-fingerprint.json", "LICENSE", "COMMERCIAL-LICENSING.md", "THIRD_PARTY_NOTICES.md", "THIRD_PARTY_RUST_LICENSES.txt"]));
   j.exports = {
     ".": {
       types: "./index.d.ts",

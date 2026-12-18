@@ -1,0 +1,21 @@
+[package]
+name = "image-core"
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.89"
+description = "GIF and TIFF picture decoding shared by DocYantra's Office and PDF engines"
+license = "AGPL-3.0-or-later"
+publish = false
+# Integration tests live in the repository-wide tests/ folder.
+autotests = false
+
+[dependencies]
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+tiff = { version = "0.11.3", default-features = false, features = ["deflate", "fax", "jpeg", "lzw"] }
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[[test]]
+name = "decode_test"
+path = "../tests/image-core/decode_test.rs"

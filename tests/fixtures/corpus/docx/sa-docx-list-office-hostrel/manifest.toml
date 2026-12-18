@@ -1,0 +1,13 @@
+title = "Word SmartArt block list (squad-made source, Word reference)"
+tier = "extended"
+ssim_threshold = 0.90
+expected_fonts = ["Calibri"]
+max_page_count_delta = 0
+word_version = "Microsoft Word (online export service)"
+ground_truth_exported_at = "2026-12-12"
+input_sha256 = "d0e6254b33a415ccf144cd10ea516ab6009c7c4e6f7b4da2d1a2ed801a7ff24b"
+golden_sha256 = "b96085cf9d1fa0661900c1ba0de8f438dabab807eb3acab29ebd9c08b50aa5cd"
+baseline_engine = "0.0.28"
+origin = "squad-made by tests/failure-list/make-probe-files.py (tests/fixtures/office-probes/smartart/sa-docx-list-office-hostrel.docx, the same bytes); reference exported by the owner with Microsoft Word for the web (DK-31)"
+licence = "AGPL-3.0-or-later"
+notes = "The source is the squad-made file, not a Word re-save: Word for the web's Download a copy returned it byte for byte. The reference is Word for the web's Download as PDF (one page), with Creator Microsoft Word in its metadata. Files made by the owner on 13 December 2026 in Brave 159.1.101.63 on Linux; the PDF's CreationDate records 2026-12-12 in UTC-08:00, the export service's clock. Tracked. Refused at baseline (engine 0.0.28, DK-25 run): unknown_element, \"dsp:style/a:lnRef idx 2 has no theme line style\"; the probe has no word/theme part for the SmartArt drawing's theme line reference. It has no baseline score until it converts. The owner said, with the exports, that these files may be public (DK-31)."

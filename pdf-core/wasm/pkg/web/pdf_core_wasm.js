@@ -67,6 +67,26 @@ function guardMergeInput(pdfs, watermark_json, watermark_image) {
     if (watermark_image != null) guardByteInput(watermark_image, "watermark image");
 }
 
+function guardPdfOptionsInput(pdf, options_json) {
+    guardByteInput(pdf, "PDF");
+    guardStringInput(options_json, "options JSON");
+}
+
+function guardImagesInput(images, options_json) {
+    if (images.length > 1000) {
+        throw dyResourceLimitError(`${images.length} pictures, over the 1000 picture limit`);
+    }
+    let total = 0;
+    for (const image of images) {
+        guardByteInput(image, "picture");
+        total += image.byteLength;
+        if (total > DOC_YANTRA_MERGE_PRECOPY_LIMIT_V1) {
+            throw dyResourceLimitError("picture set is over the 200 MiB in-process limit");
+        }
+    }
+    guardStringInput(options_json, "options JSON");
+}
+
 function guardRedactPdfInput(pdf, areas_json) {
     if (pdf.byteLength > DOC_YANTRA_PDF_PRECOPY_GUARD_V1) {
         throw dyResourceLimitError(`PDF is ${pdf.byteLength} bytes, over the 100 MiB in-process limit`);
@@ -117,6 +137,95 @@ export function csv_to_pdf(csv) {
     var v2 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
     wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
     return v2;
+}
+
+/**
+ * A new PDF without `{"pages": [2]}`, rebuilt from the kept pages only.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function delete_pages(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.delete_pages(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * A new PDF with only `{"pages": [1, 3]}`, in that order, rebuilt from those
+ * pages only.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function extract_pages(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.extract_pages(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * Reads metadata (options `{}`): `{"title", "author", "subject",
+ * "keywords", "creator", "producer", "hasXmp"}`, missing fields as `null`.
+ * Files that open without a password are read.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function get_metadata(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.get_metadata(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * One picture per page (PNG, JPEG, WebP, GIF, TIFF), taken the way
+ * `merge_pdfs` takes PDFs. Options: `{"pageSize": "letter" |
+ * "letterLandscape" | "a4", "marginPt": number}`, each optional. More than
+ * 1,000 pictures, a picture over 50 megapixels, or a PDF over 200 MiB fail
+ * with `resource_limit`.
+ * @param {Uint8Array[]} images
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function images_to_pdf(images, options_json) {
+    guardImagesInput(images, options_json);
+    const ptr0 = passArrayJsValueToWasm0(images, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.images_to_pdf(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
 }
 
 export function init() {
@@ -244,6 +353,138 @@ export function register_font(bytes) {
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
+}
+
+/**
+ * Reorders pages to `{"order": [3, 1, 2]}` (every page exactly once).
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function reorder_pages(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.reorder_pages(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * Turns `{"pages": [2], "degrees": 90 | 180 | 270}` clockwise.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function rotate_pages(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.rotate_pages(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * Writes metadata `{"title", "author", "subject", "keywords", "creator",
+ * "producer"}`: a string sets, `null` clears, a missing key keeps. An
+ * existing XMP packet is kept in step with the Info dictionary.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function set_metadata(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.set_metadata(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * Splits a PDF into one PDF per page (options `{}`); returns an array of
+ * byte arrays. More than 1,000 pages, or parts adding up to more than
+ * 200 MiB, fail with `resource_limit`.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function split_pdf(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.split_pdf(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Stamps Bates numbers `<prefix><number><suffix>`. Options: `{"prefix",
+ * "suffix", "digits": 1..16, "startAt", "position", "fontSizePt"}`, each
+ * optional (defaults "", "", 6, 1, bottom-right, 10).
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function stamp_bates(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.stamp_bates(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
+
+/**
+ * Stamps page numbers. Options: `{"template": "Page {page} of {total}",
+ * "position": "bottom-right", "fontSizePt": 6..72, "startAt": 1}`, each
+ * optional (defaults `{page}`, bottom-right, 10, 1).
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {Uint8Array}
+ */
+export function stamp_page_numbers(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.stamp_page_numbers(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
 }
 
 /**

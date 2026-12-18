@@ -40,6 +40,7 @@ const INPUT_ROOTS = {
     "pdf-core/wasm/Cargo.toml",
     "pdf-core/wasm/Cargo.lock",
     "pdf-core/wasm/build.sh",
+    "pdf-core/wasm/README.md",
     "pdf-core/wasm/THIRD_PARTY_RUST_LICENSES.txt",
     "pdf-core/wasm/worker.js",
     "pdf-core/wasm/worker-ops.cjs",
@@ -50,6 +51,8 @@ const INPUT_ROOTS = {
     "wasm-worker",
     "text-core/src",
     "text-core/Cargo.toml",
+    "image-core/src",
+    "image-core/Cargo.toml",
   ],
   office: [
     "rust-toolchain.toml",
@@ -68,6 +71,7 @@ const INPUT_ROOTS = {
     "office-core/wasm/Cargo.toml",
     "office-core/wasm/Cargo.lock",
     "office-core/wasm/build.sh",
+    "office-core/wasm/README.md",
     "office-core/wasm/THIRD_PARTY_RUST_LICENSES.txt",
     "office-core/wasm/index.cjs",
     "office-core/wasm/index.d.ts",
@@ -89,6 +93,8 @@ const INPUT_ROOTS = {
     "wasm-worker",
     "text-core/src",
     "text-core/Cargo.toml",
+    "image-core/src",
+    "image-core/Cargo.toml",
   ],
   adapter: [
     "LICENSE",

@@ -1,6 +1,8 @@
 //! PPTX conversion integration tests.
 
 use office_core::layout::{Item, LinkTarget, Page};
+use office_core::oxml::pml::MAX_GRADIENT_STOPS;
+use office_core::oxml::{Rgb, Rgba};
 use office_core::pptx::{PptxDoc, render_pptx};
 use office_core::testkit::zip_package;
 use office_core::{
@@ -975,7 +977,8 @@ fn item_has_rgb(item: &Item, expected: (u8, u8, u8)) -> bool {
                     .as_ref()
                     .is_some_and(|stroke| matches(&stroke.color))
         }
-        Item::Clip { items, .. } => items
+        Item::LinearGradient { stops, .. } => stops.iter().any(|(_, color)| matches(color)),
+        Item::Clip { items, .. } | Item::Styled { items, .. } => items
             .iter()
             .any(|positioned| item_has_rgb(&positioned.item, expected)),
         Item::SemanticText(_)
@@ -1355,33 +1358,93 @@ fn pptx_malformed_rectangular_merge_spans_and_lexemes_fail_closed() {
 }
 
 #[test]
-fn pptx_gradient_fill_renders_multiple_color_bands() {
-    let bytes = minimal_pptx(
-        r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="0"/></a:gradFill><a:prstGeom prst="rect"/></p:spPr></p:sp>"#,
-    );
-    let doc = PptxDoc::open(&bytes, &opts()).unwrap();
-    let (laid, _) = render_pptx(&doc).unwrap();
-    fn collect_colors(item: &Item, colors: &mut std::collections::BTreeSet<(u8, u8, u8)>) {
+fn pptx_gradient_fill_is_one_smooth_blend_in_its_direction() {
+    // A red-to-blue gradient on a 216 x 72 pt rectangle is one smooth
+    // blend, not flat bands: exactly red where it starts and blue where it
+    // ends, along the angle (0 runs left to right, 90 degrees top to bottom,
+    // 180 degrees right to left), in the box's own unit square.
+    fn gradients(item: &Item, x: f64, y: f64, out: &mut Vec<(f64, f64, Item)>) {
         match item {
-            Item::Rect {
-                fill: Some(color), ..
-            } => {
-                colors.insert((color.r, color.g, color.b));
-            }
+            Item::LinearGradient { .. } => out.push((x, y, item.clone())),
             Item::Clip { items, .. } => {
                 for child in items {
-                    collect_colors(&child.item, colors);
+                    gradients(&child.item, x + child.x_pt, y + child.y_pt, out);
                 }
             }
-            Item::Transform { item, .. } => collect_colors(item, colors),
+            Item::Transform { item, .. } => gradients(item, x, y, out),
             _ => {}
         }
     }
-    let mut colors = std::collections::BTreeSet::new();
-    for positioned in &laid.pages[0].items {
-        collect_colors(&positioned.item, &mut colors);
+    fn flat_fills(item: &Item) -> usize {
+        match item {
+            Item::Rect { fill: Some(_), .. } => 1,
+            Item::Path { paint, .. } if paint.fill.is_some() => 1,
+            Item::Clip { items, .. } => items.iter().map(|child| flat_fills(&child.item)).sum(),
+            Item::Transform { item, .. } => flat_fills(item),
+            _ => 0,
+        }
     }
-    assert!(colors.len() >= 16, "gradient was flattened: {colors:?}");
+    let red = Rgba::opaque(Rgb::new(0xFF, 0, 0));
+    let blue = Rgba::opaque(Rgb::new(0, 0, 0xFF));
+    for (angle, start, end) in [
+        (0, (0.0, 0.5), (1.0, 0.5)),
+        (5_400_000, (0.5, 0.0), (0.5, 1.0)),
+        (10_800_000, (1.0, 0.5), (0.0, 0.5)),
+        (2_700_000, (0.0, 0.0), (1.0, 1.0)),
+    ] {
+        let bytes = minimal_pptx(&format!(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="2743200" cy="914400"/></a:xfrm><a:gradFill><a:gsLst><a:gs pos="0"><a:srgbClr val="FF0000"/></a:gs><a:gs pos="100000"><a:srgbClr val="0000FF"/></a:gs></a:gsLst><a:lin ang="{angle}"/></a:gradFill><a:prstGeom prst="rect"/></p:spPr></p:sp>"#
+        ));
+        let doc = PptxDoc::open(&bytes, &opts()).unwrap();
+        let (laid, _) = render_pptx(&doc).unwrap();
+        let mut found = Vec::new();
+        for positioned in &laid.pages[0].items {
+            gradients(
+                &positioned.item,
+                positioned.x_pt,
+                positioned.y_pt,
+                &mut found,
+            );
+        }
+        assert_eq!(found.len(), 1, "angle {angle}: one smooth gradient");
+        let (
+            x,
+            y,
+            Item::LinearGradient {
+                w_pt,
+                h_pt,
+                from,
+                to,
+                stops,
+            },
+        ) = &found[0]
+        else {
+            unreachable!()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(
+            near(*x, 72.0) && near(*y, 72.0),
+            "angle {angle}: at the shape"
+        );
+        assert!(
+            near(*w_pt, 216.0) && near(*h_pt, 72.0),
+            "angle {angle}: the box"
+        );
+        assert!(
+            near(from.0, start.0)
+                && near(from.1, start.1)
+                && near(to.0, end.0)
+                && near(to.1, end.1),
+            "angle {angle}: runs {from:?} to {to:?}"
+        );
+        assert_eq!(*stops, vec![(0.0, red), (1.0, blue)], "angle {angle}");
+        let flat: usize = laid.pages[0]
+            .items
+            .iter()
+            .map(|positioned| flat_fills(&positioned.item))
+            .sum();
+        assert_eq!(flat, 0, "angle {angle}: no flat bands");
+    }
 }
 
 #[test]
@@ -1628,8 +1691,12 @@ fn pptx_chart_completions_render_stacks_area_doughnut_and_value_labels() {
             );
         }
         if name == "percent" {
+            // Office's automatic 100% axis runs 0% to 100% in steps of 10%.
             assert!(
-                text.contains("25%"),
+                ["30%", "90%", "100%"]
+                    .iter()
+                    .all(|label| text.contains(label))
+                    && !text.contains("25%"),
                 "percent axis labels missing: {text:?}"
             );
         }
@@ -1637,7 +1704,10 @@ fn pptx_chart_completions_render_stacks_area_doughnut_and_value_labels() {
             "area" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_some()))),
             "line" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_none() && paint.stroke.is_some()))),
             "doughnut" => assert!(laid.pages[0].items.iter().any(|positioned| matches!(&positioned.item, Item::Path { commands, paint } if paint.fill_rule == office_core::layout::FillRule::EvenOdd && commands.iter().filter(|command| matches!(command, office_core::layout::PathCommand::MoveTo { .. })).count() == 1 && commands.iter().filter(|command| matches!(command, office_core::layout::PathCommand::Close)).count() == 1))),
-            "horizontal" | "scatter-labels" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 2),
+            "horizontal" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 2),
+            // Office's automatic marker for the first scatter series is a
+            // filled diamond (DK-19).
+            "scatter-labels" => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(&positioned.item, Item::Path { paint, .. } if paint.fill.is_some())).count() >= 2),
             _ => assert!(laid.pages[0].items.iter().filter(|positioned| matches!(positioned.item, Item::Rect { fill: Some(_), .. })).count() >= 4),
         }
         assert!(
@@ -2443,6 +2513,68 @@ fn authored_fill_parse_failures_never_collapse_to_no_fill() {
 }
 
 #[test]
+fn gradients_with_too_many_stops_are_refused() {
+    // Every stop is copied into each shape the gradient fills and becomes
+    // PDF functions there, so a gradient may have at most
+    // MAX_GRADIENT_STOPS stops (PowerPoint's editor allows 10). Past that,
+    // profile() and convert() refuse alike with gradient_fill, whether the
+    // shape sets the gradient or takes it from a theme fill style.
+    let gradient = |count: usize, color: &str| {
+        let stops: String = (0..count)
+            .map(|index| {
+                format!(
+                    r#"<a:gs pos="{}">{color}</a:gs>"#,
+                    index * 100_000 / (count - 1)
+                )
+            })
+            .collect();
+        format!(r#"<a:gradFill><a:gsLst>{stops}</a:gsLst><a:lin ang="0"/></a:gradFill>"#)
+    };
+    let own = |count: usize| {
+        minimal_pptx(&format!(
+            r#"<p:sp><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm>{}<a:prstGeom prst="rect"/></p:spPr></p:sp>"#,
+            gradient(count, r#"<a:srgbClr val="4472C4"/>"#)
+        ))
+    };
+    let themed = |count: usize| {
+        replace_package_part(
+            &office_core::testkit::one_shape_pptx(
+                r#"<p:sp><p:nvSpPr><p:cNvPr id="2" name="Shape 2"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="914400" y="914400"/><a:ext cx="1828800" cy="914400"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr><p:style><a:lnRef idx="0"><a:schemeClr val="accent1"/></a:lnRef><a:fillRef idx="2"><a:schemeClr val="accent1"/></a:fillRef><a:effectRef idx="0"><a:schemeClr val="accent1"/></a:effectRef><a:fontRef idx="minor"><a:schemeClr val="lt1"/></a:fontRef></p:style></p:sp>"#,
+            ),
+            "ppt/theme/theme1.xml",
+            r#"<a:solidFill><a:schemeClr val="phClr"><a:tint val="50000"/></a:schemeClr></a:solidFill>"#,
+            &gradient(count, r#"<a:schemeClr val="phClr"/>"#),
+        )
+    };
+    for (label, deck) in [
+        ("own gradient", &own as &dyn Fn(usize) -> Vec<u8>),
+        ("theme gradient", &themed),
+    ] {
+        let at_cap = deck(MAX_GRADIENT_STOPS);
+        let prof = profile(&at_cap, OfficeFormat::Pptx).expect("profile");
+        assert!(prof.supported, "{label}: {:?}", prof.reasons);
+        convert(&at_cap, OfficeFormat::Pptx, &opts()).unwrap_or_else(|error| {
+            panic!("{label}: {MAX_GRADIENT_STOPS} stops refused: {error:?}")
+        });
+
+        let over = deck(MAX_GRADIENT_STOPS + 1);
+        assert_pptx_reason(&over, "gradient_fill");
+        let prof = profile(&over, OfficeFormat::Pptx).expect("profile");
+        let reason = prof.reasons.first().expect("a reason");
+        let office_core::OfficeError::Unsupported { detail, .. } =
+            convert(&over, OfficeFormat::Pptx, &opts()).unwrap_err()
+        else {
+            panic!("{label}: convert did not refuse typed");
+        };
+        assert_eq!(detail, reason.detail, "{label}: profile and convert agree");
+        assert!(
+            detail.contains(&MAX_GRADIENT_STOPS.to_string()),
+            "{label}: the refusal names the limit: {detail}"
+        );
+    }
+}
+
+#[test]
 fn invalid_picture_fill_tile_and_stretch_are_typed() {
     let png = std::fs::read("../tests/fixtures/samples/png/file1.png").unwrap();
     let rels = r#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="image1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/image1.png"/></Relationships>"#;
@@ -2600,4 +2732,183 @@ fn pptx_internal_slide_hyperlink_becomes_goto_page() {
         }
     )));
     assert!(convert(&bytes, OfficeFormat::Pptx, &opts()).is_ok());
+}
+
+// --- DK-22: GIF and TIFF pictures ---------------------------------------------
+
+const PICTURES: &str = "../tests/fixtures/office-probes/images/pictures";
+
+fn office_probe(path: &str) -> Vec<u8> {
+    std::fs::read(format!("../tests/fixtures/office-probes/{path}"))
+        .unwrap_or_else(|error| panic!("read {path}: {error}"))
+}
+
+/// A picture fixture with the extension and content type it is stored under.
+fn picture_file(name: &str) -> (Vec<u8>, &'static str, &'static str) {
+    let bytes = std::fs::read(format!("{PICTURES}/{name}"))
+        .unwrap_or_else(|error| panic!("read {name}: {error}"));
+    if name.ends_with(".gif") {
+        (bytes, "gif", "image/gif")
+    } else {
+        (bytes, "tiff", "image/tiff")
+    }
+}
+
+fn slide_pictures(
+    bytes: &[u8],
+) -> (
+    Vec<office_core::testkit::PlacedPicture>,
+    Vec<office_core::layout::EncodedImage>,
+) {
+    let doc = PptxDoc::open(bytes, &opts()).expect("open picture deck");
+    let (laid, _) = render_pptx(&doc).expect("render picture deck");
+    (
+        office_core::testkit::placed_pictures(&laid.pages[0].items),
+        laid.images,
+    )
+}
+
+fn image_samples(image: &office_core::layout::EncodedImage) -> (u32, u32, bool, &[u8]) {
+    match image {
+        office_core::layout::EncodedImage::Rgb8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, false, data.as_slice()),
+        office_core::layout::EncodedImage::Rgba8 {
+            width,
+            height,
+            data,
+        } => (*width, *height, true, data.as_slice()),
+        office_core::layout::EncodedImage::Jpeg { .. } => panic!("a decoded picture is not a JPEG"),
+    }
+}
+
+/// Asserts the deck converts with `profile()` agreeing and draws its pictures
+/// exactly where `control` (the same deck with a PNG) draws them.
+fn assert_slide_placed_like(
+    bytes: &[u8],
+    control: &[u8],
+    case: &str,
+) -> (
+    Vec<office_core::testkit::PlacedPicture>,
+    Vec<office_core::layout::EncodedImage>,
+) {
+    let predicted = profile(bytes, OfficeFormat::Pptx).expect("profile");
+    assert!(predicted.supported, "{case}: {:?}", predicted.reasons);
+    convert(bytes, OfficeFormat::Pptx, &opts()).unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    let (placed, images) = slide_pictures(bytes);
+    let (expected, _) = slide_pictures(control);
+    assert_eq!(placed.len(), 1, "{case}: {placed:?}");
+    assert_eq!(placed, expected, "{case}");
+    (placed, images)
+}
+
+#[test]
+fn gif_and_tiff_convert_as_powerpoint_pictures_fills_and_backgrounds() {
+    for placement in ["pic", "fill", "bg"] {
+        let control = office_probe(&format!("controls/ctl-pptx-{placement}-png.pptx"));
+        let (control_placed, control_images) = slide_pictures(&control);
+        let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+        for name in [
+            "gif.gif",
+            "gif-transparent.gif",
+            "gif-animated.gif",
+            "tif-lzw.tiff",
+            "tif-multipage.tiff",
+            "tiff-jpeg-ycbcr.tiff",
+            "tiff-g4-bilevel.tiff",
+            "tiff-lzw-rgba.tiff",
+        ] {
+            let (bytes, extension, content_type) = picture_file(name);
+            let deck =
+                office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+            let case = format!("{placement} {name}");
+            let (placed, images) = assert_slide_placed_like(&deck, &control, &case);
+            let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+            let expected_size = if name.starts_with("tiff-") {
+                (64, 40)
+            } else {
+                (240, 160)
+            };
+            assert_eq!((width, height), expected_size, "{case}");
+            assert_eq!(
+                alpha,
+                name.contains("transparent") || name.contains("rgba"),
+                "{case}"
+            );
+            if name.starts_with("tif-") {
+                // Lossless TIFFs of the PNG's scene decode to the PNG's pixels.
+                assert_eq!(samples, control_samples, "{case}");
+            }
+        }
+    }
+    for probe in [
+        "images/img-pptx-pic-gif.pptx",
+        "images/img-pptx-pic-tif-lzw.pptx",
+    ] {
+        assert_slide_placed_like(
+            &office_probe(probe),
+            &office_probe("controls/ctl-pptx-pic-png.pptx"),
+            probe,
+        );
+    }
+}
+
+#[test]
+fn cropped_gif_and_tiff_pictures_are_cut_like_png() {
+    let blip = r#"<a:blip r:embed="rId2"/>"#;
+    let crop = r#"<a:blip r:embed="rId2"/><a:srcRect l="25000" t="10000" r="25000" b="10000"/>"#;
+    let control = office_core::testkit::replace_in_part(
+        &office_probe("controls/ctl-pptx-pic-png.pptx"),
+        "ppt/slides/slide1.xml",
+        blip,
+        crop,
+    );
+    let (control_placed, control_images) = slide_pictures(&control);
+    let control_samples = image_samples(&control_images[control_placed[0].image.0]).3;
+    for name in ["gif.gif", "gif-transparent.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        let (placed, images) = assert_slide_placed_like(&deck, &control, name);
+        let (width, height, alpha, samples) = image_samples(&images[placed[0].image.0]);
+        assert_eq!((width, height, alpha), (120, 128, true), "{name}");
+        if name == "tif-lzw.tiff" {
+            assert_eq!(samples, control_samples, "{name}");
+        }
+    }
+}
+
+#[test]
+fn pptx_gif_and_tiff_ole_previews_render() {
+    for name in ["gif.gif", "tif-lzw.tiff"] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = ole_preview_pptx(extension, content_type, &bytes);
+        let prof = profile(&deck, OfficeFormat::Pptx).unwrap();
+        assert!(prof.supported, "{name}: {:?}", prof.reasons);
+        let (placed, _) = slide_pictures(&deck);
+        assert_eq!(placed.len(), 1, "{name}: {placed:?}");
+        assert!(
+            convert(&deck, OfficeFormat::Pptx, &opts()).is_ok(),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn pptx_gif_and_tiff_outside_the_list_fail_typed() {
+    let control = office_probe("controls/ctl-pptx-pic-png.pptx");
+    for (name, reason) in [
+        ("tiff-tiled.tiff", "unsupported_image_encoding"),
+        ("tiff-group3.tiff", "unsupported_image_encoding"),
+        ("tiff-over-limit.tiff", "image_dimensions_exceed_limit"),
+        ("gif-truncated.gif", "image_decode_failure"),
+    ] {
+        let (bytes, extension, content_type) = picture_file(name);
+        let deck = office_core::testkit::with_picture(&control, &bytes, extension, content_type);
+        assert_pptx_image_reason(&deck, reason);
+    }
+    let (gif, ..) = picture_file("gif.gif");
+    let disguised = office_core::testkit::with_picture(&control, &gif, "tiff", "image/tiff");
+    assert_pptx_image_reason(&disguised, "unsupported_image_encoding");
 }

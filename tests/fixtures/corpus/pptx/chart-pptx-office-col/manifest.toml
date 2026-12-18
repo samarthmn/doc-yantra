@@ -1,0 +1,15 @@
+title = "PowerPoint clustered column chart (PowerPoint re-save)"
+tier = "extended"
+ssim_threshold = 0.90
+expected_fonts = ["Calibri"]
+max_page_count_delta = 0
+word_version = "Microsoft PowerPoint for the web (Microsoft 365)"
+ground_truth_exported_at = "2026-12-12"
+provenance = "web-export-unattested"
+input_sha256 = "e3b821e203d477c1260f8daa4b79824a299b9114d1bd59b68e15aee995fa0b7e"
+golden_sha256 = "d8a3aa986aee79a004aaa278095643d97306d3f28552557c49b25482df63779d"
+baseline_ssim = 0.8820
+baseline_engine = "0.0.28"
+origin = "squad-made by tests/failure-list/make-probe-files.py (tests/fixtures/office-probes/charts/chart-pptx-office-col.pptx, sha256 291e190c71b536159a41c01702ed26a248d3fd730880c85d5264afdec3b64012), re-saved and exported by the owner in Microsoft PowerPoint for the web (DK-31)"
+licence = "AGPL-3.0-or-later"
+notes = "Office-for-the-web export: the PDF carries no producer metadata (web export, unattested); hashes pin the exact bytes. Opened unedited in PowerPoint for the web; the source is PowerPoint's Download a copy, so PowerPoint re-saved it, and the reference is its Download as PDF (one page). Files made by the owner on 13 December 2026 in Brave 159.1.101.63 on Linux; the PDF's CreationDate records 2026-12-12 in UTC-08:00, the export service's clock. Tracked; baseline from the DK-25 run at engine 0.0.28. The owner said, with the exports, that these files may be public (DK-31)."

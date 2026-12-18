@@ -10,9 +10,10 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
 use crate::fonts::StandardFont;
+use crate::redact_document::{self, DocumentData};
 use crate::redact_types::{
-    BoxPts, PageRotation, RedactArea, RedactOutput, RedactionObjectKind, RedactionWarning,
-    RedactionWarningCode, derotate_box, exceeds_requested, resolve_rect,
+    BoxPts, MAX_REDACTION_WARNINGS, PageRotation, RedactArea, RedactOutput, RedactionObjectKind,
+    RedactionWarning, RedactionWarningCode, derotate_box, exceeds_requested, resolve_rect,
 };
 
 const BBOX_MARGIN_PT: f64 = 1.0;
@@ -26,6 +27,10 @@ const MAX_REDACTION_AREAS: usize = 10_000;
 const MAX_REMOVED_OBJECTS_PER_PAGE: usize = 10_000;
 const MAX_REMOVED_OBJECTS_TOTAL: usize = 20_000;
 const MAX_DEFLATE_BLOCKS: usize = 100_000;
+/// Most redacted texts one text object records for the hidden-copy re-check.
+const MAX_REDACTED_TEXTS_PER_OBJECT: usize = 10_000;
+/// Most code-to-text entries read from one font for the hidden-copy re-check.
+const MAX_GLYPH_TEXT_ENTRIES: usize = 70_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Matrix {
@@ -200,6 +205,10 @@ struct TextObject {
     show_count: usize,
     marked_depth_at_start: usize,
     unsafe_marked_content: bool,
+    /// The run of removed glyphs being spelled out for the hidden-copy re-check.
+    run: Option<RedactedRun>,
+    /// Finished runs of removed text, four or more characters each.
+    redacted_text: Vec<String>,
 }
 
 impl TextObject {
@@ -215,7 +224,91 @@ impl TextObject {
             show_count: 0,
             marked_depth_at_start: marked_stack.len(),
             unsafe_marked_content: marked_stack.iter().copied().any(|value| value),
+            run: None,
+            redacted_text: Vec::new(),
         }
+    }
+
+    /// Adds one glyph to the redacted text. A kept glyph, or a removed glyph
+    /// whose text is unknown, ends the current run. A new line, a jump back or
+    /// a gap wider than one em starts a new run, so text in separate columns
+    /// is searched separately; a word-sized gap adds a space.
+    fn extend_run(&mut self, glyph: &GlyphPlacement, text: Option<&str>) {
+        let Some(text) = text
+            .filter(|text| !text.is_empty() && !text.chars().any(|c| c == '\0' || c == '\u{FFFD}'))
+        else {
+            self.finish_run();
+            return;
+        };
+        if let Some(run) = self.run.as_mut() {
+            let dx = glyph.origin.0 - run.end.0;
+            let dy = glyph.origin.1 - run.end.1;
+            let along = dx * run.direction.0 + dy * run.direction.1;
+            let across = (dx * run.direction.1 - dy * run.direction.0).abs();
+            let em = run.em.max(glyph.em).max(f64::EPSILON);
+            if across <= 0.5 * em && along >= -0.5 * em && along <= em {
+                if along > 0.15 * em
+                    && !run.text.ends_with(char::is_whitespace)
+                    && !text.starts_with(char::is_whitespace)
+                {
+                    run.text.push(' ');
+                }
+                run.text.push_str(text);
+                run.end = glyph.end;
+                run.em = glyph.em;
+                if let Some(direction) = glyph.direction() {
+                    run.direction = direction;
+                }
+                return;
+            }
+            self.finish_run();
+        }
+        self.run = Some(RedactedRun {
+            text: text.to_string(),
+            end: glyph.end,
+            em: glyph.em,
+            direction: glyph.direction().unwrap_or((1.0, 0.0)),
+        });
+    }
+
+    fn finish_run(&mut self) {
+        let Some(run) = self.run.take() else {
+            return;
+        };
+        let text = run.text.trim();
+        if text.chars().filter(|c| !c.is_whitespace()).count() >= 4
+            && self.redacted_text.len() < MAX_REDACTED_TEXTS_PER_OBJECT
+        {
+            self.redacted_text.push(text.to_string());
+        }
+    }
+}
+
+/// A run of removed glyphs spelled out as text, in device space.
+#[derive(Debug, Clone)]
+struct RedactedRun {
+    text: String,
+    end: (f64, f64),
+    em: f64,
+    direction: (f64, f64),
+}
+
+/// Where one shown glyph sits, recorded while a redacted run may be open.
+#[derive(Debug, Clone, Copy)]
+struct GlyphPlacement {
+    key: CodeKey,
+    origin: (f64, f64),
+    end: (f64, f64),
+    em: f64,
+    removed: bool,
+}
+
+impl GlyphPlacement {
+    fn direction(&self) -> Option<(f64, f64)> {
+        let dx = self.end.0 - self.origin.0;
+        let dy = self.end.1 - self.origin.1;
+        let length = dx.hypot(dy);
+        (length > 1e-9 && length.is_finite()).then(|| (dx / length, dy / length))
     }
 }
 
@@ -223,6 +316,8 @@ impl TextObject {
 struct AnnotationRemoval {
     removed: Vec<(BoxPts, RedactionObjectKind)>,
     object_ids: BTreeSet<ObjectId>,
+    /// `/Contents` of removed annotations and values of removed fields.
+    text: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -525,7 +620,11 @@ struct FontResolver<'a> {
     resources: Option<&'a Dictionary>,
     page_index: u32,
     cache: BTreeMap<Vec<u8>, FontMetrics>,
+    /// Best-effort code-to-text maps, built the first time a font loses a glyph.
+    text_maps: BTreeMap<Vec<u8>, BTreeMap<CodeKey, String>>,
 }
+
+static NO_GLYPH_TEXT: BTreeMap<CodeKey, String> = BTreeMap::new();
 
 impl<'a> FontResolver<'a> {
     fn new(document: &'a Document, resources: Option<&'a Dictionary>, page_index: u32) -> Self {
@@ -534,7 +633,31 @@ impl<'a> FontResolver<'a> {
             resources,
             page_index,
             cache: BTreeMap::new(),
+            text_maps: BTreeMap::new(),
         }
+    }
+
+    /// The text each character code of font `name` stands for, as far as the
+    /// font says. Used only to spell out redacted text for the hidden-copy
+    /// re-check, so it never fails: unknown codes are simply absent.
+    fn glyph_text(&mut self, name: &[u8]) -> &BTreeMap<CodeKey, String> {
+        if !self.text_maps.contains_key(name) {
+            let map = match (
+                resource_entry(
+                    self.document,
+                    self.resources,
+                    b"Font",
+                    name,
+                    self.page_index,
+                ),
+                self.cache.get(name),
+            ) {
+                (Ok(object), Some(metrics)) => glyph_text_map(self.document, object, metrics),
+                _ => BTreeMap::new(),
+            };
+            self.text_maps.insert(name.to_vec(), map);
+        }
+        self.text_maps.get(name).unwrap_or(&NO_GLYPH_TEXT)
     }
 
     fn get(&mut self, name: &[u8]) -> Result<&FontMetrics> {
@@ -581,6 +704,8 @@ struct ContentResult {
     removed_shading_ids: BTreeSet<ObjectId>,
     rewritten_forms: BTreeMap<Vec<u8>, FormRewrite>,
     rewritten_form_ids: BTreeSet<ObjectId>,
+    /// Removed text, spelled out for the hidden-copy re-check.
+    redacted_text: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -589,6 +714,8 @@ struct XObjectRemoval {
     name: Vec<u8>,
     object_ids: BTreeSet<ObjectId>,
     kind: RedactionObjectKind,
+    /// Text of a Form XObject removed whole, for the hidden-copy re-check.
+    text: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -635,9 +762,25 @@ struct PageAnalysisContext<'a> {
 ///
 /// Intersecting text, raster, vector, shading, Form XObject, and annotation
 /// content is removed in full. Requested and over-removed bounds receive opaque
-/// black coverage. Saved bytes are reloaded and re-analyzed before this function
-/// returns.
+/// black coverage. Hidden document data that can carry a copy of the redacted
+/// text is removed from the whole file: the Info dictionary, XMP metadata,
+/// embedded and associated files, file-attachment annotations, bookmarks,
+/// named destinations, page labels, page thumbnails and `/PieceInfo`; each
+/// kind present adds one `document` warning on page 0. Portfolios are refused.
+/// Saved bytes are reloaded and re-analyzed before this function returns: no
+/// such data may remain, and no redacted text of four or more characters may
+/// appear in any string or stream outside the page content.
 pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
+    redact_pure_inner(pdf, areas, None)
+}
+
+/// [`redact_pure`] with the removal of one kind of document data skipped.
+/// Only the test hook passes `Some`; the output re-check must then refuse.
+pub(crate) fn redact_pure_inner(
+    pdf: &[u8],
+    areas: &[RedactArea],
+    skip: Option<DocumentData>,
+) -> Result<RedactOutput> {
     if areas.is_empty() {
         return Err(PdfCoreError::InvalidInput(
             "redaction request contains no areas".to_string(),
@@ -656,10 +799,13 @@ pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
     if page_count == 0 {
         return Err(PdfCoreError::InvalidInput("PDF has zero pages".to_string()));
     }
+    redact_document::refuse_portfolio(&document)?;
 
     let plans = build_page_plans(&document, areas)?;
+    let removed_document_data = redact_document::remove_document_data(&mut document, skip)?;
 
     let mut warnings = Vec::new();
+    let mut redacted_text = Vec::new();
     let mut removed_total = 0usize;
     let mut removed_xobject_ids = BTreeSet::new();
     let mut removed_shading_ids = BTreeSet::new();
@@ -669,7 +815,9 @@ pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
     for plan in &plans {
         let annotation_removal = remove_annotations(&mut document, plan)?;
         removed_annotation_ids.extend(annotation_removal.object_ids);
+        redacted_text.extend(annotation_removal.text);
         let result = analyze_page_content(&document, plan, AnalyzeMode::Rewrite)?;
+        redacted_text.extend(result.redacted_text);
         removed_xobject_ids.extend(result.removed_xobject_ids.iter().copied());
         removed_shading_ids.extend(result.removed_shading_ids.iter().copied());
         rewritten_form_ids.extend(result.rewritten_form_ids.iter().copied());
@@ -777,12 +925,21 @@ pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
         PdfCoreError::Unsupported(format!("redaction output could not be serialized: {error}"))
     })?;
 
-    verify_output(&output, areas, page_count, &pages_with_removed_content)?;
+    verify_output(
+        &output,
+        areas,
+        page_count,
+        &pages_with_removed_content,
+        &redacted_text,
+    )?;
     if output == pdf {
         return Err(PdfCoreError::Unsupported(
             "redaction produced unchanged output".to_string(),
         ));
     }
+    warnings.extend(redact_document::document_data_warnings(
+        &removed_document_data,
+    ));
     warnings.sort_by(|left, right| {
         (left.page, left.code, left.kind, left.message.as_str()).cmp(&(
             right.page,
@@ -791,6 +948,7 @@ pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
             right.message.as_str(),
         ))
     });
+    cap_warnings(&mut warnings);
     Ok(RedactOutput {
         pdf: output,
         page_count,
@@ -798,11 +956,35 @@ pub fn redact_pure(pdf: &[u8], areas: &[RedactArea]) -> Result<RedactOutput> {
     })
 }
 
+/// Keeps at most [`MAX_REDACTION_WARNINGS`] sorted warnings: every document
+/// warning, then the first `over_redaction` warnings that still fit.
+fn cap_warnings(warnings: &mut Vec<RedactionWarning>) {
+    if warnings.len() <= MAX_REDACTION_WARNINGS {
+        return;
+    }
+    let document = warnings
+        .iter()
+        .filter(|warning| warning.kind == RedactionObjectKind::Document)
+        .count();
+    let mut room = MAX_REDACTION_WARNINGS.saturating_sub(document);
+    warnings.retain(|warning| {
+        if warning.kind == RedactionObjectKind::Document {
+            return true;
+        }
+        if room == 0 {
+            return false;
+        }
+        room -= 1;
+        true
+    });
+}
+
 fn verify_output(
     pdf: &[u8],
     areas: &[RedactArea],
     expected_pages: u32,
     pages_with_removed_content: &BTreeSet<u32>,
+    redacted_text: &[String],
 ) -> Result<()> {
     let document = Document::load_mem(pdf).map_err(|error| {
         PdfCoreError::Unsupported(format!("redaction output could not be reloaded: {error}"))
@@ -817,6 +999,7 @@ fn verify_output(
             "redaction round-trip changed page count from {expected_pages} to {actual_pages}"
         )));
     }
+    redact_document::verify_document_data_removed(&document)?;
     if !pages_with_removed_content.is_empty() && structure_tree_has_replacement_text(&document)? {
         return Err(PdfCoreError::Unsupported(
             "redaction output retains replacement text after page-content removal".to_string(),
@@ -834,7 +1017,7 @@ fn verify_output(
             )));
         }
     }
-    Ok(())
+    redact_document::verify_no_hidden_copies(&document, redacted_text)
 }
 
 fn build_page_plans(document: &Document, areas: &[RedactArea]) -> Result<Vec<PagePlan>> {
@@ -2077,6 +2260,7 @@ fn analyze_operations(
     let mut removed_shading_ids = BTreeSet::new();
     let mut rewritten_forms = BTreeMap::new();
     let mut rewritten_form_ids = BTreeSet::new();
+    let mut redacted_text = Vec::new();
     let mut path = PathGeometry::default();
     let mut suppressed_output_indices = BTreeSet::new();
     let do_counts = operations
@@ -2106,6 +2290,8 @@ fn analyze_operations(
                 let mut completed = text_object
                     .take()
                     .ok_or_else(|| unsupported(plan.page_index, "text object state disappeared"))?;
+                completed.finish_run();
+                redacted_text.append(&mut completed.redacted_text);
                 if !completed.removed_glyphs.is_empty() {
                     prune_unobservable_shows(&mut completed.operations);
                     if completed.unsafe_marked_content {
@@ -2215,8 +2401,10 @@ fn analyze_operations(
                         removed.push((removal.bounds, removal.kind));
                         removed_xobjects.insert(removal.name);
                         removed_xobject_ids.extend(removal.object_ids);
+                        redacted_text.extend(removal.text);
                     }
                     XObjectAction::Rewrite(rewrite, nested) => {
+                        redacted_text.extend(nested.redacted_text);
                         removed.extend(nested.removed);
                         removed_xobjects.extend(nested.removed_xobjects);
                         removed_xobject_ids.extend(nested.removed_xobject_ids);
@@ -2482,6 +2670,7 @@ fn analyze_operations(
         removed_shading_ids,
         rewritten_forms,
         rewritten_form_ids,
+        redacted_text,
     })
 }
 
@@ -2776,6 +2965,10 @@ fn show_text(
     let mut boundaries = Vec::new();
     let mut removed = Vec::new();
     let mut displacement_milli = Vec::new();
+    // Placements are kept only while they can matter to a redacted run: for
+    // removed glyphs, and for the first kept glyph that ends a run.
+    let run_open = text.run.is_some();
+    let mut placements: Vec<GlyphPlacement> = Vec::new();
     metrics.for_each_code(bytes, page_index, |code| {
         let word_spacing = if code.is_space {
             graphics.text.word_spacing
@@ -2860,12 +3053,44 @@ fn show_text(
                 text.used_text_clip = true;
             }
         }
+        let records_placement = remove
+            || placements
+                .last()
+                .map_or(run_open, |placement| placement.removed);
+        if records_placement {
+            let origin = transform.point(0.0, 0.0);
+            let size = graphics.text.size.abs();
+            let along = transform.point(size, 0.0);
+            let up = transform.point(0.0, size);
+            placements.push(GlyphPlacement {
+                key: CodeKey {
+                    len: (code.end - code.start) as u8,
+                    value: code_value(&bytes[code.start..code.end]),
+                },
+                origin,
+                end: transform.point(step_x, step_y),
+                em: (along.0 - origin.0)
+                    .hypot(along.1 - origin.1)
+                    .max((up.0 - origin.0).hypot(up.1 - origin.1)),
+                removed: remove,
+            });
+        }
         boundaries.push((code.start, code.end));
         removed.push(remove);
         displacement_milli.push(step_milli);
         text.matrix = text.matrix.concat(Matrix::translation(step_x, step_y));
         Ok(())
     })?;
+    if !placements.is_empty() {
+        let glyph_text = fonts.glyph_text(font_name);
+        for placement in &placements {
+            let known = placement
+                .removed
+                .then(|| glyph_text.get(&placement.key).map(String::as_str))
+                .flatten();
+            text.extend_run(placement, known);
+        }
+    }
     if removed.iter().any(|value| *value) {
         rewrite_glyph_bytes_as_tj(
             bytes,
@@ -3172,6 +3397,7 @@ fn analyze_xobject(
                 name: name.to_vec(),
                 object_ids,
                 kind: RedactionObjectKind::ImageXObject,
+                text: Vec::new(),
             }))
         }
         b"Form" => {
@@ -3302,19 +3528,6 @@ fn analyze_xobject(
                     String::from_utf8_lossy(name)
                 ),
             )?;
-            if !content
-                .operations
-                .iter()
-                .any(|operation| matches!(operation.operator.as_str(), "W" | "W*"))
-            {
-                return Ok(XObjectAction::Remove(XObjectRemoval {
-                    bounds,
-                    name: name.to_vec(),
-                    object_ids: BTreeSet::from([form_id]),
-                    kind: RedactionObjectKind::FormXObject,
-                }));
-            }
-            form_stack.push(form_id);
             let mut form_graphics = invoking_graphics.clone();
             form_graphics.ctm = invoking_graphics.ctm.concat(matrix);
             // A Form XObject establishes its /BBox as an additional clip while
@@ -3322,6 +3535,33 @@ fn analyze_xobject(
             form_graphics
                 .clip
                 .intersect(Some(form_bounds), ClipRule::NonZero);
+            if !content
+                .operations
+                .iter()
+                .any(|operation| matches!(operation.operator.as_str(), "W" | "W*"))
+            {
+                let text = if mode == AnalyzeMode::Rewrite {
+                    removed_form_text(
+                        document,
+                        &effective_resources,
+                        content.operations,
+                        plan,
+                        form_graphics,
+                        form_stack,
+                        form_id,
+                    )
+                } else {
+                    Vec::new()
+                };
+                return Ok(XObjectAction::Remove(XObjectRemoval {
+                    bounds,
+                    name: name.to_vec(),
+                    object_ids: BTreeSet::from([form_id]),
+                    kind: RedactionObjectKind::FormXObject,
+                    text,
+                }));
+            }
+            form_stack.push(form_id);
             let nested = analyze_operations(
                 document,
                 Some(&effective_resources),
@@ -3378,6 +3618,38 @@ fn analyze_xobject(
             ),
         )),
     }
+}
+
+/// Best-effort text of a Form XObject removed whole, for the hidden-copy
+/// re-check: the form is analysed as if a redaction area covered the page.
+/// A form that cannot be analysed contributes no text.
+fn removed_form_text(
+    document: &Document,
+    resources: &Dictionary,
+    operations: Vec<Operation>,
+    plan: &PagePlan,
+    graphics: GraphicsState,
+    form_stack: &mut Vec<ObjectId>,
+    form_id: ObjectId,
+) -> Vec<String> {
+    let covering = PagePlan {
+        boxes: vec![plan.page_bounds],
+        ..plan.clone()
+    };
+    form_stack.push(form_id);
+    let result = analyze_operations(
+        document,
+        Some(resources),
+        operations,
+        &covering,
+        AnalyzeMode::Rewrite,
+        graphics,
+        form_stack,
+    );
+    form_stack.pop();
+    result
+        .map(|result| result.redacted_text)
+        .unwrap_or_default()
 }
 
 fn apply_ext_gstate(
@@ -3878,6 +4150,544 @@ fn is_known_base_encoding(name: &[u8]) -> bool {
         name,
         b"StandardEncoding" | b"WinAnsiEncoding" | b"MacRomanEncoding"
     )
+}
+
+// ---------------------------------------------------------------------------
+// Glyph text for the hidden-copy re-check
+// ---------------------------------------------------------------------------
+//
+// Redaction removes glyphs by geometry; to search the rest of the file for a
+// copy of what it removed, it also needs the text those glyphs stand for. That
+// text comes from the font: an embedded or predefined CMap's Unicode mapping, a
+// `/ToUnicode` CMap, or the simple-font encoding and glyph names. All of it is
+// best effort and never refuses a file: a code with no known text just ends
+// the redacted run it would have joined.
+
+/// Windows-1252 code points 0x80..=0x9F with their glyph names.
+const CP1252_HIGH: [Option<(char, &str)>; 32] = [
+    Some(('\u{20AC}', "Euro")),
+    None,
+    Some(('\u{201A}', "quotesinglbase")),
+    Some(('\u{0192}', "florin")),
+    Some(('\u{201E}', "quotedblbase")),
+    Some(('\u{2026}', "ellipsis")),
+    Some(('\u{2020}', "dagger")),
+    Some(('\u{2021}', "daggerdbl")),
+    Some(('\u{02C6}', "circumflex")),
+    Some(('\u{2030}', "perthousand")),
+    Some(('\u{0160}', "Scaron")),
+    Some(('\u{2039}', "guilsinglleft")),
+    Some(('\u{0152}', "OE")),
+    None,
+    Some(('\u{017D}', "Zcaron")),
+    None,
+    None,
+    Some(('\u{2018}', "quoteleft")),
+    Some(('\u{2019}', "quoteright")),
+    Some(('\u{201C}', "quotedblleft")),
+    Some(('\u{201D}', "quotedblright")),
+    Some(('\u{2022}', "bullet")),
+    Some(('\u{2013}', "endash")),
+    Some(('\u{2014}', "emdash")),
+    Some(('\u{02DC}', "tilde")),
+    Some(('\u{2122}', "trademark")),
+    Some(('\u{0161}', "scaron")),
+    Some(('\u{203A}', "guilsinglright")),
+    Some(('\u{0153}', "oe")),
+    None,
+    Some(('\u{017E}', "zcaron")),
+    Some(('\u{0178}', "Ydieresis")),
+];
+
+/// Glyph names of U+00A0..=U+00FF.
+const LATIN1_GLYPH_NAMES: [&str; 96] = [
+    "nbspace",
+    "exclamdown",
+    "cent",
+    "sterling",
+    "currency",
+    "yen",
+    "brokenbar",
+    "section",
+    "dieresis",
+    "copyright",
+    "ordfeminine",
+    "guillemotleft",
+    "logicalnot",
+    "sfthyphen",
+    "registered",
+    "macron",
+    "degree",
+    "plusminus",
+    "twosuperior",
+    "threesuperior",
+    "acute",
+    "mu",
+    "paragraph",
+    "periodcentered",
+    "cedilla",
+    "onesuperior",
+    "ordmasculine",
+    "guillemotright",
+    "onequarter",
+    "onehalf",
+    "threequarters",
+    "questiondown",
+    "Agrave",
+    "Aacute",
+    "Acircumflex",
+    "Atilde",
+    "Adieresis",
+    "Aring",
+    "AE",
+    "Ccedilla",
+    "Egrave",
+    "Eacute",
+    "Ecircumflex",
+    "Edieresis",
+    "Igrave",
+    "Iacute",
+    "Icircumflex",
+    "Idieresis",
+    "Eth",
+    "Ntilde",
+    "Ograve",
+    "Oacute",
+    "Ocircumflex",
+    "Otilde",
+    "Odieresis",
+    "multiply",
+    "Oslash",
+    "Ugrave",
+    "Uacute",
+    "Ucircumflex",
+    "Udieresis",
+    "Yacute",
+    "Thorn",
+    "germandbls",
+    "agrave",
+    "aacute",
+    "acircumflex",
+    "atilde",
+    "adieresis",
+    "aring",
+    "ae",
+    "ccedilla",
+    "egrave",
+    "eacute",
+    "ecircumflex",
+    "edieresis",
+    "igrave",
+    "iacute",
+    "icircumflex",
+    "idieresis",
+    "eth",
+    "ntilde",
+    "ograve",
+    "oacute",
+    "ocircumflex",
+    "otilde",
+    "odieresis",
+    "divide",
+    "oslash",
+    "ugrave",
+    "uacute",
+    "ucircumflex",
+    "udieresis",
+    "yacute",
+    "thorn",
+    "ydieresis",
+];
+
+/// The code-to-text map of one font, for spelling out redacted glyphs.
+fn glyph_text_map(
+    document: &Document,
+    font: &Object,
+    metrics: &FontMetrics,
+) -> BTreeMap<CodeKey, String> {
+    if let FontWidths::Cid {
+        encoding: CidCodeMap::Embedded(cmap),
+        ..
+    } = &metrics.widths
+    {
+        return cmap
+            .unicode_map
+            .iter()
+            .filter_map(|(key, units)| Some((*key, String::from_utf16(units).ok()?)))
+            .collect();
+    }
+    let Some(dict) = deref(document, font)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return BTreeMap::new();
+    };
+    let mut map = match metrics.widths {
+        FontWidths::Simple { .. } => simple_font_text(document, dict),
+        FontWidths::Cid { .. } => BTreeMap::new(),
+    };
+    map.extend(lenient_to_unicode(document, dict));
+    map
+}
+
+/// Text of a simple font's one-byte codes from its encoding and glyph names.
+fn simple_font_text(document: &Document, dict: &Dictionary) -> BTreeMap<CodeKey, String> {
+    fn name_value<'a>(document: &'a Document, object: &'a Object) -> Option<&'a [u8]> {
+        deref(document, object).ok()?.as_name().ok()
+    }
+    let name_of = |object| name_value(document, object);
+    let type3 = dict.get(b"Subtype").ok().and_then(name_of) == Some(b"Type3".as_slice());
+    let encoding = dict
+        .get(b"Encoding")
+        .ok()
+        .and_then(|object| deref(document, object).ok());
+    let (mut base, differences) = match encoding {
+        Some(Object::Name(name)) => (Some(name.as_slice()), None),
+        Some(Object::Dictionary(encoding)) => (
+            encoding.get(b"BaseEncoding").ok().and_then(name_of),
+            encoding
+                .get(b"Differences")
+                .ok()
+                .and_then(|object| deref(document, object).ok())
+                .and_then(|object| object.as_array().ok()),
+        ),
+        _ => (None, None),
+    };
+    if base.is_none() && !type3 {
+        // Without an encoding a Latin text font uses StandardEncoding; the
+        // symbol fonts' built-in encodings are not text.
+        let symbolic = dict
+            .get(b"BaseFont")
+            .ok()
+            .and_then(name_of)
+            .is_some_and(|name| {
+                name.windows(6).any(|window| window == b"Symbol")
+                    || name.windows(8).any(|window| window == b"Dingbats")
+            });
+        if !symbolic {
+            base = Some(b"StandardEncoding".as_slice());
+        }
+    }
+    let mut map = BTreeMap::new();
+    if let Some(base) = base {
+        for code in 0..=255u8 {
+            if let Some(character) = base_encoding_char(base, code) {
+                map.insert(
+                    CodeKey {
+                        len: 1,
+                        value: u32::from(code),
+                    },
+                    character.to_string(),
+                );
+            }
+        }
+    }
+    if let Some(differences) = differences {
+        let mut next: Option<u32> = None;
+        for item in differences.iter().take(512) {
+            match deref(document, item) {
+                Ok(Object::Integer(code)) => {
+                    next = u32::try_from(*code).ok().filter(|code| *code <= 255);
+                }
+                Ok(Object::Name(glyph)) => {
+                    let Some(code) = next else {
+                        continue;
+                    };
+                    let key = CodeKey {
+                        len: 1,
+                        value: code,
+                    };
+                    match glyph_name_text(glyph) {
+                        Some(text) => {
+                            map.insert(key, text);
+                        }
+                        None => {
+                            map.remove(&key);
+                        }
+                    }
+                    next = (code < 255).then_some(code + 1);
+                }
+                _ => next = None,
+            }
+        }
+    }
+    map
+}
+
+/// The character a base encoding assigns to `code`, where it is text.
+fn base_encoding_char(encoding: &[u8], code: u8) -> Option<char> {
+    match (encoding, code) {
+        (b"StandardEncoding", 39) => Some('\u{2019}'),
+        (b"StandardEncoding", 96) => Some('\u{2018}'),
+        (b"StandardEncoding" | b"WinAnsiEncoding" | b"MacRomanEncoding", 32..=126) => {
+            Some(char::from(code))
+        }
+        (b"WinAnsiEncoding", 0x80..=0x9F) => {
+            CP1252_HIGH[usize::from(code - 0x80)].map(|(character, _)| character)
+        }
+        (b"WinAnsiEncoding", 0xA0) => Some(' '),
+        (b"WinAnsiEncoding", 0xAD) => Some('-'),
+        (b"WinAnsiEncoding", 0xA1..=0xFF) => Some(char::from(code)),
+        _ => None,
+    }
+}
+
+/// The text a glyph name stands for: the standard Latin names, ligatures,
+/// `uniXXXX` and `uXXXX` forms, with `.suffix` variants and `a_b` ligature
+/// spellings resolved.
+fn glyph_name_text(name: &[u8]) -> Option<String> {
+    let name = std::str::from_utf8(name).ok()?;
+    let base = name.split('.').next().unwrap_or(name);
+    if base.is_empty() {
+        return None;
+    }
+    base.split('_').map(glyph_component_text).collect()
+}
+
+fn glyph_component_text(name: &str) -> Option<String> {
+    if let Some(index) = ASCII_GLYPH_NAMES.iter().position(|glyph| *glyph == name) {
+        return u8::try_from(index + 32)
+            .ok()
+            .map(|code| char::from(code).to_string());
+    }
+    let special = match name {
+        "quoteright" => Some("\u{2019}"),
+        "quoteleft" => Some("\u{2018}"),
+        "fi" | "f_i" => Some("fi"),
+        "fl" | "f_l" => Some("fl"),
+        "ff" => Some("ff"),
+        "ffi" => Some("ffi"),
+        "ffl" => Some("ffl"),
+        "minus" => Some("\u{2212}"),
+        "nonbreakingspace" => Some(" "),
+        "dotlessi" => Some("\u{0131}"),
+        "Lslash" => Some("\u{0141}"),
+        "lslash" => Some("\u{0142}"),
+        "fraction" => Some("\u{2044}"),
+        _ => None,
+    };
+    if let Some(special) = special {
+        return Some(special.to_string());
+    }
+    if let Some(index) = LATIN1_GLYPH_NAMES.iter().position(|glyph| *glyph == name) {
+        return u32::try_from(index)
+            .ok()
+            .and_then(|index| char::from_u32(0xA0 + index))
+            .map(String::from);
+    }
+    if let Some((character, _)) = CP1252_HIGH
+        .iter()
+        .flatten()
+        .find(|(_, glyph)| *glyph == name)
+    {
+        return Some(character.to_string());
+    }
+    let hex_value = |digits: &str| {
+        (digits.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .then(|| u32::from_str_radix(digits, 16).ok())
+            .flatten()
+    };
+    if let Some(digits) = name.strip_prefix("uni")
+        && !digits.is_empty()
+        && digits.len().is_multiple_of(4)
+    {
+        return (0..digits.len())
+            .step_by(4)
+            .map(|start| {
+                hex_value(digits.get(start..start + 4)?)
+                    .filter(|value| !(0xD800..=0xDFFF).contains(value))
+                    .and_then(char::from_u32)
+            })
+            .collect();
+    }
+    if let Some(digits) = name.strip_prefix('u')
+        && (4..=6).contains(&digits.len())
+    {
+        return hex_value(digits).and_then(char::from_u32).map(String::from);
+    }
+    None
+}
+
+/// A font's `/ToUnicode` CMap read leniently: entries that do not parse are
+/// skipped, and a CMap that cannot be read gives an empty map.
+fn lenient_to_unicode(document: &Document, dict: &Dictionary) -> BTreeMap<CodeKey, String> {
+    let mut map = BTreeMap::new();
+    let Some(stream) = dict
+        .get(b"ToUnicode")
+        .ok()
+        .and_then(|object| deref(document, object).ok())
+        .and_then(|object| object.as_stream().ok())
+    else {
+        return map;
+    };
+    let Ok(bytes) = crate::prune::decode_bounded(document, stream, crate::prune::Leftovers::Skip)
+    else {
+        return map;
+    };
+    let Ok(tokens) = tokenize_cmap(&lenient_cmap_bytes(&bytes), 0) else {
+        return map;
+    };
+    let code = |token: &CMapToken| match token {
+        CMapToken::Hex(bytes) if (1..=4).contains(&bytes.len()) => Some(CodeKey {
+            len: bytes.len() as u8,
+            value: code_value(bytes),
+        }),
+        _ => None,
+    };
+    let text = |token: &CMapToken| match token {
+        CMapToken::Hex(bytes) => utf16_text(bytes),
+        _ => None,
+    };
+    let mut index = 0usize;
+    while index < tokens.len() && map.len() < MAX_GLYPH_TEXT_ENTRIES {
+        match token_word(&tokens[index]) {
+            Some(b"beginbfchar") => {
+                index += 1;
+                while index + 1 < tokens.len() && token_word(&tokens[index]) != Some(b"endbfchar") {
+                    if let (Some(code), Some(text)) =
+                        (code(&tokens[index]), text(&tokens[index + 1]))
+                    {
+                        map.entry(code).or_insert(text);
+                    }
+                    index += 2;
+                }
+            }
+            Some(b"beginbfrange") => {
+                index += 1;
+                while index + 2 < tokens.len() && token_word(&tokens[index]) != Some(b"endbfrange")
+                {
+                    let (Some(start), Some(end)) = (code(&tokens[index]), code(&tokens[index + 1]))
+                    else {
+                        index += 1;
+                        continue;
+                    };
+                    index += 2;
+                    let count = if start.len == end.len && end.value >= start.value {
+                        (end.value - start.value).min(MAX_GLYPH_TEXT_ENTRIES as u32) + 1
+                    } else {
+                        0
+                    };
+                    match &tokens[index] {
+                        CMapToken::Hex(first) => {
+                            for offset in 0..count {
+                                if map.len() >= MAX_GLYPH_TEXT_ENTRIES {
+                                    break;
+                                }
+                                if let Some(text) = increment_big_endian(first, offset as usize, 0)
+                                    .ok()
+                                    .and_then(|bytes| utf16_text(&bytes))
+                                {
+                                    map.entry(CodeKey {
+                                        len: start.len,
+                                        value: start.value + offset,
+                                    })
+                                    .or_insert(text);
+                                }
+                            }
+                            index += 1;
+                        }
+                        CMapToken::ArrayStart => {
+                            index += 1;
+                            let mut offset = 0u32;
+                            while index < tokens.len()
+                                && !matches!(tokens[index], CMapToken::ArrayEnd)
+                            {
+                                if offset < count
+                                    && let Some(text) = text(&tokens[index])
+                                {
+                                    map.entry(CodeKey {
+                                        len: start.len,
+                                        value: start.value + offset,
+                                    })
+                                    .or_insert(text);
+                                }
+                                offset = offset.saturating_add(1);
+                                index += 1;
+                            }
+                            index += 1;
+                        }
+                        _ => index += 1,
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    map
+}
+
+/// A copy of CMap bytes that the shared CMap tokenizer reads without
+/// stumbling: dictionary brackets, literal strings and comments, which a
+/// ToUnicode CMap uses only in its header, become spaces; hex strings are kept.
+fn lenient_cmap_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let next = bytes.get(index + 1).copied();
+        match bytes[index] {
+            b'<' if next == Some(b'<') => {
+                out.extend_from_slice(b"  ");
+                index += 2;
+            }
+            b'>' if next == Some(b'>') => {
+                out.extend_from_slice(b"  ");
+                index += 2;
+            }
+            b'<' => {
+                let end = bytes[index..]
+                    .iter()
+                    .position(|byte| *byte == b'>')
+                    .map_or(bytes.len(), |relative| index + relative + 1);
+                out.extend_from_slice(&bytes[index..end]);
+                index = end;
+            }
+            b'(' => {
+                let mut depth = 0usize;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                while index < bytes.len() && !matches!(bytes[index], b'\r' | b'\n') {
+                    index += 1;
+                }
+                out.push(b'\n');
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    out
+}
+
+/// UTF-16BE CMap destination bytes as text, if they are short valid UTF-16.
+fn utf16_text(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || !bytes.len().is_multiple_of(2) || bytes.len() > 128 {
+        return None;
+    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+        .collect();
+    String::from_utf16(&units)
+        .ok()
+        .filter(|text| !text.is_empty())
 }
 
 /// The metrics a Type 3 CharProc declares in its mandatory leading operator.
@@ -5282,6 +6092,7 @@ fn remove_annotations(document: &mut Document, plan: &PagePlan) -> Result<Annota
         return Ok(AnnotationRemoval {
             removed: Vec::new(),
             object_ids: BTreeSet::new(),
+            text: Vec::new(),
         });
     };
 
@@ -5368,7 +6179,20 @@ fn remove_annotations(document: &mut Document, plan: &PagePlan) -> Result<Annota
             })
         })
         .collect::<Result<BTreeSet<_>>>()?;
-    let removed_field_ids = unlink_widget_fields(document, &doomed_widget_ids, plan.page_index)?;
+    let mut text = Vec::new();
+    for index in &doomed {
+        if let Ok(dict) = deref(document, &annotations[*index].entry).and_then(|object| {
+            object
+                .as_dict()
+                .map_err(|_| unsupported(plan.page_index, "annotation is not a dictionary"))
+        }) && let Ok(contents) = dict.get(b"Contents")
+        {
+            collect_text_values(document, contents, &mut text);
+        }
+    }
+    let (removed_field_ids, field_text) =
+        unlink_widget_fields(document, &doomed_widget_ids, plan.page_index)?;
+    text.extend(field_text);
     if doomed.len() > MAX_REMOVED_OBJECTS_PER_PAGE {
         return Err(unsupported(
             plan.page_index,
@@ -5410,7 +6234,24 @@ fn remove_annotations(document: &mut Document, plan: &PagePlan) -> Result<Annota
     Ok(AnnotationRemoval {
         removed,
         object_ids: removed_ids,
+        text,
     })
+}
+
+/// Decoded text strings in `object` (a string, or an array of strings), for
+/// the hidden-copy re-check.
+fn collect_text_values(document: &Document, object: &Object, out: &mut Vec<String>) {
+    match deref(document, object) {
+        Ok(Object::String(bytes, _)) => out.push(crate::meta::decode_pdf_text(bytes)),
+        Ok(Object::Array(items)) => {
+            for item in items.iter().take(1024) {
+                if let Ok(Object::String(bytes, _)) = deref(document, item) {
+                    out.push(crate::meta::decode_pdf_text(bytes));
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 #[derive(Debug, Default)]
@@ -5432,13 +6273,15 @@ enum FieldsLocation {
     Direct,
 }
 
+/// Unlinks the fields whose widgets are all being removed. Returns the removed
+/// field objects and the field values they held, for the hidden-copy re-check.
 fn unlink_widget_fields(
     document: &mut Document,
     doomed_widget_ids: &BTreeSet<ObjectId>,
     page_index: u32,
-) -> Result<BTreeSet<ObjectId>> {
+) -> Result<(BTreeSet<ObjectId>, Vec<String>)> {
     if doomed_widget_ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok((BTreeSet::new(), Vec::new()));
     }
     let acroform_object = document
         .catalog()
@@ -5531,6 +6374,17 @@ fn unlink_widget_fields(
         ));
     }
 
+    let mut values = Vec::new();
+    for object_id in &removed_ids {
+        let Ok(dictionary) = document.get_dictionary(*object_id) else {
+            continue;
+        };
+        for key in [b"V".as_slice(), b"DV"] {
+            if let Ok(value) = dictionary.get(key) {
+                collect_text_values(document, value, &mut values);
+            }
+        }
+    }
     for object_id in &removed_ids {
         let Ok(dictionary) = document.get_dictionary_mut(*object_id) else {
             continue;
@@ -5568,7 +6422,7 @@ fn unlink_widget_fields(
                 .set("AcroForm", Object::Dictionary(acroform));
         }
     }
-    Ok(removed_ids)
+    Ok((removed_ids, values))
 }
 
 fn collect_field_subtree(
@@ -7191,5 +8045,69 @@ mod tests {
         let bounds = transform_box(rotate, [0.0, 0.0, 10.0, 20.0], 0).unwrap();
         assert!(bounds.left <= -21.0 && bounds.right >= 1.0);
         assert!(bounds.bottom <= -1.0 && bounds.top >= 11.0);
+    }
+
+    #[test]
+    fn glyph_names_spell_their_text() {
+        let text = |name: &str| glyph_name_text(name.as_bytes());
+        assert_eq!(text("A").as_deref(), Some("A"));
+        assert_eq!(text("zero").as_deref(), Some("0"));
+        assert_eq!(text("A.sc").as_deref(), Some("A"));
+        assert_eq!(text("f_f_i").as_deref(), Some("ffi"));
+        assert_eq!(text("fi").as_deref(), Some("fi"));
+        assert_eq!(text("udieresis").as_deref(), Some("\u{fc}"));
+        assert_eq!(text("Euro").as_deref(), Some("\u{20ac}"));
+        assert_eq!(text("uni00410042").as_deref(), Some("AB"));
+        assert_eq!(text("u1F600").as_deref(), Some("\u{1f600}"));
+        assert_eq!(text("uniD800"), None);
+        assert_eq!(text("g123"), None);
+        assert_eq!(text(".notdef"), None);
+    }
+
+    #[test]
+    fn base_encodings_give_text_only_where_they_define_it() {
+        assert_eq!(base_encoding_char(b"WinAnsiEncoding", b'A'), Some('A'));
+        assert_eq!(
+            base_encoding_char(b"WinAnsiEncoding", 0x80),
+            Some('\u{20ac}')
+        );
+        assert_eq!(base_encoding_char(b"WinAnsiEncoding", 0x81), None);
+        assert_eq!(base_encoding_char(b"WinAnsiEncoding", 0xFC), Some('\u{fc}'));
+        assert_eq!(
+            base_encoding_char(b"StandardEncoding", 39),
+            Some('\u{2019}')
+        );
+        assert_eq!(base_encoding_char(b"StandardEncoding", 0xFC), None);
+        assert_eq!(base_encoding_char(b"SymbolEncoding", b'A'), None);
+    }
+
+    #[test]
+    fn lenient_to_unicode_reads_cmaps_with_header_dictionaries() {
+        let mut document = Document::with_version("1.7");
+        let cmap = b"/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n\
+            /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS (x)) /Supplement 0 >> def\n\
+            % a comment with ( and <\n\
+            1 begincodespacerange <00> <FF> endcodespacerange\n\
+            2 beginbfchar <41> <0058> <42> <D83DDE00> endbfchar\n\
+            1 beginbfrange <61> <63> <0061> endbfrange\n\
+            1 beginbfrange <70> <71> [<0050> <0051>] endbfrange\n\
+            endcmap CMapName currentdict /CMap defineresource pop end end";
+        let to_unicode = document.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+        let font = dictionary! { "ToUnicode" => to_unicode };
+        let map = lenient_to_unicode(&document, &font);
+        let text = |code: u32| {
+            map.get(&CodeKey {
+                len: 1,
+                value: code,
+            })
+            .map(String::as_str)
+        };
+        assert_eq!(text(0x41), Some("X"));
+        assert_eq!(text(0x42), Some("\u{1f600}"));
+        assert_eq!(text(0x62), Some("b"));
+        assert_eq!(text(0x63), Some("c"));
+        assert_eq!(text(0x71), Some("Q"));
+        assert_eq!(text(0x64), None);
+        assert_eq!(map.len(), 7);
     }
 }

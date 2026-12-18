@@ -373,12 +373,20 @@ fn compress_and_set_metadata_refuse_password_encrypted_pdf() {
     )
     .unwrap();
 
+    // DK-23 decision 10: write operations refuse protected files with
+    // `password_protected` (was `unsupported_feature`).
     let err = meta::compress(&enc).unwrap_err();
-    assert!(matches!(err, PdfCoreError::Unsupported(_)), "got {err:?}");
+    assert!(
+        matches!(err, PdfCoreError::PasswordProtected(_)),
+        "got {err:?}"
+    );
     assert!(err.to_string().contains("encrypted"), "got {err}");
 
     let err = meta::set_metadata(&enc, &full_metadata()).unwrap_err();
-    assert!(matches!(err, PdfCoreError::Unsupported(_)), "got {err:?}");
+    assert!(
+        matches!(err, PdfCoreError::PasswordProtected(_)),
+        "got {err:?}"
+    );
     assert!(err.to_string().contains("encrypted"), "got {err}");
 }
 
@@ -395,10 +403,16 @@ fn compress_and_set_metadata_refuse_owner_locked_pdf() {
     );
 
     let err = meta::compress(&enc).unwrap_err();
-    assert!(matches!(err, PdfCoreError::Unsupported(_)), "got {err:?}");
+    assert!(
+        matches!(err, PdfCoreError::PasswordProtected(_)),
+        "got {err:?}"
+    );
 
     let err = meta::set_metadata(&enc, &full_metadata()).unwrap_err();
-    assert!(matches!(err, PdfCoreError::Unsupported(_)), "got {err:?}");
+    assert!(
+        matches!(err, PdfCoreError::PasswordProtected(_)),
+        "got {err:?}"
+    );
 
     // Double-encrypting an owner-locked file is refused too.
     assert!(meta::encrypt(&enc, "u2", "o2").is_err());
@@ -436,8 +450,13 @@ fn read_ops_on_encrypted_pdf_error_cleanly() {
     let err = meta::page_sizes(&password_protected).unwrap_err();
     assert!(matches!(err, PdfCoreError::InvalidInput(_)), "got {err:?}");
 
+    // DK-23: metadata reads refuse files that need a password to open with
+    // `password_protected`.
     let err = meta::get_metadata(&password_protected).unwrap_err();
-    assert!(matches!(err, PdfCoreError::InvalidInput(_)), "got {err:?}");
+    assert!(
+        matches!(err, PdfCoreError::PasswordProtected(_)),
+        "got {err:?}"
+    );
 
     let owner_locked = meta::encrypt(&with_meta, "", "owner-only").unwrap();
     assert_eq!(meta::page_count(&owner_locked).unwrap(), 2);

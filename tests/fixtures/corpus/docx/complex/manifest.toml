@@ -9,4 +9,6 @@ word_version = "Microsoft Word LTSC"
 ground_truth_exported_at = "2026-07-13"
 input_sha256 = "8c2a8c4725e77bbfb4ddc7925674dc221611a39b876dbd7ea2efc829e70b8530"
 golden_sha256 = "e808b449e27436d74f81d5d5df9f9fe4daa4cc28e426ec1619bbe3fcfb55255c"
+baseline_ssim = 0.9683
+baseline_engine = "0.0.28"
 notes = "Customer regression fixture exported directly from Microsoft Word LTSC."

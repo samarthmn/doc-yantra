@@ -1,9 +1,9 @@
 {
   "target": "office",
-  "sourceHash": "214e21043c1ffb8771dff1d518ee7539418209a2bcd5e67618365248712a0dd3",
-  "fileCount": 121,
-  "artifactHash": "96fd1e57746266c147f13b88fc4b3077cb4c83c20e90bce1b093917901e80e0b",
-  "artifactFileCount": 32,
+  "sourceHash": "69ad47a637c3d03bb3e0104e08116cb8f93dc72c7c3d4b8ab10eaef655903c69",
+  "fileCount": 133,
+  "artifactHash": "8f959588936fb5d0fbb23f9dc570989c640fb5cff2057698ac8b30ab19371e46",
+  "artifactFileCount": 33,
   "artifacts": [
     {
       "path": "COMMERCIAL-LICENSING.md",
@@ -16,14 +16,19 @@
       "byteLength": 34523
     },
     {
+      "path": "README.md",
+      "sha256": "bbe1d1735c55c57b896b07504c5d30bc2a528085e1e27c1e1d76b3e737bb429a",
+      "byteLength": 3905
+    },
+    {
       "path": "THIRD_PARTY_NOTICES.md",
-      "sha256": "c40108638b2bae2d6c45753d3993dbb0fee4127e4b84f042e3d5b6762c424c01",
-      "byteLength": 1256
+      "sha256": "7feac1d173b4711a166e721fa9666977f66a3483bcc874a6b4bc554b104636e4",
+      "byteLength": 5580
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",
-      "sha256": "a48c01d2f4859c71ad01f7c7cb8666b475eedcc84361283e5c6c6e2d776b3452",
-      "byteLength": 276621
+      "sha256": "ffc46ee7b28bc8ba5215ad1bc4bfebb30f8ac18736248cb58f38d67afd0c8f22",
+      "byteLength": 301911
     },
     {
       "path": "font-provider.cjs",
@@ -77,8 +82,8 @@
     },
     {
       "path": "office_core_wasm_bg.wasm",
-      "sha256": "b43568ceab71d11c33b88f55397e542a3667b350ec4e3f6c40081caacdbe4448",
-      "byteLength": 4675450
+      "sha256": "d27d54bbb7b08a76cf30fcc37abb0dce2cc4a2f21d01ce8c21e40e580046731f",
+      "byteLength": 5907188
     },
     {
       "path": "office_core_wasm_bg.wasm.d.ts",
@@ -87,8 +92,8 @@
     },
     {
       "path": "package.json",
-      "sha256": "53db8ddc34475f73b87f70beee57a769a40192a96682439adbb556b65aeafe66",
-      "byteLength": 2312
+      "sha256": "2081c0d3e758e76246a717e8f7843ab9e5389cfb79149e42def3b1721843d928",
+      "byteLength": 2354
     },
     {
       "path": "web/font-provider.d.ts",

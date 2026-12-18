@@ -20,10 +20,12 @@ pub mod meta;
 pub mod output_limit;
 #[cfg(feature = "pdfium")]
 pub mod pdfium;
+pub(crate) mod prune;
 #[cfg(feature = "pdfium")]
 pub mod raster;
 #[cfg(feature = "pdfium")]
 pub mod redact;
+pub(crate) mod redact_document;
 pub mod redact_pure;
 pub mod redact_types;
 pub mod testkit;

@@ -125,6 +125,24 @@ pub enum Item {
         /// Children positioned relative to the containing [`Positioned`].
         items: Vec<Positioned>,
     },
+    /// A rectangle `(w, h)` with top-left at `(x, y)` painted with a smooth
+    /// linear blend. `from` and `to` are points in the rectangle's own unit
+    /// square (`(0, 0)` its top-left corner, `(1, 1)` its bottom-right): the
+    /// colours blend along that line in those stretched coordinates, each
+    /// stop at its fraction (0 to 1) of the line, and the end colours carry
+    /// on beyond its ends. The colours are painted opaque.
+    LinearGradient {
+        /// Width in points.
+        w_pt: f64,
+        /// Height in points (extends downward from `y`).
+        h_pt: f64,
+        /// Where the blend starts (fraction 0), in the unit square.
+        from: (f64, f64),
+        /// Where the blend ends (fraction 1), in the unit square.
+        to: (f64, f64),
+        /// The stops by fraction, in ascending order; at least two.
+        stops: Vec<(f64, Rgba)>,
+    },
     /// A raster image occupying `(w, h)` with top-left at `(x, y)`.
     Image {
         /// Width in points.
@@ -154,6 +172,56 @@ pub enum Item {
         /// The link destination.
         target: LinkTarget,
     },
+    /// A group painted with line settings, and optionally through a soft mask,
+    /// that the other primitives cannot express.
+    Styled {
+        /// Graphics state applied while the children paint.
+        style: GraphicsStyle,
+        /// Children positioned relative to the containing [`Positioned`].
+        items: Vec<Positioned>,
+    },
+}
+
+/// Graphics state for an [`Item::Styled`] group. `None` keeps the PDF default.
+#[derive(Debug, Clone, Default)]
+pub struct GraphicsStyle {
+    /// Line cap for every stroke in the group.
+    pub line_cap: Option<StrokeCap>,
+    /// Line join for every stroke in the group.
+    pub line_join: Option<StrokeJoin>,
+    /// Miter limit (a ratio of the line width, at least 1).
+    pub miter_limit: Option<f64>,
+    /// A luminosity soft mask, positioned like the group's children: the
+    /// group shows where the mask paints white and is hidden where it paints
+    /// black or nothing.
+    pub soft_mask: Option<Vec<Positioned>>,
+    /// An affine transform `[a, b, c, d, e, f]` in the group's own
+    /// coordinates (points from the group's position, y down): a child point
+    /// `(x, y)` paints at `(a·x + c·y + e, b·x + d·y + f)`. It applies to the
+    /// children and the soft mask alike. Charts use it for rotated text.
+    pub transform: Option<[f64; 6]>,
+}
+
+/// How a stroke ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeCap {
+    /// Square end at the end point.
+    Butt,
+    /// Semicircular end.
+    Round,
+    /// Square end extending half the line width past the end point.
+    Square,
+}
+
+/// How two stroke segments meet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StrokeJoin {
+    /// Sharp corner, limited by the miter limit.
+    Miter,
+    /// Rounded corner.
+    Round,
+    /// Cut-off corner.
+    Bevel,
 }
 
 /// One command in a general vector path.

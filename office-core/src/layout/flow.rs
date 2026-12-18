@@ -738,7 +738,7 @@ fn collect_image_ids(item: &Item, used: &mut [bool]) -> Result<()> {
             *slot = true;
         }
         Item::Transform { item, .. } => collect_image_ids(item, used)?,
-        Item::Clip { items, .. } => {
+        Item::Clip { items, .. } | Item::Styled { items, .. } => {
             for positioned in items {
                 collect_image_ids(&positioned.item, used)?;
             }
@@ -763,7 +763,7 @@ fn remap_image_ids(item: &mut Item, remap: &[usize]) -> Result<()> {
             image_id.0 = new;
         }
         Item::Transform { item, .. } => remap_image_ids(item, remap)?,
-        Item::Clip { items, .. } => {
+        Item::Clip { items, .. } | Item::Styled { items, .. } => {
             for positioned in items {
                 remap_image_ids(&mut positioned.item, remap)?;
             }

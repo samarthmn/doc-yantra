@@ -2,6 +2,7 @@
 //! color resolution (`resolve_color`) shared by WML `themeColor` attributes and
 //! PPTX `a:schemeClr`.
 
+use super::pml::{Fill, LineProps, parse_effect_list, parse_line_props, parse_one_fill};
 use super::{A, Node, Rgb, Rgba, attr, child, children, parse_f64};
 use crate::Result;
 use std::collections::HashMap;
@@ -29,6 +30,74 @@ pub struct Theme {
     /// `w:themeFontLang/@w:eastAsia` from settings — selects which script
     /// font an East Asian theme reference resolves to (Word behavior).
     pub east_asia_lang: Option<String>,
+    /// The formatting styles (`a:fmtScheme`) that `p:style` references index.
+    pub format_scheme: FormatScheme,
+}
+
+/// A theme's formatting styles (`a:fmtScheme`). Colors inside are usually the
+/// `phClr` placeholder, which the referencing style supplies.
+#[derive(Debug, Clone, Default)]
+pub struct FormatScheme {
+    /// `a:fillStyleLst`, referenced by `a:fillRef` 1 to 999.
+    pub fills: Vec<Fill>,
+    /// `a:bgFillStyleLst`, referenced by `a:fillRef` 1001 and up.
+    pub background_fills: Vec<Fill>,
+    /// `a:lnStyleLst`, referenced by `a:lnRef`.
+    pub lines: Vec<LineProps>,
+    /// `a:effectStyleLst`, referenced by `a:effectRef`.
+    pub effects: Vec<EffectStyle>,
+}
+
+/// One theme effect style (`a:effectStyle`).
+#[derive(Debug, Clone, Default)]
+pub struct EffectStyle {
+    /// Soft effects it applies (left out with a warning), as `a:` names.
+    pub effects: Vec<String>,
+    /// Effects outside what is drawn or left out (3D, blur, …), which refuse.
+    pub unsupported: Vec<String>,
+}
+
+impl FormatScheme {
+    fn parse(node: Node) -> FormatScheme {
+        let fills = |name| -> Vec<Fill> {
+            child(node, A, name)
+                .into_iter()
+                .flat_map(children)
+                .map(|fill| parse_one_fill(fill).unwrap_or_else(Fill::Unsupported))
+                .collect()
+        };
+        let lines = child(node, A, "lnStyleLst")
+            .into_iter()
+            .flat_map(children)
+            .filter(|line| line.tag_name().name() == "ln")
+            .map(parse_line_props)
+            .collect();
+        let effects = child(node, A, "effectStyleLst")
+            .into_iter()
+            .flat_map(children)
+            .filter(|style| style.tag_name().name() == "effectStyle")
+            .map(|style| {
+                let mut parsed = EffectStyle::default();
+                for part in children(style) {
+                    match part.tag_name().name() {
+                        "effectLst" => {
+                            let (effects, unsupported) = parse_effect_list(part);
+                            parsed.effects.extend(effects);
+                            parsed.unsupported.extend(unsupported);
+                        }
+                        other => parsed.unsupported.push(format!("a:{other}")),
+                    }
+                }
+                parsed
+            })
+            .collect();
+        FormatScheme {
+            fills: fills("fillStyleLst"),
+            background_fills: fills("bgFillStyleLst"),
+            lines,
+            effects,
+        }
+    }
 }
 
 impl Theme {
@@ -59,6 +128,9 @@ impl Theme {
             theme.minor_complex_script = script_typeface(font_scheme, "minorFont", "cs");
             theme.major_script_fonts = script_font_list(font_scheme, "majorFont");
             theme.minor_script_fonts = script_font_list(font_scheme, "minorFont");
+        }
+        if let Some(format_scheme) = child(elements, A, "fmtScheme") {
+            theme.format_scheme = FormatScheme::parse(format_scheme);
         }
         Ok(theme)
     }
@@ -207,9 +279,11 @@ pub enum ColorRef {
 /// A DrawingML color transform, applied in order of appearance.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorTransform {
-    /// Lightens toward white: `c' = c·t + (1−t)·255`.
+    /// Lightens toward white in linear light: `c' = c·t + (1−t)` on each
+    /// channel's linear value.
     Tint(f64),
-    /// Darkens toward black: `c' = c·s`.
+    /// Darkens toward black in linear light: `c' = c·s` on each channel's
+    /// linear value.
     Shade(f64),
     /// Scales HSL lightness: `L' = L·m`.
     LumMod(f64),
@@ -219,13 +293,23 @@ pub enum ColorTransform {
     SatMod(f64),
     /// Sets opacity (0.0–1.0).
     Alpha(f64),
+    /// Turns the HSL hue by a number of degrees (`a:hueOff`, which Office
+    /// writes on every SmartArt colour).
+    HueOff(f64),
+    /// Offsets HSL saturation: `S' = S + o` (`a:satOff`).
+    SatOff(f64),
+    /// Offsets opacity: `α' = α + o` (`a:alphaOff`).
+    AlphaOff(f64),
 }
 
 /// Resolves a base color plus its transforms into a concrete [`Rgba`].
 ///
-/// Transforms apply in listed order. `tint`/`shade` operate in sRGB;
-/// `lumMod`/`lumOff`/`satMod` convert to HSL for that one op and back; `alpha`
-/// records opacity. An unresolved scheme color falls back to black.
+/// Transforms apply in listed order. `tint`/`shade` decode each sRGB channel
+/// to linear light, mix there and encode back, as Office does (PowerPoint
+/// exports accent1 4472C4 with `shade 50000` as 2F528F, not the 223962 that
+/// halving the sRGB bytes gives); `lumMod`/`lumOff`/`satMod`/`hueOff`/`satOff` convert to HSL for that one
+/// op and back; `alpha` sets and `alphaOff` offsets opacity. An offset of
+/// zero changes nothing. An unresolved scheme color falls back to black.
 pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Theme) -> Rgba {
     let mut rgb = match base {
         ColorRef::Srgb(c) => c,
@@ -246,14 +330,31 @@ pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Them
                 rgb = hsl_to_rgb(h, s, (l * m).clamp(0.0, 1.0));
             }
             ColorTransform::LumOff(o) => {
-                let (h, s, l) = rgb_to_hsl(rgb);
-                rgb = hsl_to_rgb(h, s, (l + o).clamp(0.0, 1.0));
+                if o != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb(h, s, (l + o).clamp(0.0, 1.0));
+                }
             }
             ColorTransform::SatMod(m) => {
                 let (h, s, l) = rgb_to_hsl(rgb);
                 rgb = hsl_to_rgb(h, (s * m).clamp(0.0, 1.0), l);
             }
             ColorTransform::Alpha(a) => alpha = a.clamp(0.0, 1.0) as f32,
+            ColorTransform::HueOff(degrees) => {
+                if degrees != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb((h + degrees / 360.0).rem_euclid(1.0), s, l);
+                }
+            }
+            ColorTransform::SatOff(o) => {
+                if o != 0.0 {
+                    let (h, s, l) = rgb_to_hsl(rgb);
+                    rgb = hsl_to_rgb(h, (s + o).clamp(0.0, 1.0), l);
+                }
+            }
+            ColorTransform::AlphaOff(o) => {
+                alpha = (f64::from(alpha) + o).clamp(0.0, 1.0) as f32;
+            }
         }
     }
     Rgba {
@@ -264,8 +365,9 @@ pub fn resolve_color(base: ColorRef, transforms: &[ColorTransform], theme: &Them
     }
 }
 
-/// Parses a DrawingML color element (`a:srgbClr`, `a:schemeClr`, `a:sysClr`)
-/// into a base ref and its child transforms. Returns `None` for other elements.
+/// Parses a DrawingML color element (`a:srgbClr`, `a:schemeClr`, `a:sysClr`,
+/// `a:scrgbClr`) into a base ref and its child transforms. Returns `None` for
+/// other elements.
 pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)> {
     let base = match node.tag_name().name() {
         "srgbClr" => ColorRef::Srgb(attr(node, A, "val").and_then(Rgb::from_hex)?),
@@ -275,6 +377,7 @@ pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)
                 .and_then(Rgb::from_hex)
                 .unwrap_or(Rgb::new(0, 0, 0)),
         ),
+        "scrgbClr" => ColorRef::Srgb(scrgb_color(node)?),
         _ => return None,
     };
     let mut transforms = Vec::new();
@@ -287,18 +390,53 @@ pub fn parse_color_element(node: Node) -> Option<(ColorRef, Vec<ColorTransform>)
             "lumOff" => transforms.extend(pct("val").map(ColorTransform::LumOff)),
             "satMod" => transforms.extend(pct("val").map(ColorTransform::SatMod)),
             "alpha" => transforms.extend(pct("val").map(ColorTransform::Alpha)),
+            "hueOff" => transforms
+                .extend(parse_f64(attr(c, A, "val")).map(|v| ColorTransform::HueOff(v / 60_000.0))),
+            "satOff" => transforms.extend(pct("val").map(ColorTransform::SatOff)),
+            "alphaOff" => transforms.extend(pct("val").map(ColorTransform::AlphaOff)),
             _ => {}
         }
     }
     Some((base, transforms))
 }
 
+/// An `a:scrgbClr`: linear-light red, green and blue percentages (100000 is
+/// full), gamma-encoded to sRGB.
+fn scrgb_color(node: Node) -> Option<Rgb> {
+    let channel = |name: &str| {
+        let linear = parse_f64(attr(node, A, name)).filter(|value| value.is_finite())? / 100_000.0;
+        Some(encode_srgb(linear))
+    };
+    Some(Rgb::new(channel("r")?, channel("g")?, channel("b")?))
+}
+
+/// An sRGB channel byte as linear light (0.0–1.0).
+fn decode_srgb(c: u8) -> f64 {
+    let encoded = c as f64 / 255.0;
+    if encoded <= 0.040_45 {
+        encoded / 12.92
+    } else {
+        ((encoded + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light (clamped to 0.0–1.0) as an sRGB channel byte.
+fn encode_srgb(linear: f64) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let encoded = if linear <= 0.003_130_8 {
+        12.92 * linear
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
 fn tint(c: u8, t: f64) -> u8 {
-    (c as f64 * t + (1.0 - t) * 255.0).round().clamp(0.0, 255.0) as u8
+    encode_srgb(decode_srgb(c) * t + (1.0 - t))
 }
 
 fn shade(c: u8, s: f64) -> u8 {
-    (c as f64 * s).round().clamp(0.0, 255.0) as u8
+    encode_srgb(decode_srgb(c) * s)
 }
 
 /// sRGB → HSL, all outputs in 0.0–1.0 (hue normalized to a fraction of a turn).
@@ -380,24 +518,59 @@ mod tests {
 
     #[test]
     fn shade_halves_channels() {
-        // 4472C4 shaded 50% → each channel halved: 22 39 62.
+        // 4472C4 shaded 50% → each channel halved in linear light: 2F 52 8F.
+        // This expectation used to be 22 39 62 (the sRGB bytes halved), which
+        // PowerPoint's own export proves wrong: its PDF strokes accent1 with
+        // shade 50000 as 2F528F (visual check ruling R34).
         let out = resolve_color(
             ColorRef::Srgb(Rgb::new(0x44, 0x72, 0xC4)),
             &[ColorTransform::Shade(0.5)],
             &Theme::default(),
         );
-        assert_eq!(out.rgb(), Rgb::new(0x22, 0x39, 0x62));
+        assert_eq!(out.rgb(), Rgb::new(0x2F, 0x52, 0x8F));
+    }
+
+    #[test]
+    fn office_shades_accent1_by_half_to_2f528f() {
+        // The style line of a shape inserted in PowerPoint: accent1 with
+        // shade 50000, which PowerPoint's PDF export paints as 2F528F.
+        let xml = r#"<a:schemeClr xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" val="accent1"><a:shade val="50000"/></a:schemeClr>"#;
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        let (base, transforms) = parse_color_element(doc.root_element()).unwrap();
+        let theme = theme_with("accent1", Rgb::new(0x44, 0x72, 0xC4));
+        let out = resolve_color(base, &transforms, &theme);
+        assert_eq!(out.rgb(), Rgb::new(0x2F, 0x52, 0x8F));
     }
 
     #[test]
     fn tint_lightens_toward_white() {
-        // 4472C4 tinted 60%: c*0.6 + 0.4*255 → 8F AA DC (rounded).
+        // 4472C4 tinted 60%: each channel mixed 60 % colour, 40 % white in
+        // linear light → B0 BC DE. This expectation used to be 8F AA DC (the
+        // sRGB bytes mixed); tint follows shade into linear light (R34).
         let out = resolve_color(
             ColorRef::Srgb(Rgb::new(0x44, 0x72, 0xC4)),
             &[ColorTransform::Tint(0.6)],
             &Theme::default(),
         );
-        assert_eq!(out.rgb(), Rgb::new(0x8F, 0xAA, 0xDC));
+        assert_eq!(out.rgb(), Rgb::new(0xB0, 0xBC, 0xDE));
+    }
+
+    #[test]
+    fn tint_and_shade_keep_their_end_points() {
+        let src = Rgb::new(0x44, 0x72, 0xC4);
+        let apply =
+            |transform| resolve_color(ColorRef::Srgb(src), &[transform], &Theme::default()).rgb();
+        assert_eq!(apply(ColorTransform::Shade(1.0)), src);
+        assert_eq!(apply(ColorTransform::Tint(1.0)), src);
+        assert_eq!(apply(ColorTransform::Shade(0.0)), Rgb::new(0, 0, 0));
+        assert_eq!(apply(ColorTransform::Tint(0.0)), Rgb::new(255, 255, 255));
+        // Black tinted 75 %: a quarter of white's linear light, 89 89 89.
+        let black = resolve_color(
+            ColorRef::Srgb(Rgb::new(0, 0, 0)),
+            &[ColorTransform::Tint(0.75)],
+            &Theme::default(),
+        );
+        assert_eq!(black.rgb(), Rgb::new(0x89, 0x89, 0x89));
     }
 
     #[test]

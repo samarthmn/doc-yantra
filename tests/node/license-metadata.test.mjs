@@ -13,6 +13,7 @@ const cargoManifests = [
   "office-core/Cargo.toml",
   "office-core/wasm/Cargo.toml",
   "text-core/Cargo.toml",
+  "image-core/Cargo.toml",
 ];
 const npmPackages = [
   "pdf-core/wasm/pkg",
