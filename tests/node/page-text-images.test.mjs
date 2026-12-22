@@ -150,6 +150,23 @@ describe("page images and recognition flags (item 17)", () => {
     assert.equal(page.needsRecognition, true, "the scanned body of a mixed page is not flagged");
   });
 
+  test("a text page with a small picture (a logo, or a fifth of the page) needs no recognition (B9)", () => {
+    // 100 x 50 pt is about 1% of the page; 306 x 316.8 pt is 20%.
+    for (const [label, placement] of [
+      ["logo", "q 100 0 0 50 450 720 cm /Im0 Do Q"],
+      ["a fifth of the page", "q 306 0 0 316.8 150 300 cm /Im0 Do Q"],
+    ]) {
+      const body = [text("Annual report", 100, 700), text("Revenue grew in every quarter.", 100, 680)].join(" ");
+      const pdf = makePdf([`${placement} ${body}`], { resources: IMAGE_RESOURCES, extraObjects: [rgbImage()] });
+      const images = main.page_images(pdf, "{}").pages[0];
+      const textPage = firstPageText(pdf);
+      assert.equal(images.imageAvailable, true, label);
+      assert.equal(images.needsRecognition, false, `${label}: page_images flags a text page`);
+      assert.equal(textPage.needsRecognition, false, `${label}: page_text flags a text page`);
+      assert.match(textPage.text ?? JSON.stringify(textPage), /Annual report/u, label);
+    }
+  });
+
   test("an image over the byte limit is too_large in the manifest and in the image read, with no bytes", () => {
     const pdf = scannedPdf();
     const manifest = main.page_images(pdf, JSON.stringify({ maxImageBytes: 100 })).pages[0];
