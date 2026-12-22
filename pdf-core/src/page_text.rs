@@ -10,10 +10,13 @@
 //!   transparent paint (`/ca` or `/CA` 0 for the modes that use them), a zero
 //!   font size, horizontal scale or transform, and optional content that is
 //!   off in the document's default configuration;
-//! - `clipped`: outside the current clipping path (checked against its
-//!   conservative bounds, so only glyphs that cannot show are counted);
+//! - `clipped`: outside the current clipping path: checked against its
+//!   conservative bounds and, for straight-line clipping paths, exactly under
+//!   their nonzero or even-odd rule (a glyph box that touches an edge counts
+//!   as showing), so only glyphs that cannot show are counted;
 //! - `covered`: painted over later on the page by an opaque, unmasked
-//!   rectangle fill or image whose exact edges are known;
+//!   rectangle fill (drawn with `re` or as one closed four-corner path whose
+//!   edges are axis-aligned) or image whose exact edges are known;
 //! - `outside_page`: outside the page box (CropBox, else MediaBox);
 //! - `unmapped`: visible glyphs whose font gives no Unicode text.
 //!
@@ -22,6 +25,7 @@
 //! and no text, while other pages are still read.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use lopdf::content::Operation;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
@@ -60,6 +64,20 @@ const MAX_GRAPHICS_STACK: usize = 10_000;
 const MAX_VISIBILITY_DEPTH: usize = 16;
 /// Most annotations inspected per page.
 const MAX_ANNOTATIONS_PER_PAGE: usize = 10_000;
+/// Most points one path keeps for exact shape checks; a longer path keeps only
+/// its bounds.
+const MAX_PATH_POINTS: usize = 4_096;
+/// Most exact clipping paths one graphics state keeps; further ones keep only
+/// their bounds.
+const MAX_CLIP_PATHS: usize = 32;
+/// A page whose visible images cover at least this share of it needs
+/// recognition even with some visible text: a scanned body with a native
+/// header or footer.
+pub(crate) const RECOGNITION_IMAGE_SHARE: f64 = 0.25;
+/// Most glyph-against-clip-edge checks on one page.
+const MAX_CLIP_CHECKS_PER_PAGE: u64 = 50_000_000;
+/// A glyph this close to a clipping path's edge may show.
+const CLIP_EDGE_MARGIN: f64 = 0.01;
 
 /// Which pages to read and which regions to query.
 #[derive(Debug, Clone, Default)]
@@ -221,7 +239,9 @@ pub struct PageText {
     /// The page shows images and no visible text.
     pub image_only: bool,
     /// The page shows something but no readable text (images, drawings,
-    /// outlined text or glyphs without Unicode), or could not be read.
+    /// outlined text or glyphs without Unicode), its images cover at least a
+    /// quarter of the page (a scanned body with a native text header), or it
+    /// could not be read.
     pub needs_recognition: bool,
     /// Nothing visible is drawn on the page.
     pub empty: bool,
@@ -323,7 +343,7 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                     text,
                     has_visible_text: summary.has_visible_text,
                     image_only: !summary.has_visible_text && summary.visible_images > 0,
-                    needs_recognition: !summary.has_visible_text && !summary.empty,
+                    needs_recognition: summary.needs_recognition,
                     empty: summary.empty,
                     visible_images: summary.visible_images,
                     left_out: summary.left_out,
@@ -496,6 +516,7 @@ impl LoadedPdf {
             images: Vec::new(),
             left_out_images: 0,
             covers: Vec::new(),
+            clip_checks: 0,
             other_content: false,
             form_stack: Vec::new(),
         };
@@ -752,6 +773,9 @@ impl ScannedImage {
 
 pub(crate) struct PageSummary {
     pub(crate) has_visible_text: bool,
+    /// Draws something and has no visible text, or its images cover at least
+    /// [`RECOGNITION_IMAGE_SHARE`] of the page (a scan with a native header).
+    pub(crate) needs_recognition: bool,
     pub(crate) empty: bool,
     pub(crate) visible_images: u64,
     pub(crate) left_out: LeftOutText,
@@ -798,12 +822,67 @@ impl PageScan {
             }
         }
         let visible_images = self.images.len() as u64;
+        let empty = !visible_glyphs && visible_images == 0 && !self.other_content;
         PageSummary {
             has_visible_text,
-            empty: !visible_glyphs && visible_images == 0 && !self.other_content,
+            needs_recognition: !empty
+                && (!has_visible_text || self.image_share() >= RECOGNITION_IMAGE_SHARE),
+            empty,
             visible_images,
             left_out,
         }
+    }
+
+    /// The share (0 to 1) of the page box that visible images cover, by the
+    /// union of their placed boxes, so overlapping images count once.
+    fn image_share(&self) -> f64 {
+        let page = self.geometry.bounds();
+        let page_area = f64::from(page.right - page.left) * f64::from(page.top - page.bottom);
+        if !page_area.is_finite() || page_area <= 0.0 {
+            return 0.0;
+        }
+        let boxes: Vec<BoxPts> = self
+            .images
+            .iter()
+            .filter_map(|image| rp::intersect_box(image.placed, page))
+            .collect();
+        let mut edges: Vec<f32> = boxes.iter().flat_map(|b| [b.left, b.right]).collect();
+        edges.sort_by(f32::total_cmp);
+        edges.dedup();
+        let mut covered = 0.0f64;
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for slab in edges.windows(2) {
+            let (left, right) = (slab[0], slab[1]);
+            spans.clear();
+            spans.extend(
+                boxes
+                    .iter()
+                    .filter(|b| b.left <= left && b.right >= right)
+                    .map(|b| (b.bottom, b.top)),
+            );
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut height = 0.0f64;
+            let mut current: Option<(f32, f32)> = None;
+            for &(bottom, top) in &spans {
+                match current {
+                    Some((start, end)) if bottom <= end => current = Some((start, end.max(top))),
+                    _ => {
+                        if let Some((start, end)) = current {
+                            height += f64::from(end - start);
+                        }
+                        current = Some((bottom, top));
+                    }
+                }
+            }
+            if let Some((start, end)) = current {
+                height += f64::from(end - start);
+            }
+            covered += f64::from(right - left) * height;
+            if covered >= page_area {
+                break;
+            }
+        }
+        (covered / page_area).min(1.0)
     }
 
     /// The visible text in content order.
@@ -955,6 +1034,9 @@ struct ScanState {
     fill_pattern: bool,
     fill_white: bool,
     exact_clip: ExactClip,
+    /// Straight-line clipping paths in force that are not one axis-aligned
+    /// rectangle; glyphs wholly outside any of them are clipped.
+    clip_paths: Arc<Vec<ClipPath>>,
     /// Drawn inside a transparency group whose own paint is not opaque.
     group_not_opaque: bool,
 }
@@ -971,6 +1053,7 @@ impl Default for ScanState {
             fill_pattern: false,
             fill_white: false,
             exact_clip: ExactClip::Unbounded,
+            clip_paths: Arc::new(Vec::new()),
             group_not_opaque: false,
         }
     }
@@ -989,12 +1072,204 @@ struct TextObject {
     clip_mode_used: bool,
 }
 
-#[derive(Debug, Clone, Copy)]
-enum PathShape {
-    Empty,
-    /// Exactly one `re`; its exact user-space box when the CTM is axis-aligned.
-    SingleRect(Option<BoxPts>),
-    Other,
+/// The straight-line outline of the path being built, in user space.
+#[derive(Debug, Default)]
+struct PathOutline {
+    subpaths: Vec<Vec<(f64, f64)>>,
+    /// The last subpath was closed (`h`, or an `re`).
+    closed: bool,
+    points: usize,
+    /// The path has curves or too many points: only its bounds are known.
+    inexact: bool,
+}
+
+/// Two user-space coordinates that are equal up to floating-point error.
+fn same_coordinate(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * (1.0 + a.abs().max(b.abs()))
+}
+
+fn same_point(a: (f64, f64), b: (f64, f64)) -> bool {
+    same_coordinate(a.0, b.0) && same_coordinate(a.1, b.1)
+}
+
+impl PathOutline {
+    fn push(&mut self, point: (f64, f64), new_subpath: bool) {
+        if self.inexact {
+            return;
+        }
+        self.points += 1;
+        if self.points > MAX_PATH_POINTS || !point.0.is_finite() || !point.1.is_finite() {
+            self.make_inexact();
+            return;
+        }
+        match self.subpaths.last_mut() {
+            Some(subpath) if !new_subpath => subpath.push(point),
+            _ => self.subpaths.push(vec![point]),
+        }
+    }
+
+    fn make_inexact(&mut self) {
+        self.inexact = true;
+        self.subpaths = Vec::new();
+    }
+
+    fn move_to(&mut self, point: (f64, f64)) {
+        self.push(point, true);
+        self.closed = false;
+    }
+
+    fn line_to(&mut self, point: (f64, f64)) {
+        if self.closed {
+            // After a close the next segment starts a new subpath at the
+            // closed subpath's first point.
+            self.closed = false;
+            if let Some(start) = self.subpaths.last().and_then(|subpath| subpath.first()) {
+                let start = *start;
+                self.push(start, true);
+            }
+        }
+        self.push(point, false);
+    }
+
+    fn rect(&mut self, corners: [(f64, f64); 4]) {
+        self.push(corners[0], true);
+        for corner in &corners[1..] {
+            self.push(*corner, false);
+        }
+        self.closed = true;
+    }
+
+    /// The exact box of a path that is one closed, axis-aligned rectangle in
+    /// user space, whether drawn with `re` or as four lines. Subpaths with
+    /// fewer than three distinct points enclose nothing and are ignored; any
+    /// other second subpath, a curve or a non-rectangular corner gives `None`.
+    fn rectangle(&self) -> Option<BoxPts> {
+        if self.inexact {
+            return None;
+        }
+        let mut found = None;
+        for subpath in &self.subpaths {
+            let mut corners: Vec<(f64, f64)> = Vec::with_capacity(subpath.len());
+            for point in subpath {
+                if corners.last().is_none_or(|last| !same_point(*last, *point)) {
+                    corners.push(*point);
+                }
+            }
+            if corners.len() > 1 && same_point(corners[0], corners[corners.len() - 1]) {
+                corners.pop();
+            }
+            if corners.len() < 3 {
+                continue;
+            }
+            if found.is_some() || corners.len() != 4 {
+                return None;
+            }
+            let [p0, p1, p2, p3] = [corners[0], corners[1], corners[2], corners[3]];
+            let horizontal_first = same_coordinate(p0.1, p1.1)
+                && same_coordinate(p1.0, p2.0)
+                && same_coordinate(p2.1, p3.1)
+                && same_coordinate(p3.0, p0.0);
+            let vertical_first = same_coordinate(p0.0, p1.0)
+                && same_coordinate(p1.1, p2.1)
+                && same_coordinate(p2.0, p3.0)
+                && same_coordinate(p3.1, p0.1);
+            if !horizontal_first && !vertical_first {
+                return None;
+            }
+            let bounds = BoxPts {
+                left: corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) as f32,
+                right: corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) as f32,
+                bottom: corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) as f32,
+                top: corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) as f32,
+            };
+            found = Some(bounds.is_finite_and_nonempty().then_some(bounds)?);
+        }
+        found
+    }
+}
+
+/// A straight-line clipping path, kept exactly in user space.
+#[derive(Debug, Clone)]
+struct ClipPath {
+    rule: ClipRule,
+    /// Each subpath is implicitly closed.
+    subpaths: Vec<Vec<(f64, f64)>>,
+    edges: u64,
+}
+
+/// Whether the segment from `a` to `b` touches the closed box.
+fn segment_meets_box(a: (f64, f64), b: (f64, f64), area: [f64; 4]) -> bool {
+    let [left, right, bottom, top] = area;
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let (mut start, mut end) = (0.0f64, 1.0f64);
+    for (p, q) in [
+        (-dx, a.0 - left),
+        (dx, right - a.0),
+        (-dy, a.1 - bottom),
+        (dy, top - a.1),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return false;
+            }
+        } else {
+            let ratio = q / p;
+            if p < 0.0 {
+                if ratio > end {
+                    return false;
+                }
+                start = start.max(ratio);
+            } else {
+                if ratio < start {
+                    return false;
+                }
+                end = end.min(ratio);
+            }
+        }
+    }
+    true
+}
+
+impl ClipPath {
+    fn edges(&self) -> impl Iterator<Item = ((f64, f64), (f64, f64))> + '_ {
+        self.subpaths
+            .iter()
+            .filter(|subpath| subpath.len() > 1)
+            .flat_map(|subpath| {
+                (0..subpath.len()).map(move |i| (subpath[i], subpath[(i + 1) % subpath.len()]))
+            })
+    }
+
+    /// Whether the point is inside the clip region under its fill rule.
+    fn contains(&self, x: f64, y: f64) -> bool {
+        let mut winding = 0i64;
+        let mut crossings = 0u64;
+        for (a, b) in self.edges() {
+            let side = (b.0 - a.0) * (y - a.1) - (x - a.0) * (b.1 - a.1);
+            if a.1 <= y {
+                if b.1 > y && side > 0.0 {
+                    winding += 1;
+                    crossings += 1;
+                }
+            } else if b.1 <= y && side < 0.0 {
+                winding -= 1;
+                crossings += 1;
+            }
+        }
+        match self.rule {
+            ClipRule::NonZero => winding != 0,
+            ClipRule::EvenOdd => crossings % 2 == 1,
+        }
+    }
+
+    /// Whether the box lies wholly outside the clip region: no edge touches
+    /// it, so the whole box is on one side, and its centre is outside.
+    fn excludes(&self, area: [f64; 4]) -> bool {
+        if self.edges().any(|(a, b)| segment_meets_box(a, b, area)) {
+            return false;
+        }
+        !self.contains((area[0] + area[1]) / 2.0, (area[2] + area[3]) / 2.0)
+    }
 }
 
 struct Scanner<'a> {
@@ -1010,6 +1285,7 @@ struct Scanner<'a> {
     images: Vec<ScannedImage>,
     left_out_images: u64,
     covers: Vec<(u64, BoxPts)>,
+    clip_checks: u64,
     other_content: bool,
     form_stack: Vec<ObjectId>,
 }
@@ -1073,7 +1349,7 @@ impl Scanner<'_> {
         let mut hidden_depth = 0usize;
         let mut text: Option<TextObject> = None;
         let mut path = PathGeometry::default();
-        let mut shape = PathShape::Empty;
+        let mut outline = PathOutline::default();
 
         for operation in operations {
             self.operations += 1;
@@ -1216,27 +1492,34 @@ impl Scanner<'_> {
                             None => bounds,
                         });
                     }
-                    shape = match (operation.operator.as_str(), shape) {
-                        ("h", shape) => shape,
-                        ("re", PathShape::Empty) => {
+                    match operation.operator.as_str() {
+                        "m" => {
+                            let [x, y] = rp::two_numbers(document, operation, page_index)?;
+                            outline.move_to(ctm.point(x, y));
+                        }
+                        "l" => {
+                            let [x, y] = rp::two_numbers(document, operation, page_index)?;
+                            outline.line_to(ctm.point(x, y));
+                        }
+                        "h" => outline.closed = true,
+                        "re" => {
                             let values = [
                                 rp::number(document, &operation.operands[0], page_index, "re")?,
                                 rp::number(document, &operation.operands[1], page_index, "re")?,
                                 rp::number(document, &operation.operands[2], page_index, "re")?,
                                 rp::number(document, &operation.operands[3], page_index, "re")?,
                             ];
-                            PathShape::SingleRect(exact_box(
-                                ctm,
-                                [
-                                    values[0],
-                                    values[1],
-                                    values[0] + values[2],
-                                    values[1] + values[3],
-                                ],
-                            ))
+                            let (x0, y0) = (values[0], values[1]);
+                            let (x1, y1) = (values[0] + values[2], values[1] + values[3]);
+                            outline.rect([
+                                ctm.point(x0, y0),
+                                ctm.point(x1, y0),
+                                ctm.point(x1, y1),
+                                ctm.point(x0, y1),
+                            ]);
                         }
-                        _ => PathShape::Other,
-                    };
+                        _ => outline.make_inexact(),
+                    }
                 }
                 "W" | "W*" => {
                     path.pending_clip = Some(if operation.operator == "W" {
@@ -1280,15 +1563,15 @@ impl Scanner<'_> {
                         if fills
                             && state.paints_opaque()
                             && !state.fill_pattern
-                            && let PathShape::SingleRect(Some(rect)) = shape
+                            && let Some(rect) = outline.rectangle()
                             && let Some(cover) = state.exact_clip.cover(rect)
                         {
                             self.add_cover(cover)?;
                         }
                     }
-                    finish_path(&mut state, &mut path, &mut shape);
+                    finish_path(&mut state, &mut path, &mut outline);
                 }
-                "n" => finish_path(&mut state, &mut path, &mut shape),
+                "n" => finish_path(&mut state, &mut path, &mut outline),
                 "sh" => {
                     if !hidden_now
                         && state
@@ -1603,6 +1886,7 @@ impl Scanner<'_> {
                 GlyphVisibility::OutsidePage
             } else if rp::visible_graphics_bounds(bounds, state.graphics.clip, self.page_bounds)
                 .is_none()
+                || self.outside_clip_paths(bounds, &state.clip_paths)?
             {
                 GlyphVisibility::Clipped
             } else {
@@ -1654,6 +1938,36 @@ impl Scanner<'_> {
                 .concat(Matrix::translation(cell.step_x, cell.step_y));
         }
         Ok(())
+    }
+
+    /// Whether the visible part of a glyph box lies wholly outside one of the
+    /// exact clipping paths in force.
+    fn outside_clip_paths(&mut self, bounds: BoxPts, clip_paths: &[ClipPath]) -> Result<bool> {
+        if clip_paths.is_empty() {
+            return Ok(false);
+        }
+        let Some(visible) = rp::intersect_box(bounds, self.page_bounds) else {
+            return Ok(false);
+        };
+        let area = [
+            f64::from(visible.left) - CLIP_EDGE_MARGIN,
+            f64::from(visible.right) + CLIP_EDGE_MARGIN,
+            f64::from(visible.bottom) - CLIP_EDGE_MARGIN,
+            f64::from(visible.top) + CLIP_EDGE_MARGIN,
+        ];
+        for clip in clip_paths {
+            self.clip_checks = self.clip_checks.saturating_add(clip.edges);
+            if self.clip_checks > MAX_CLIP_CHECKS_PER_PAGE {
+                return Err(PdfCoreError::ResourceLimit(format!(
+                    "page {}: too many glyphs inside clipping paths to check",
+                    self.page_index
+                )));
+            }
+            if clip.excludes(area) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn add_cover(&mut self, rect: BoxPts) -> Result<()> {
@@ -2055,16 +2369,35 @@ fn next_line(text: &mut TextObject, state: &ScanState) {
     text.matrix = text.line_matrix;
 }
 
-fn finish_path(state: &mut ScanState, path: &mut PathGeometry, shape: &mut PathShape) {
+fn finish_path(state: &mut ScanState, path: &mut PathGeometry, outline: &mut PathOutline) {
     if let Some(rule) = path.pending_clip {
         state.graphics.clip.intersect(path.bounds, rule);
-        match *shape {
-            PathShape::SingleRect(Some(rect)) => state.exact_clip.intersect(Some(rect)),
-            _ => state.exact_clip = ExactClip::Unknown,
+        match outline.rectangle() {
+            // One axis-aligned rectangle: its bounds are the exact clip.
+            Some(rect) => state.exact_clip.intersect(Some(rect)),
+            None => {
+                state.exact_clip = ExactClip::Unknown;
+                if !outline.inexact
+                    && path.bounds.is_some()
+                    && state.clip_paths.len() < MAX_CLIP_PATHS
+                {
+                    let subpaths = std::mem::take(&mut outline.subpaths);
+                    let edges = subpaths
+                        .iter()
+                        .filter(|subpath| subpath.len() > 1)
+                        .map(|subpath| subpath.len() as u64)
+                        .sum();
+                    Arc::make_mut(&mut state.clip_paths).push(ClipPath {
+                        rule,
+                        subpaths,
+                        edges,
+                    });
+                }
+            }
         }
     }
     *path = PathGeometry::default();
-    *shape = PathShape::Empty;
+    *outline = PathOutline::default();
 }
 
 /// Whether an image dictionary can let what is under it show through.

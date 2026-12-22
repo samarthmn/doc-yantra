@@ -235,14 +235,18 @@ The Node and browser builds export `page_text(pdf, options_json)`,
 
 Text is read with the same font decoding as redaction and only what a reader
 sees is returned: text drawn invisibly (render mode 3 or 7, transparent paint,
-zero size, hidden optional content), clipped away, outside the page box or
-under a later opaque rectangle or picture is left out and counted. A page the
+zero size, hidden optional content), clipped away (straight-line clipping
+paths are applied exactly, under the nonzero or even-odd rule), outside the
+page box or under a later opaque rectangle (drawn with `re` or as a closed
+four-corner path) or picture is left out and counted. A page the
 reader cannot prove gives `failure` (`unsupported`, `too_large` or
 `unreadable`, with the engine error code) and `needsRecognition: true` instead
 of failing the call; document problems (not a PDF, password, too many pages)
 fail the call as usual. `needsRecognition` is true for a page without visible
 text that draws anything (pictures, vector drawings such as outlined text,
-annotation appearances); with `imageAvailable: false` no picture on it can be
+annotation appearances), and for a page whose visible pictures cover at least a
+quarter of it even when it has some visible text (a scanned body with a native
+header); with `imageAvailable: false` no picture on it can be
 returned, so the page must not be treated as blank or finished. `empty` is true
 only for a page that draws nothing visible.
 

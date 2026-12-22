@@ -279,7 +279,8 @@ export interface PageTextPage {
   hasVisibleText: boolean;
   /** No visible text, but at least one visible image. */
   imageOnly: boolean;
-  /** No visible text, and the page draws something or could not be read. */
+  /** No visible text and the page draws something, images cover at least a
+   * quarter of the page (a scan with a native header), or it could not be read. */
   needsRecognition: boolean;
   /** Draws nothing visible at all. */
   empty: boolean;
