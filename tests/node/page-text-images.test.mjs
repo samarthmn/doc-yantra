@@ -111,6 +111,55 @@ describe("page text leaves hidden text out (item 16)", () => {
   });
 });
 
+// Owner's N2 conditions: text in plain white on the plain page is left out
+// and counted as hidden; white text with something painted behind it is
+// visible and returned; when the engine cannot tell, the text is returned;
+// and the redaction check still sees the white text.
+describe("white text (owner's N2)", () => {
+  const whiteText = (words, fill = "1 1 1 rg", x = 100, y = 700) => `${fill} ${text(words, x, y)}`;
+
+  test("white text on the plain page is left out and counted as hidden, in gray, RGB and CMYK", () => {
+    for (const fill of ["1 g", "1 1 1 rg", "0 0 0 0 k"]) {
+      const page = firstPageText(makePdf([`${text("Visible heading", 100, 750)} ${whiteText("SECRETWHITE", fill)}`]));
+      assert.doesNotMatch(page.text, /SECRETWHITE/u, `${fill}: white text on a plain page came back`);
+      assert.match(page.text, /Visible heading/u, fill);
+      assert.ok(page.leftOut.invisible >= "SECRETWHITE".length, `${fill}: not counted as hidden`);
+    }
+  });
+
+  test("white text on a coloured shape, a table header or a picture is visible and returned", () => {
+    const cases = [
+      ["coloured rectangle", `0 0 0.6 rg 90 690 200 30 re f ${whiteText("ONBLUE")}`, "", [], /ONBLUE/u],
+      ["table header drawn as a path", `0.2 0.2 0.2 rg 90 690 m 290 690 l 290 720 l 90 720 l h f ${whiteText("HEADER")}`, "", [], /HEADER/u],
+      ["picture", `q 300 0 0 100 80 670 cm /Im0 Do Q ${whiteText("ONPICTURE")}`, IMAGE_RESOURCES, [rgbImage()], /ONPICTURE/u],
+    ];
+    for (const [label, content, resources, extraObjects, expected] of cases) {
+      const page = firstPageText(makePdf([content], { resources, extraObjects }));
+      assert.match(page.text, expected, `${label}: visible white text was left out`);
+    }
+  });
+
+  test("white text the engine cannot judge as hidden is returned (near-white, stroked)", () => {
+    const nearWhite = firstPageText(makePdf([whiteText("NEARWHITE", "0.98 0.98 0.98 rg")]));
+    assert.match(nearWhite.text, /NEARWHITE/u);
+    const stroked = firstPageText(makePdf([`1 1 1 RG 0 0 0 rg BT 1 Tr /F1 12 Tf 100 700 Td (STROKED) Tj ET`]));
+    assert.match(stroked.text, /STROKED/u);
+  });
+
+  test("a region over white text on the plain page still counts its glyphs, so a redaction check refuses", () => {
+    const pdf = makePdf([`${text("Visible heading", 100, 750)} ${whiteText("ACCOUNT 12345678")}`]);
+    // 100..300 pt across and 690..720 pt up on a 612 x 792 page, in top-left percent.
+    const region = { pageIndex: 0, left: (90 / 612) * 100, top: ((792 - 720) / 792) * 100, width: (220 / 612) * 100, height: (30 / 792) * 100 };
+    const result = main.page_text(pdf, JSON.stringify({ regions: [region] }));
+    assert.doesNotMatch(result.pages[0].text, /12345678/u);
+    const [found] = result.regions;
+    assert.equal(found.failure, null);
+    assert.ok(found.glyphCount > 0, "the region does not see the white glyphs");
+    assert.ok(found.hiddenGlyphCount > 0, "the white glyphs are not counted as hidden in the region");
+    assert.equal(found.text.trim(), "", "hidden white text came back as region text");
+  });
+});
+
 describe("page images and recognition flags (item 17)", () => {
   test("a scanned page needs recognition and has its image", () => {
     const pdf = scannedPdf();
