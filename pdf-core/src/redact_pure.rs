@@ -17,12 +17,12 @@ use crate::redact_types::{
 };
 
 const BBOX_MARGIN_PT: f64 = 1.0;
-const MAX_DECODED_CONTENT_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_DECODED_CONTENT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_CONTENT_OPERATIONS: usize = 250_000;
 const MAX_CONTENT_TOKENS: usize = 1_000_000;
-const MAX_TEXT_BYTES_PER_OBJECT: usize = 32 * 1024 * 1024;
-const MAX_TEXT_SHOWS_PER_OBJECT: usize = 250_000;
-const MAX_TJ_ITEMS: usize = 500_000;
+pub(crate) const MAX_TEXT_BYTES_PER_OBJECT: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_TEXT_SHOWS_PER_OBJECT: usize = 250_000;
+pub(crate) const MAX_TJ_ITEMS: usize = 500_000;
 const MAX_REDACTION_AREAS: usize = 10_000;
 const MAX_REMOVED_OBJECTS_PER_PAGE: usize = 10_000;
 const MAX_REMOVED_OBJECTS_TOTAL: usize = 20_000;
@@ -33,17 +33,17 @@ const MAX_REDACTED_TEXTS_PER_OBJECT: usize = 10_000;
 const MAX_GLYPH_TEXT_ENTRIES: usize = 70_000;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Matrix {
-    a: f64,
-    b: f64,
-    c: f64,
-    d: f64,
-    e: f64,
-    f: f64,
+pub(crate) struct Matrix {
+    pub(crate) a: f64,
+    pub(crate) b: f64,
+    pub(crate) c: f64,
+    pub(crate) d: f64,
+    pub(crate) e: f64,
+    pub(crate) f: f64,
 }
 
 impl Matrix {
-    const IDENTITY: Self = Self {
+    pub(crate) const IDENTITY: Self = Self {
         a: 1.0,
         b: 0.0,
         c: 0.0,
@@ -52,7 +52,7 @@ impl Matrix {
         f: 0.0,
     };
 
-    const fn translation(x: f64, y: f64) -> Self {
+    pub(crate) const fn translation(x: f64, y: f64) -> Self {
         Self {
             e: x,
             f: y,
@@ -60,7 +60,7 @@ impl Matrix {
         }
     }
 
-    fn concat(self, rhs: Self) -> Self {
+    pub(crate) fn concat(self, rhs: Self) -> Self {
         Self {
             a: self.a * rhs.a + self.c * rhs.b,
             b: self.b * rhs.a + self.d * rhs.b,
@@ -71,14 +71,14 @@ impl Matrix {
         }
     }
 
-    fn point(self, x: f64, y: f64) -> (f64, f64) {
+    pub(crate) fn point(self, x: f64, y: f64) -> (f64, f64) {
         (
             self.a * x + self.c * y + self.e,
             self.b * x + self.d * y + self.f,
         )
     }
 
-    fn is_finite(self) -> bool {
+    pub(crate) fn is_finite(self) -> bool {
         [self.a, self.b, self.c, self.d, self.e, self.f]
             .iter()
             .all(|value| value.is_finite())
@@ -86,15 +86,15 @@ impl Matrix {
 }
 
 #[derive(Debug, Clone)]
-struct TextStyle {
-    font: Option<Vec<u8>>,
-    size: f64,
-    char_spacing: f64,
-    word_spacing: f64,
-    horizontal_scale: f64,
-    leading: f64,
-    rendering_mode: i64,
-    rise: f64,
+pub(crate) struct TextStyle {
+    pub(crate) font: Option<Vec<u8>>,
+    pub(crate) size: f64,
+    pub(crate) char_spacing: f64,
+    pub(crate) word_spacing: f64,
+    pub(crate) horizontal_scale: f64,
+    pub(crate) leading: f64,
+    pub(crate) rendering_mode: i64,
+    pub(crate) rise: f64,
 }
 
 impl Default for TextStyle {
@@ -113,12 +113,12 @@ impl Default for TextStyle {
 }
 
 #[derive(Debug, Clone)]
-struct GraphicsState {
-    ctm: Matrix,
-    text: TextStyle,
-    line_width: f64,
-    miter_limit: f64,
-    clip: ActiveClip,
+pub(crate) struct GraphicsState {
+    pub(crate) ctm: Matrix,
+    pub(crate) text: TextStyle,
+    pub(crate) line_width: f64,
+    pub(crate) miter_limit: f64,
+    pub(crate) clip: ActiveClip,
 }
 
 impl Default for GraphicsState {
@@ -134,20 +134,20 @@ impl Default for GraphicsState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ClipRule {
+pub(crate) enum ClipRule {
     NonZero,
     EvenOdd,
 }
 
 #[derive(Debug, Clone, Copy)]
-enum ActiveClip {
+pub(crate) enum ActiveClip {
     Unbounded,
     Empty { last_rule: ClipRule },
     ConservativeBounds { bounds: BoxPts, last_rule: ClipRule },
 }
 
 impl ActiveClip {
-    fn intersect(&mut self, path_bounds: Option<BoxPts>, rule: ClipRule) {
+    pub(crate) fn intersect(&mut self, path_bounds: Option<BoxPts>, rule: ClipRule) {
         *self = match (*self, path_bounds) {
             (_, None) => Self::Empty { last_rule: rule },
             (Self::Unbounded, Some(bounds)) => Self::ConservativeBounds {
@@ -184,7 +184,7 @@ impl ActiveClip {
         };
     }
 
-    fn conservative_bounds(self, page_bounds: BoxPts) -> Option<BoxPts> {
+    pub(crate) fn conservative_bounds(self, page_bounds: BoxPts) -> Option<BoxPts> {
         match self {
             Self::Unbounded => Some(page_bounds),
             Self::Empty { .. } => None,
@@ -338,7 +338,7 @@ enum FontWidths {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WritingMode {
+pub(crate) enum WritingMode {
     Horizontal,
     Vertical,
 }
@@ -358,9 +358,9 @@ struct VerticalMetric {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DecodedCode {
-    start: usize,
-    end: usize,
+pub(crate) struct DecodedCode {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     width: f64,
     is_space: bool,
     vertical: Option<VerticalMetric>,
@@ -368,9 +368,9 @@ struct DecodedCode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct CodeKey {
-    len: u8,
-    value: u32,
+pub(crate) struct CodeKey {
+    pub(crate) len: u8,
+    pub(crate) value: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -402,7 +402,7 @@ enum StandardCodeEncoding {
 }
 
 #[derive(Debug, Clone)]
-struct FontMetrics {
+pub(crate) struct FontMetrics {
     widths: FontWidths,
     ascent: f64,
     descent: f64,
@@ -411,7 +411,7 @@ struct FontMetrics {
 }
 
 impl FontMetrics {
-    fn writing_mode(&self) -> WritingMode {
+    pub(crate) fn writing_mode(&self) -> WritingMode {
         match &self.widths {
             FontWidths::Simple { .. } => WritingMode::Horizontal,
             FontWidths::Cid { encoding, .. } => match encoding {
@@ -422,7 +422,7 @@ impl FontMetrics {
         }
     }
 
-    fn for_each_code(
+    pub(crate) fn for_each_code(
         &self,
         bytes: &[u8],
         page_index: u32,
@@ -609,13 +609,13 @@ impl EmbeddedCMap {
     }
 }
 
-fn code_value(bytes: &[u8]) -> u32 {
+pub(crate) fn code_value(bytes: &[u8]) -> u32 {
     bytes
         .iter()
         .fold(0u32, |value, byte| (value << 8) | u32::from(*byte))
 }
 
-struct FontResolver<'a> {
+pub(crate) struct FontResolver<'a> {
     document: &'a Document,
     resources: Option<&'a Dictionary>,
     page_index: u32,
@@ -627,7 +627,11 @@ struct FontResolver<'a> {
 static NO_GLYPH_TEXT: BTreeMap<CodeKey, String> = BTreeMap::new();
 
 impl<'a> FontResolver<'a> {
-    fn new(document: &'a Document, resources: Option<&'a Dictionary>, page_index: u32) -> Self {
+    pub(crate) fn new(
+        document: &'a Document,
+        resources: Option<&'a Dictionary>,
+        page_index: u32,
+    ) -> Self {
         Self {
             document,
             resources,
@@ -640,7 +644,7 @@ impl<'a> FontResolver<'a> {
     /// The text each character code of font `name` stands for, as far as the
     /// font says. Used only to spell out redacted text for the hidden-copy
     /// re-check, so it never fails: unknown codes are simply absent.
-    fn glyph_text(&mut self, name: &[u8]) -> &BTreeMap<CodeKey, String> {
+    pub(crate) fn glyph_text(&mut self, name: &[u8]) -> &BTreeMap<CodeKey, String> {
         if !self.text_maps.contains_key(name) {
             let map = match (
                 resource_entry(
@@ -660,7 +664,7 @@ impl<'a> FontResolver<'a> {
         self.text_maps.get(name).unwrap_or(&NO_GLYPH_TEXT)
     }
 
-    fn get(&mut self, name: &[u8]) -> Result<&FontMetrics> {
+    pub(crate) fn get(&mut self, name: &[u8]) -> Result<&FontMetrics> {
         if !self.cache.contains_key(name) {
             let font_object = resource_entry(
                 self.document,
@@ -735,14 +739,14 @@ enum XObjectAction {
 }
 
 #[derive(Debug, Default)]
-struct PathGeometry {
-    bounds: Option<BoxPts>,
+pub(crate) struct PathGeometry {
+    pub(crate) bounds: Option<BoxPts>,
     output_indices: Vec<usize>,
-    pending_clip: Option<ClipRule>,
+    pub(crate) pending_clip: Option<ClipRule>,
     has_current_point: bool,
     has_subpath_start: bool,
-    stroke_scale_x: f64,
-    stroke_scale_y: f64,
+    pub(crate) stroke_scale_x: f64,
+    pub(crate) stroke_scale_y: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1124,7 +1128,7 @@ fn out_of_range_page_error(page_index: u32, page_count: usize) -> PdfCoreError {
     ))
 }
 
-fn page_box(
+pub(crate) fn page_box(
     document: &Document,
     page_id: ObjectId,
     page_index: u32,
@@ -1146,7 +1150,11 @@ fn page_box(
     Ok((left, bottom, right - left, top - bottom))
 }
 
-fn page_rotation(document: &Document, page_id: ObjectId, page_index: u32) -> Result<PageRotation> {
+pub(crate) fn page_rotation(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+) -> Result<PageRotation> {
     let Some(object) = find_inherited(document, page_id, b"Rotate")? else {
         return Ok(PageRotation::None);
     };
@@ -1161,7 +1169,11 @@ fn page_rotation(document: &Document, page_id: ObjectId, page_index: u32) -> Res
     })
 }
 
-fn strict_page_content(document: &Document, page_id: ObjectId, page_index: u32) -> Result<Vec<u8>> {
+pub(crate) fn strict_page_content(
+    document: &Document,
+    page_id: ObjectId,
+    page_index: u32,
+) -> Result<Vec<u8>> {
     let page = document.get_dictionary(page_id).map_err(|error| {
         unsupported(
             page_index,
@@ -1248,7 +1260,7 @@ fn append_content_object(
     }
 }
 
-fn strict_stream_content(
+pub(crate) fn strict_stream_content(
     stream: &Stream,
     page_index: u32,
     label: &str,
@@ -1779,7 +1791,7 @@ fn dynamic_deflate_trees(
     ))
 }
 
-fn decode_content_strict(bytes: &[u8], page_index: u32, label: &str) -> Result<Content> {
+pub(crate) fn decode_content_strict(bytes: &[u8], page_index: u32, label: &str) -> Result<Content> {
     if bytes.len() > MAX_DECODED_CONTENT_BYTES {
         return Err(unsupported(
             page_index,
@@ -2970,76 +2982,14 @@ fn show_text(
     let run_open = text.run.is_some();
     let mut placements: Vec<GlyphPlacement> = Vec::new();
     metrics.for_each_code(bytes, page_index, |code| {
-        let word_spacing = if code.is_space {
-            graphics.text.word_spacing
-        } else {
-            0.0
-        };
-        let spacing = graphics.text.char_spacing + word_spacing;
-        let (step_milli, step_x, step_y, glyph_left, glyph_right, lower, upper) =
-            if let Some(vertical) = code.vertical {
-                let position_x = vertical.position_x.ok_or_else(|| {
-                    unsupported(
-                        page_index,
-                        "vertical glyph has no horizontal origin displacement",
-                    )
-                })?;
-                let step_milli = vertical.displacement_y + 1000.0 * spacing / graphics.text.size;
-                let origin_x =
-                    -position_x / 1000.0 * graphics.text.size * graphics.text.horizontal_scale;
-                let glyph_left = origin_x
-                    + code.glyph_box[0] / 1000.0
-                        * graphics.text.size
-                        * graphics.text.horizontal_scale;
-                let glyph_right = origin_x
-                    + code.glyph_box[2] / 1000.0
-                        * graphics.text.size
-                        * graphics.text.horizontal_scale;
-                let cell_end = vertical.displacement_y / 1000.0 * graphics.text.size;
-                (
-                    step_milli,
-                    0.0,
-                    step_milli / 1000.0 * graphics.text.size,
-                    glyph_left,
-                    glyph_right,
-                    cell_end.min(0.0) + graphics.text.rise,
-                    cell_end.max(0.0) + graphics.text.rise,
-                )
-            } else {
-                let step_milli = code.width + 1000.0 * spacing / graphics.text.size;
-                let step_x =
-                    step_milli / 1000.0 * graphics.text.size * graphics.text.horizontal_scale;
-                // `glyph_box` already describes where the glyph paints relative to the
-                // pen: the advance cell for fonts whose outlines we do not resolve, and
-                // the /FontMatrix-transformed box for Type 3. Do not union it with the
-                // advance cell — a Type 3 /FontMatrix may translate the glyph away from
-                // the origin, and stretching the box back to the pen would swallow
-                // neighbouring glyphs that carry no ink there.
-                (
-                    step_milli,
-                    step_x,
-                    0.0,
-                    code.glyph_box[0] / 1000.0
-                        * graphics.text.size
-                        * graphics.text.horizontal_scale,
-                    code.glyph_box[2] / 1000.0
-                        * graphics.text.size
-                        * graphics.text.horizontal_scale,
-                    code.glyph_box[1] / 1000.0 * graphics.text.size + graphics.text.rise,
-                    code.glyph_box[3] / 1000.0 * graphics.text.size + graphics.text.rise,
-                )
-            };
+        let GlyphCell {
+            step_milli,
+            step_x,
+            step_y,
+            local_box,
+        } = glyph_cell(&code, &graphics.text, page_index)?;
         let transform = graphics.ctm.concat(text.matrix);
-        let mut bounds = transform_glyph_box(
-            transform,
-            [
-                glyph_left.min(glyph_right),
-                lower.min(upper),
-                glyph_left.max(glyph_right),
-                lower.max(upper),
-            ],
-            page_index,
-        )?;
+        let mut bounds = transform_glyph_box(transform, local_box, page_index)?;
         if matches!(graphics.text.rendering_mode, 1 | 2 | 5 | 6) {
             bounds = inflate_stroked_text_bounds(bounds, graphics, page_index)?;
         }
@@ -3105,6 +3055,99 @@ fn show_text(
     }
 }
 
+/// Where one decoded glyph paints and how far it moves the pen, in text space
+/// (before the text matrix and CTM). Shared by redaction and page text so both
+/// place glyphs identically.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GlyphCell {
+    /// The pen advance in thousandths of text space, for `TJ` rewriting.
+    pub(crate) step_milli: f64,
+    pub(crate) step_x: f64,
+    pub(crate) step_y: f64,
+    /// `[left, bottom, right, top]` of the glyph box.
+    pub(crate) local_box: [f64; 4],
+}
+
+pub(crate) fn glyph_cell(
+    code: &DecodedCode,
+    style: &TextStyle,
+    page_index: u32,
+) -> Result<GlyphCell> {
+    let word_spacing = if code.is_space {
+        style.word_spacing
+    } else {
+        0.0
+    };
+    let spacing = style.char_spacing + word_spacing;
+    let (step_milli, step_x, step_y, glyph_left, glyph_right, lower, upper) =
+        if let Some(vertical) = code.vertical {
+            let position_x = vertical.position_x.ok_or_else(|| {
+                unsupported(
+                    page_index,
+                    "vertical glyph has no horizontal origin displacement",
+                )
+            })?;
+            let step_milli = vertical.displacement_y + 1000.0 * spacing / style.size;
+            let origin_x = -position_x / 1000.0 * style.size * style.horizontal_scale;
+            let glyph_left =
+                origin_x + code.glyph_box[0] / 1000.0 * style.size * style.horizontal_scale;
+            let glyph_right =
+                origin_x + code.glyph_box[2] / 1000.0 * style.size * style.horizontal_scale;
+            let cell_end = vertical.displacement_y / 1000.0 * style.size;
+            (
+                step_milli,
+                0.0,
+                step_milli / 1000.0 * style.size,
+                glyph_left,
+                glyph_right,
+                cell_end.min(0.0) + style.rise,
+                cell_end.max(0.0) + style.rise,
+            )
+        } else {
+            let step_milli = code.width + 1000.0 * spacing / style.size;
+            let step_x = step_milli / 1000.0 * style.size * style.horizontal_scale;
+            // `glyph_box` already describes where the glyph paints relative to the
+            // pen: the advance cell for fonts whose outlines we do not resolve, and
+            // the /FontMatrix-transformed box for Type 3. Do not union it with the
+            // advance cell — a Type 3 /FontMatrix may translate the glyph away from
+            // the origin, and stretching the box back to the pen would swallow
+            // neighbouring glyphs that carry no ink there.
+            (
+                step_milli,
+                step_x,
+                0.0,
+                code.glyph_box[0] / 1000.0 * style.size * style.horizontal_scale,
+                code.glyph_box[2] / 1000.0 * style.size * style.horizontal_scale,
+                code.glyph_box[1] / 1000.0 * style.size + style.rise,
+                code.glyph_box[3] / 1000.0 * style.size + style.rise,
+            )
+        };
+    Ok(GlyphCell {
+        step_milli,
+        step_x,
+        step_y,
+        local_box: [
+            glyph_left.min(glyph_right),
+            lower.min(upper),
+            glyph_left.max(glyph_right),
+            lower.max(upper),
+        ],
+    })
+}
+
+/// The text-matrix translation of one `TJ` number in the given writing mode.
+pub(crate) fn tj_translation(
+    style: &TextStyle,
+    writing_mode: WritingMode,
+    adjustment: f64,
+) -> Matrix {
+    let displacement = -adjustment / 1000.0 * style.size;
+    match writing_mode {
+        WritingMode::Horizontal => Matrix::translation(displacement * style.horizontal_scale, 0.0),
+        WritingMode::Vertical => Matrix::translation(0.0, displacement),
+    }
+}
+
 fn apply_tj_adjustment(
     text: &mut TextObject,
     graphics: &GraphicsState,
@@ -3118,18 +3161,13 @@ fn apply_tj_adjustment(
         .as_deref()
         .ok_or_else(|| unsupported(page_index, "TJ adjustment has no selected font"))?;
     let writing_mode = fonts.get(font_name)?.writing_mode();
-    let displacement = -adjustment / 1000.0 * graphics.text.size;
-    text.matrix = match writing_mode {
-        WritingMode::Horizontal => text.matrix.concat(Matrix::translation(
-            displacement * graphics.text.horizontal_scale,
-            0.0,
-        )),
-        WritingMode::Vertical => text.matrix.concat(Matrix::translation(0.0, displacement)),
-    };
+    text.matrix = text
+        .matrix
+        .concat(tj_translation(&graphics.text, writing_mode, adjustment));
     Ok(())
 }
 
-fn analyze_path_construction(
+pub(crate) fn analyze_path_construction(
     document: &Document,
     operation: &Operation,
     ctm: Matrix,
@@ -3737,7 +3775,11 @@ fn validate_pattern_color_operation(
     Ok(())
 }
 
-fn parse_font(document: &Document, object: &Object, page_index: u32) -> Result<FontMetrics> {
+pub(crate) fn parse_font(
+    document: &Document,
+    object: &Object,
+    page_index: u32,
+) -> Result<FontMetrics> {
     let dict = deref(document, object)?
         .as_dict()
         .map_err(|_| unsupported(page_index, "font resource is not a dictionary"))?;
@@ -6687,7 +6729,7 @@ fn annotation_rect(document: &Document, dict: &Dictionary, page_index: u32) -> R
     normalized_box(values, page_index, "annotation /Rect")
 }
 
-fn merge_resources(
+pub(crate) fn merge_resources(
     document: &Document,
     inherited: Option<&Dictionary>,
     local: Option<&Dictionary>,
@@ -7145,7 +7187,7 @@ fn validate_inline_image(operation: &Operation, page_index: u32) -> Result<()> {
     Ok(())
 }
 
-fn inline_image_stream(operation: &Operation, page_index: u32) -> Result<&Stream> {
+pub(crate) fn inline_image_stream(operation: &Operation, page_index: u32) -> Result<&Stream> {
     if operation.operands.len() != 1 {
         return Err(unsupported(
             page_index,
@@ -7157,15 +7199,19 @@ fn inline_image_stream(operation: &Operation, page_index: u32) -> Result<&Stream
         .map_err(|_| unsupported(page_index, "inline image operand is not a parsed stream"))
 }
 
-fn transform_box(matrix: Matrix, values: [f64; 4], page_index: u32) -> Result<BoxPts> {
+pub(crate) fn transform_box(matrix: Matrix, values: [f64; 4], page_index: u32) -> Result<BoxPts> {
     transform_box_with_margin(matrix, values, BBOX_MARGIN_PT, page_index)
 }
 
-fn transform_glyph_box(matrix: Matrix, values: [f64; 4], page_index: u32) -> Result<BoxPts> {
+pub(crate) fn transform_glyph_box(
+    matrix: Matrix,
+    values: [f64; 4],
+    page_index: u32,
+) -> Result<BoxPts> {
     transform_box_with_margin(matrix, values, 0.01, page_index)
 }
 
-fn transform_box_with_margin(
+pub(crate) fn transform_box_with_margin(
     matrix: Matrix,
     values: [f64; 4],
     margin: f64,
@@ -7234,7 +7280,7 @@ fn transform_box_with_margin(
     Ok(bounds)
 }
 
-fn inflate_stroked_text_bounds(
+pub(crate) fn inflate_stroked_text_bounds(
     bounds: BoxPts,
     graphics: &GraphicsState,
     page_index: u32,
@@ -7245,7 +7291,7 @@ fn inflate_stroked_text_bounds(
     inflate_bounds_by_margins(bounds, x_margin, y_margin, page_index)
 }
 
-fn inflate_stroked_path_bounds(
+pub(crate) fn inflate_stroked_path_bounds(
     bounds: BoxPts,
     graphics: &GraphicsState,
     path: &PathGeometry,
@@ -7310,7 +7356,7 @@ fn normalized_box(values: [f64; 4], page_index: u32, label: &str) -> Result<BoxP
     Ok(bounds)
 }
 
-fn union_box(a: BoxPts, b: BoxPts) -> BoxPts {
+pub(crate) fn union_box(a: BoxPts, b: BoxPts) -> BoxPts {
     BoxPts {
         left: a.left.min(b.left),
         right: a.right.max(b.right),
@@ -7319,7 +7365,7 @@ fn union_box(a: BoxPts, b: BoxPts) -> BoxPts {
     }
 }
 
-fn intersect_box(a: BoxPts, b: BoxPts) -> Option<BoxPts> {
+pub(crate) fn intersect_box(a: BoxPts, b: BoxPts) -> Option<BoxPts> {
     let bounds = BoxPts {
         left: a.left.max(b.left),
         right: a.right.min(b.right),
@@ -7329,7 +7375,7 @@ fn intersect_box(a: BoxPts, b: BoxPts) -> Option<BoxPts> {
     bounds.is_finite_and_nonempty().then_some(bounds)
 }
 
-fn visible_graphics_bounds(
+pub(crate) fn visible_graphics_bounds(
     bounds: BoxPts,
     clip: ActiveClip,
     page_bounds: BoxPts,
@@ -7362,7 +7408,11 @@ fn move_to_next_line_unchecked(text: &mut TextObject, style: &TextStyle) {
     text.matrix = text.line_matrix;
 }
 
-fn operation_matrix(document: &Document, operation: &Operation, page_index: u32) -> Result<Matrix> {
+pub(crate) fn operation_matrix(
+    document: &Document,
+    operation: &Operation,
+    page_index: u32,
+) -> Result<Matrix> {
     require_operands(operation, 6, page_index)?;
     let values = operation
         .operands
@@ -7383,7 +7433,11 @@ fn operation_matrix(document: &Document, operation: &Operation, page_index: u32)
     Ok(matrix)
 }
 
-fn single_number(document: &Document, operation: &Operation, page_index: u32) -> Result<f64> {
+pub(crate) fn single_number(
+    document: &Document,
+    operation: &Operation,
+    page_index: u32,
+) -> Result<f64> {
     require_operands(operation, 1, page_index)?;
     number(
         document,
@@ -7393,7 +7447,11 @@ fn single_number(document: &Document, operation: &Operation, page_index: u32) ->
     )
 }
 
-fn two_numbers(document: &Document, operation: &Operation, page_index: u32) -> Result<[f64; 2]> {
+pub(crate) fn two_numbers(
+    document: &Document,
+    operation: &Operation,
+    page_index: u32,
+) -> Result<[f64; 2]> {
     require_operands(operation, 2, page_index)?;
     Ok([
         number(
@@ -7411,7 +7469,7 @@ fn two_numbers(document: &Document, operation: &Operation, page_index: u32) -> R
     ])
 }
 
-fn number_array<const N: usize>(
+pub(crate) fn number_array<const N: usize>(
     document: &Document,
     array: &[Object],
     page_index: u32,
@@ -7438,7 +7496,12 @@ fn cid_number(document: &Document, object: &Object, page_index: u32) -> Result<u
         .map_err(|_| unsupported(page_index, format!("CID {value} is outside 0..=65535")))
 }
 
-fn number(document: &Document, object: &Object, page_index: u32, label: &str) -> Result<f64> {
+pub(crate) fn number(
+    document: &Document,
+    object: &Object,
+    page_index: u32,
+    label: &str,
+) -> Result<f64> {
     let value = f64::from(
         deref(document, object)?
             .as_float()
@@ -7450,7 +7513,11 @@ fn number(document: &Document, object: &Object, page_index: u32, label: &str) ->
     Ok(value)
 }
 
-fn require_operands(operation: &Operation, expected: usize, page_index: u32) -> Result<()> {
+pub(crate) fn require_operands(
+    operation: &Operation,
+    expected: usize,
+    page_index: u32,
+) -> Result<()> {
     if operation.operands.len() != expected {
         return Err(unsupported(
             page_index,
@@ -7484,7 +7551,7 @@ fn is_text_only_operator(operator: &str) -> bool {
     )
 }
 
-fn is_replayable_graphics_operator(operator: &str) -> bool {
+pub(crate) fn is_replayable_graphics_operator(operator: &str) -> bool {
     matches!(
         operator,
         "G" | "g"
@@ -7506,7 +7573,7 @@ fn is_replayable_graphics_operator(operator: &str) -> bool {
     )
 }
 
-fn validate_marked_tag(
+pub(crate) fn validate_marked_tag(
     document: &Document,
     operation: &Operation,
     page_index: u32,
@@ -7618,7 +7685,7 @@ fn structure_tree_has_replacement_text(document: &Document) -> Result<bool> {
     Ok(false)
 }
 
-fn resource_entry<'a>(
+pub(crate) fn resource_entry<'a>(
     document: &'a Document,
     resources: Option<&'a Dictionary>,
     category: &[u8],
@@ -7657,7 +7724,7 @@ fn resource_entry<'a>(
     })
 }
 
-fn find_inherited<'a>(
+pub(crate) fn find_inherited<'a>(
     document: &'a Document,
     page_id: ObjectId,
     key: &[u8],
@@ -7683,7 +7750,7 @@ fn find_inherited<'a>(
     ))
 }
 
-fn deref<'a>(document: &'a Document, object: &'a Object) -> Result<&'a Object> {
+pub(crate) fn deref<'a>(document: &'a Document, object: &'a Object) -> Result<&'a Object> {
     document
         .dereference(object)
         .map(|(_, object)| object)
@@ -7694,7 +7761,7 @@ fn deref<'a>(document: &'a Document, object: &'a Object) -> Result<&'a Object> {
         })
 }
 
-fn unsupported(page_index: u32, message: impl Into<String>) -> PdfCoreError {
+pub(crate) fn unsupported(page_index: u32, message: impl Into<String>) -> PdfCoreError {
     PdfCoreError::Unsupported(format!("page {page_index}: {}", message.into()))
 }
 
