@@ -20,7 +20,8 @@
 //!
 //! Each page also says whether it needs recognition: it has no visible text but
 //! draws something (images, vector drawings such as outlined text, annotation
-//! appearances) or could not be read. `image_available` is false when no image
+//! appearances), its visible images cover at least a quarter of the page (a
+//! scanned body with a native text header), or it could not be read. `image_available` is false when no image
 //! on such a page can be returned, so the page never looks blank or finished.
 
 use std::io::Read;
@@ -251,7 +252,8 @@ pub struct PageImages {
     /// Set when the page could not be read.
     pub failure: Option<PageFailure>,
     pub has_visible_text: bool,
-    /// No visible text, but something is drawn, or the page could not be read.
+    /// No visible text but something is drawn, images cover at least a
+    /// quarter of the page, or the page could not be read.
     pub needs_recognition: bool,
     /// At least one image has status `ok`.
     pub image_available: bool,
@@ -334,7 +336,7 @@ pub fn page_images(pdf: &[u8], options: &PageImagesOptions) -> Result<DocumentIm
             geometry: Some(scan.geometry),
             failure: None,
             has_visible_text: summary.has_visible_text,
-            needs_recognition: !summary.has_visible_text && !summary.empty,
+            needs_recognition: summary.needs_recognition,
             image_available,
             empty: summary.empty,
             images,

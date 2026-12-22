@@ -244,7 +244,9 @@ reader cannot prove gives `failure` (`unsupported`, `too_large` or
 of failing the call; document problems (not a PDF, password, too many pages)
 fail the call as usual. `needsRecognition` is true for a page without visible
 text that draws anything (pictures, vector drawings such as outlined text,
-annotation appearances); with `imageAvailable: false` no picture on it can be
+annotation appearances), and for a page whose visible pictures cover at least a
+quarter of it even when it has some visible text (a scanned body with a native
+header); with `imageAvailable: false` no picture on it can be
 returned, so the page must not be treated as blank or finished. `empty` is true
 only for a page that draws nothing visible.
 

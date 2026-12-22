@@ -70,6 +70,10 @@ const MAX_PATH_POINTS: usize = 4_096;
 /// Most exact clipping paths one graphics state keeps; further ones keep only
 /// their bounds.
 const MAX_CLIP_PATHS: usize = 32;
+/// A page whose visible images cover at least this share of it needs
+/// recognition even with some visible text: a scanned body with a native
+/// header or footer.
+pub(crate) const RECOGNITION_IMAGE_SHARE: f64 = 0.25;
 /// Most glyph-against-clip-edge checks on one page.
 const MAX_CLIP_CHECKS_PER_PAGE: u64 = 50_000_000;
 /// A glyph this close to a clipping path's edge may show.
@@ -235,7 +239,9 @@ pub struct PageText {
     /// The page shows images and no visible text.
     pub image_only: bool,
     /// The page shows something but no readable text (images, drawings,
-    /// outlined text or glyphs without Unicode), or could not be read.
+    /// outlined text or glyphs without Unicode), its images cover at least a
+    /// quarter of the page (a scanned body with a native text header), or it
+    /// could not be read.
     pub needs_recognition: bool,
     /// Nothing visible is drawn on the page.
     pub empty: bool,
@@ -337,7 +343,7 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                     text,
                     has_visible_text: summary.has_visible_text,
                     image_only: !summary.has_visible_text && summary.visible_images > 0,
-                    needs_recognition: !summary.has_visible_text && !summary.empty,
+                    needs_recognition: summary.needs_recognition,
                     empty: summary.empty,
                     visible_images: summary.visible_images,
                     left_out: summary.left_out,
@@ -767,6 +773,9 @@ impl ScannedImage {
 
 pub(crate) struct PageSummary {
     pub(crate) has_visible_text: bool,
+    /// Draws something and has no visible text, or its images cover at least
+    /// [`RECOGNITION_IMAGE_SHARE`] of the page (a scan with a native header).
+    pub(crate) needs_recognition: bool,
     pub(crate) empty: bool,
     pub(crate) visible_images: u64,
     pub(crate) left_out: LeftOutText,
@@ -813,12 +822,67 @@ impl PageScan {
             }
         }
         let visible_images = self.images.len() as u64;
+        let empty = !visible_glyphs && visible_images == 0 && !self.other_content;
         PageSummary {
             has_visible_text,
-            empty: !visible_glyphs && visible_images == 0 && !self.other_content,
+            needs_recognition: !empty
+                && (!has_visible_text || self.image_share() >= RECOGNITION_IMAGE_SHARE),
+            empty,
             visible_images,
             left_out,
         }
+    }
+
+    /// The share (0 to 1) of the page box that visible images cover, by the
+    /// union of their placed boxes, so overlapping images count once.
+    fn image_share(&self) -> f64 {
+        let page = self.geometry.bounds();
+        let page_area = f64::from(page.right - page.left) * f64::from(page.top - page.bottom);
+        if !page_area.is_finite() || page_area <= 0.0 {
+            return 0.0;
+        }
+        let boxes: Vec<BoxPts> = self
+            .images
+            .iter()
+            .filter_map(|image| rp::intersect_box(image.placed, page))
+            .collect();
+        let mut edges: Vec<f32> = boxes.iter().flat_map(|b| [b.left, b.right]).collect();
+        edges.sort_by(f32::total_cmp);
+        edges.dedup();
+        let mut covered = 0.0f64;
+        let mut spans: Vec<(f32, f32)> = Vec::new();
+        for slab in edges.windows(2) {
+            let (left, right) = (slab[0], slab[1]);
+            spans.clear();
+            spans.extend(
+                boxes
+                    .iter()
+                    .filter(|b| b.left <= left && b.right >= right)
+                    .map(|b| (b.bottom, b.top)),
+            );
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut height = 0.0f64;
+            let mut current: Option<(f32, f32)> = None;
+            for &(bottom, top) in &spans {
+                match current {
+                    Some((start, end)) if bottom <= end => current = Some((start, end.max(top))),
+                    _ => {
+                        if let Some((start, end)) = current {
+                            height += f64::from(end - start);
+                        }
+                        current = Some((bottom, top));
+                    }
+                }
+            }
+            if let Some((start, end)) = current {
+                height += f64::from(end - start);
+            }
+            covered += f64::from(right - left) * height;
+            if covered >= page_area {
+                break;
+            }
+        }
+        (covered / page_area).min(1.0)
     }
 
     /// The visible text in content order.
