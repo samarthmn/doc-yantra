@@ -125,13 +125,21 @@ export interface PageText {
     hasVisibleText: boolean;
     /** No visible text, but at least one visible image. */
     imageOnly: boolean;
-    /** No visible text, and the page draws something or could not be read. */
+    /**
+     * No visible text and the page draws something, its images cover at least
+     * a quarter of the page (a scan with a native header), or it could not be
+     * read.
+     */
     needsRecognition: boolean;
     /** Draws nothing visible at all. */
     empty: boolean;
     visibleImages: number;
     /** Glyphs left out of `text`. */
     leftOut: {
+        /**
+         * Invisible render mode, transparent paint, zero size, hidden optional
+         * content, or filled in plain white with nothing painted behind it.
+         */
         invisible: number;
         clipped: number;
         covered: number;

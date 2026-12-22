@@ -287,7 +287,8 @@ export interface PageTextPage {
   visibleImages: number;
   /** Glyphs left out of `text`. */
   leftOut: {
-    /** Invisible render mode, transparent paint, zero size, hidden optional content. */
+    /** Invisible render mode, transparent paint, zero size, hidden optional
+     * content, or filled in plain white with nothing painted behind it. */
     invisible: number;
     clipped: number;
     /** Under a later opaque rectangle or image. */

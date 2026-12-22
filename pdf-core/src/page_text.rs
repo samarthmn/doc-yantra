@@ -78,6 +78,10 @@ pub(crate) const RECOGNITION_IMAGE_SHARE: f64 = 0.25;
 const MAX_CLIP_CHECKS_PER_PAGE: u64 = 50_000_000;
 /// A glyph this close to a clipping path's edge may show.
 const CLIP_EDGE_MARGIN: f64 = 0.01;
+/// Painted areas kept per page to judge white text (DK-82 N2). Past this, or
+/// past [`MAX_PAINT_CHECKS_PER_PAGE`], white text is returned as visible.
+const MAX_PAINTS_PER_PAGE: usize = 20_000;
+const MAX_PAINT_CHECKS_PER_PAGE: u64 = 50_000_000;
 
 /// Which pages to read and which regions to query.
 #[derive(Debug, Clone, Default)]
@@ -211,7 +215,8 @@ impl PageFailure {
 /// Counts of glyphs left out of a page's text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LeftOutText {
-    /// Invisible mode, transparent, zero-size or hidden optional content.
+    /// Invisible mode, transparent, zero-size or hidden optional content, or
+    /// filled in white on the plain page with nothing painted behind it.
     pub invisible: u64,
     /// Outside the clipping path.
     pub clipped: u64,
@@ -517,6 +522,9 @@ impl LoadedPdf {
             left_out_images: 0,
             covers: Vec::new(),
             clip_checks: 0,
+            paints: Vec::new(),
+            paint_checks: 0,
+            paints_unknown: false,
             other_content: false,
             form_stack: Vec::new(),
         };
@@ -1286,6 +1294,12 @@ struct Scanner<'a> {
     left_out_images: u64,
     covers: Vec<(u64, BoxPts)>,
     clip_checks: u64,
+    /// Bounds of everything drawn so far that is not white: paths, images,
+    /// shadings and glyphs. White text over none of them is on the plain page.
+    paints: Vec<BoxPts>,
+    paint_checks: u64,
+    /// Too much was drawn to judge white text: it stays visible.
+    paints_unknown: bool,
     other_content: bool,
     form_stack: Vec<ObjectId>,
 }
@@ -1560,6 +1574,22 @@ impl Scanner<'_> {
                         if fill_shows || stroke_shows {
                             self.other_content = true;
                         }
+                        // Paint behind later white text: anything but a plain
+                        // white fill (a pattern or a blend mode can show).
+                        let fill_paints = fills
+                            && state.fill_alpha > 0.0
+                            && (!state.fill_white || state.fill_pattern || !state.blend_normal);
+                        if (fill_paints || stroke_shows)
+                            && let Some(painted) = bounds.and_then(|bounds| {
+                                rp::visible_graphics_bounds(
+                                    bounds,
+                                    state.graphics.clip,
+                                    self.page_bounds,
+                                )
+                            })
+                        {
+                            self.add_paint(painted);
+                        }
                         if fills
                             && state.paints_opaque()
                             && !state.fill_pattern
@@ -1574,13 +1604,11 @@ impl Scanner<'_> {
                 "n" => finish_path(&mut state, &mut path, &mut outline),
                 "sh" => {
                     if !hidden_now
-                        && state
-                            .graphics
-                            .clip
-                            .conservative_bounds(self.page_bounds)
-                            .is_some()
+                        && let Some(painted) =
+                            state.graphics.clip.conservative_bounds(self.page_bounds)
                     {
                         self.other_content = true;
+                        self.add_paint(painted);
                     }
                 }
                 "gs" => self.apply_ext_gstate(resources, operation, &mut state)?,
@@ -1831,8 +1859,10 @@ impl Scanner<'_> {
         }
         let zero_size = style.size == 0.0;
         let mut codes: Vec<(CodeKey, rp::GlyphCell)> = Vec::new();
+        let type3;
         {
             let metrics = fonts.get(&font_name)?;
+            type3 = metrics.is_type3();
             metrics.for_each_code(bytes, page_index, |code| {
                 let key = CodeKey {
                     len: (code.end - code.start) as u8,
@@ -1872,6 +1902,16 @@ impl Scanner<'_> {
             !((fill_used && state.fill_alpha > 0.0) || (stroke_used && state.stroke_alpha > 0.0));
         let degenerate_style = zero_size || style.horizontal_scale == 0.0;
         let invisible_style = hidden || mode == 3 || mode == 7 || transparent || degenerate_style;
+        // Filled (not stroked) in plain white: hidden when nothing is painted
+        // behind it, as the page itself is white (DK-82 N2). Any other colour
+        // space, a pattern or a blend mode is not judged.
+        let white_text = fill_used
+            && !stroke_used
+            && !type3
+            && state.fill_white
+            && !state.fill_pattern
+            && state.blend_normal
+            && state.fill_family != ColorFamily::Other;
         let glyph_text = fonts.glyph_text(&font_name);
         for (key, cell) in codes {
             let transform = state.graphics.ctm.concat(text.matrix);
@@ -1889,9 +1929,18 @@ impl Scanner<'_> {
                 || self.outside_clip_paths(bounds, &state.clip_paths)?
             {
                 GlyphVisibility::Clipped
+            } else if white_text && !self.painted_behind(bounds) {
+                GlyphVisibility::Invisible
             } else {
                 GlyphVisibility::Visible
             };
+            if visibility == GlyphVisibility::Visible
+                && !white_text
+                && let Some(painted) =
+                    rp::visible_graphics_bounds(bounds, state.graphics.clip, self.page_bounds)
+            {
+                self.add_paint(painted);
+            }
             let glyph_string = glyph_text.get(&key).map(String::as_str).filter(|text| {
                 !text.is_empty() && !text.chars().any(|c| c == '\0' || c == '\u{FFFD}')
             });
@@ -1968,6 +2017,48 @@ impl Scanner<'_> {
             }
         }
         Ok(false)
+    }
+
+    /// Records an area drawn in something other than plain white.
+    fn add_paint(&mut self, painted: BoxPts) {
+        if self.paints_unknown {
+            return;
+        }
+        if self.paints.len() >= MAX_PAINTS_PER_PAGE {
+            self.paints_unknown = true;
+            self.paints = Vec::new();
+            return;
+        }
+        self.paints.push(painted);
+    }
+
+    /// Whether anything not white was drawn under the middle of a glyph box
+    /// (the box shrunk by a tenth on each side, as for covers). True when
+    /// that cannot be told, so the glyph stays visible.
+    fn painted_behind(&mut self, bounds: BoxPts) -> bool {
+        if self.paints_unknown {
+            return true;
+        }
+        let Some(visible) = rp::intersect_box(bounds, self.page_bounds) else {
+            return true;
+        };
+        let dx = 0.1 * (visible.right - visible.left);
+        let dy = 0.1 * (visible.top - visible.bottom);
+        let inner = BoxPts {
+            left: visible.left + dx,
+            right: visible.right - dx,
+            bottom: visible.bottom + dy,
+            top: visible.top - dy,
+        };
+        self.paint_checks = self.paint_checks.saturating_add(self.paints.len() as u64);
+        if self.paint_checks > MAX_PAINT_CHECKS_PER_PAGE {
+            self.paints_unknown = true;
+            self.paints = Vec::new();
+            return true;
+        }
+        self.paints
+            .iter()
+            .any(|paint| paint.intersects(inner.left, inner.right, inner.bottom, inner.top))
     }
 
     fn add_cover(&mut self, rect: BoxPts) -> Result<()> {
@@ -2077,6 +2168,11 @@ impl Scanner<'_> {
             matrix,
             placed,
         });
+        if let Some(painted) =
+            rp::visible_graphics_bounds(placed, state.graphics.clip, self.page_bounds)
+        {
+            self.add_paint(painted);
+        }
         if state.paints_opaque()
             && !image_has_transparency(self.document, &stream.dict)
             && let Some(rect) = exact_box(matrix, [0.0, 0.0, 1.0, 1.0])

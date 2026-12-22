@@ -411,6 +411,19 @@ pub(crate) struct FontMetrics {
 }
 
 impl FontMetrics {
+    /// A Type 3 font: its glyph procedures may set their own colours, so the
+    /// fill colour does not say how a glyph looks. Only Type 3 fonts list
+    /// their valid codes.
+    pub(crate) fn is_type3(&self) -> bool {
+        matches!(
+            self.widths,
+            FontWidths::Simple {
+                valid_codes: Some(_),
+                ..
+            }
+        )
+    }
+
     pub(crate) fn writing_mode(&self) -> WritingMode {
         match &self.widths {
             FontWidths::Simple { .. } => WritingMode::Horizontal,

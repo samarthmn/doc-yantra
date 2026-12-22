@@ -238,7 +238,12 @@ sees is returned: text drawn invisibly (render mode 3 or 7, transparent paint,
 zero size, hidden optional content), clipped away (straight-line clipping
 paths are applied exactly, under the nonzero or even-odd rule), outside the
 page box or under a later opaque rectangle (drawn with `re` or as a closed
-four-corner path) or picture is left out and counted. A page the
+four-corner path) or picture is left out and counted. Text filled in plain
+white (gray, RGB or CMYK, normal blending, not a Type 3 font) with nothing
+drawn behind it is on the plain page and counted as invisible; white text over
+any shape, picture, shading or other text is returned, and so is anything the
+reader cannot judge. Region queries still count every glyph, hidden or not,
+in `glyphCount`. A page the
 reader cannot prove gives `failure` (`unsupported`, `too_large` or
 `unreadable`, with the engine error code) and `needsRecognition: true` instead
 of failing the call; document problems (not a PDF, password, too many pages)
