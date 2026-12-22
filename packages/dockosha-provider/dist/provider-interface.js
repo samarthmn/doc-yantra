@@ -36,5 +36,7 @@ exports.PROVIDER_OPERATIONS = [
     "conversion",
     "office_conversion",
     "probe",
+    "page_text",
+    "page_images",
 ];
 //# sourceMappingURL=provider-interface.js.map

@@ -6,7 +6,11 @@ import {
   csvToPdf,
   markdownToPdf,
   mergeAndWatermark,
+  mapPageRegion,
   pageCount,
+  pageImage,
+  pageImages,
+  pageText,
   probePdfEngine,
   redactPdfWithReport,
 } from "./pdf-core.js";
@@ -44,4 +48,8 @@ export const createProvider = (): DocumentProcessingProvider => ({
   officeToPdf,
   redactPdfWithReport,
   probe: probePdfEngine,
+  pageText,
+  pageImages,
+  pageImage,
+  mapPageRegion,
 });
