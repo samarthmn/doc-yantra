@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "da5687af559b208b45f6055889e55d75a504348babf2aa9eab6dd45ed3b5c2ff",
-  "fileCount": 50,
-  "artifactHash": "8da95a6b0e7493a50bebd709235f2901cd2a4e704f8774104dfb178b94a84260",
+  "sourceHash": "1f4fa798d2d3ad89ad12466c832bfd0f6449493ea279ca5f007deb6379e3f5e1",
+  "fileCount": 52,
+  "artifactHash": "fbf11a4e25534068cc536075ab5c2f5e1dfd649ac51ff9c33948bbb06da448aa",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -22,8 +22,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "d45d54bc348c837f0739a61c84f79512182196d0860e14739a8df1bab5d84065",
-      "byteLength": 5011
+      "sha256": "f744bf11778d6c9322a34f9d6ac3e2a90079643f5d27ad5358deefc31a1d17f7",
+      "byteLength": 5072
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -57,23 +57,23 @@
     },
     {
       "path": "pdf_core_wasm.d.ts",
-      "sha256": "1cfcf390bfb5dd8ef095999b63e82088a1da9f51e5d40bf7522621020331d420",
-      "byteLength": 4927
+      "sha256": "fee6145d444d8a70e60929dba873d459cc464792697f36301517ab8682f6a124",
+      "byteLength": 7204
     },
     {
       "path": "pdf_core_wasm.js",
-      "sha256": "5dceae0748902f4bd039e5f2b785e89a284e8aff496ba63862f19bc95abd9a2d",
-      "byteLength": 27481
+      "sha256": "2dbe939bed2d0e9282afc0f3ead3c15954bf05214764f536f93039f8f24d69b8",
+      "byteLength": 31986
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "26353010b6596d8d1d8853d8f91f8fa1b5e4e9f5d04596be275a53a6f47b66a6",
-      "byteLength": 6822692
+      "sha256": "aa6adc2f1c83b70b777747bff7ae3e27445f29f157b1e13fee18b133dee6ee66",
+      "byteLength": 7059871
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
-      "byteLength": 2712
+      "sha256": "9cacfac997519de348a628864112359bd2c0c4bd9db08ecec9ab6319df4be4e4",
+      "byteLength": 3091
     },
     {
       "path": "web/package.json",
@@ -82,18 +82,18 @@
     },
     {
       "path": "web/pdf_core_wasm.d.ts",
-      "sha256": "80443b4b5c56359660177d800cfb08a4771a334faa7152624af0730484492865",
-      "byteLength": 8582
+      "sha256": "bae84ab6399a004b6f24336755cd83e3645d89ff26ee99c3f095945f45fb1f23",
+      "byteLength": 11238
     },
     {
       "path": "web/pdf_core_wasm.js",
-      "sha256": "5c14976e683b8a62921c8b86d9485706efb717b8aada79db3ff140eea605329c",
-      "byteLength": 30032
+      "sha256": "fc59dae76a577a22db36e674f94e69051d3ee9e17637553054b27acb0cc01de7",
+      "byteLength": 34423
     },
     {
       "path": "web/pdf_core_wasm_bg.wasm.d.ts",
-      "sha256": "c1a45d30b3f51c2429879eb3b50ad56ba299945748a53cf2a97feb6d2c852437",
-      "byteLength": 2712
+      "sha256": "9cacfac997519de348a628864112359bd2c0c4bd9db08ecec9ab6319df4be4e4",
+      "byteLength": 3091
     },
     {
       "path": "worker-client.cjs",
@@ -107,18 +107,18 @@
     },
     {
       "path": "worker-ops.cjs",
-      "sha256": "ca9fac9a446d0becf1f32943fb55e780cedd642ecfe772e394ad605fb0726ff9",
-      "byteLength": 1869
+      "sha256": "1e4fd26e5d4a35a9504995c5db8f1276ae05931f4bca5fe0da47347c26180e82",
+      "byteLength": 2180
     },
     {
       "path": "worker.d.ts",
-      "sha256": "23a3562ea61d38252f6c5102b91477bd1125fec1ab0489924aeb845dcdfef2e2",
-      "byteLength": 8387
+      "sha256": "8db5a5210c85578fae496d4dc8dcef6ae0242200b3987762912f350ea7dccdde",
+      "byteLength": 14989
     },
     {
       "path": "worker.js",
-      "sha256": "4277b3d08c821249a88da794ef244625def1e2d9a5dbda7568942c2c1e77dd1b",
-      "byteLength": 20698
+      "sha256": "767c1215d7a182555d7a692833e3500e7bfb4f3c6fac32468fe1bb2c7bd8c70e",
+      "byteLength": 21510
     }
   ]
 }

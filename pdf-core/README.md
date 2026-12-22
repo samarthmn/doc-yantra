@@ -18,6 +18,8 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
 | `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
 | `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
+| `page_text` | visible text per page (redaction's font decoding), with what was left out (invisible, clipped, covered, outside the page, unmapped), page box and rotation, recognition flags, and text inside displayed-percentage regions |
+| `page_images` | embedded pictures per page with pixel size and placement; JPEG passed through, Flate/raw samples as PNG, undecodable formats `unreadable`, limits `too_large`; region mapping between displayed-page percent, PDF points and image pixels |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
 

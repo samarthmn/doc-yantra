@@ -511,6 +511,25 @@ function createPdfEngineWorker(options = {}) {
       return { images, optionsJson };
       });
     },
+    pageText(input) {
+      return invokeValidated(client, 'pageText', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true));
+    },
+    pageImages(input) {
+      return invokeValidated(client, 'pageImages', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, true));
+    },
+    pageImage(input) {
+      return invokeValidated(client, 'pageImage', input,
+        (invocation, snapshot) => validatePdfOptions(invocation, snapshot, false));
+    },
+    mapPageRegion(input) {
+      return invokeValidated(client, 'mapPageRegion', input, (invocation, snapshot) => {
+      const { optionsJson } = snapshot;
+      parseBoundedJson(optionsJson, 'optionsJson', MAX_OPTIONS_JSON_BYTES, invocation, 'object');
+      return { optionsJson };
+      });
+    },
     close: () => client.close(),
     engineVersion: () => client.engineVersion(),
   };

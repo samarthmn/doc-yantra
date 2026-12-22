@@ -43,8 +43,9 @@ pub const MAX_PIXELS_CEILING: u64 = 100_000_000;
 pub const DEFAULT_MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// Highest byte limit a caller may set.
 pub const MAX_IMAGE_BYTES_CEILING: usize = 64 * 1024 * 1024;
-/// Most images one manifest lists.
-pub const MAX_IMAGES_PER_CALL: usize = 2_000;
+/// Most images one manifest lists (keeps a full manifest inside the worker's
+/// 100,000 property/item output bound).
+pub const MAX_IMAGES_PER_CALL: usize = 1_000;
 /// Largest indexed colour lookup table read (256 entries of 4 components).
 const MAX_LOOKUP_BYTES: usize = 1024;
 
