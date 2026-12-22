@@ -584,7 +584,35 @@ fn placement_matrix(image: &ImagePlacement) -> Result<(Matrix, Matrix)> {
     Ok((matrix, inverse))
 }
 
-/// PDF points to the image pixels they cover, clamped to the image.
+/// A pixel edge this close to a whole pixel is that pixel's edge: the
+/// floating-point error of mapping through points, percent and rotation, which
+/// must not widen a region by a pixel or shift it.
+const PIXEL_EDGE_EPSILON: f64 = 1e-6;
+
+/// The first pixel a region starting at `value` touches.
+fn start_edge(value: f64) -> f64 {
+    let whole = value.round();
+    if (value - whole).abs() <= PIXEL_EDGE_EPSILON {
+        whole
+    } else {
+        value.floor()
+    }
+}
+
+/// The pixel edge after the last pixel a region ending at `value` touches.
+fn end_edge(value: f64) -> f64 {
+    let whole = value.round();
+    if (value - whole).abs() <= PIXEL_EDGE_EPSILON {
+        whole
+    } else {
+        value.ceil()
+    }
+}
+
+/// PDF points to the image pixels they cover, clamped to the image. Each
+/// rectangle edge is mapped on its own (start edges down, end edges up, both
+/// snapped to a whole pixel within floating-point error), so a pixel region
+/// maps back to the same pixels on every page rotation.
 pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Option<PixelRect>> {
     let (_, inverse) = placement_matrix(image)?;
     let width = f64::from(image.pixel_width);
@@ -610,10 +638,10 @@ pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Optio
             "region is outside supported precision".to_string(),
         ));
     }
-    let x0 = left.clamp(0.0, width).floor();
-    let x1 = right.clamp(0.0, width).ceil();
-    let y0 = top.clamp(0.0, height).floor();
-    let y1 = bottom.clamp(0.0, height).ceil();
+    let x0 = start_edge(left.clamp(0.0, width));
+    let x1 = end_edge(right.clamp(0.0, width));
+    let y0 = start_edge(top.clamp(0.0, height));
+    let y1 = end_edge(bottom.clamp(0.0, height));
     if x1 <= x0 || y1 <= y0 {
         return Ok(None);
     }
