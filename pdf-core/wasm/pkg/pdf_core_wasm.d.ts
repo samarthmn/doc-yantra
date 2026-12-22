@@ -42,6 +42,19 @@ export function images_to_pdf(images: Uint8Array[], options_json: string): Uint8
 export function init(): void;
 
 /**
+ * Maps a region between displayed-page percent (`{left, top, width,
+ * height}`, top-left origin), PDF points (`{left, bottom, width, height}`)
+ * and image pixels (`{x, y, width, height}`, top-left origin). Options:
+ * `{"page": {"box": {left, bottom, width, height}, "rotation": 0 | 90 | 180
+ * | 270}, "image"?: {"matrix": [a, b, c, d, e, f], "pixelWidth",
+ * "pixelHeight"}, "from": "percent" | "points" | "pixels", "region": {...}}`
+ * (`page` and `image` as returned by `page_images`). Result: `{percent,
+ * points, pixels}`; `pixels` is `null` without an image or when the region
+ * misses it.
+ */
+export function map_page_region(options_json: string): any;
+
+/**
  * Markdown → PDF (replaces the md→HTML→Chromium route).
  */
 export function markdown_to_pdf(markdown: string): Uint8Array;
@@ -58,6 +71,37 @@ export function merge_pdfs(pdfs: Uint8Array[], watermark_json?: string | null, w
  * Page count of a PDF (errors on invalid/encrypted documents).
  */
 export function page_count(pdf: Uint8Array): number;
+
+/**
+ * Returns one image with its bytes. Options: `{"pageIndex", "imageIndex",
+ * "maxPixels"?, "maxImageBytes"?}` (indexes as listed by `page_images`).
+ * Result: `{pageIndex, page, image, bytes}`; `bytes` is a `Uint8Array` of
+ * JPEG or PNG data when `image.status` is `ok`, otherwise `null`.
+ */
+export function page_image(pdf: Uint8Array, options_json: string): any;
+
+/**
+ * Lists the images each page draws, without bytes. Options (each optional):
+ * `{"pageIndexes": [0], "maxPixels": 50000000, "maxImageBytes": 33554432}`
+ * (zero-based pages, default all, at most 2,000 pages and 1,000 images per
+ * call). Result: `{pageCount, pages: [{pageIndex, page, failure,
+ * hasVisibleText, needsRecognition, imageAvailable, empty, images: [...],
+ * leftOutImages}]}`; each image has `status` `ok` | `unreadable` |
+ * `too_large` and, when not ok, a `reason`.
+ */
+export function page_images(pdf: Uint8Array, options_json: string): any;
+
+/**
+ * Reads the visible text of each page. Options (each optional):
+ * `{"pageIndexes": [0, 1], "regions": [{"pageIndex", "left", "top",
+ * "width", "height"}]}` — zero-based pages (default all, at most 2,000 per
+ * call) and up to 800 displayed-percent regions on those pages whose text is
+ * also returned. Result: `{pageCount, pages: [{pageIndex, page, failure,
+ * text, hasVisibleText, imageOnly, needsRecognition, empty, visibleImages,
+ * leftOut: {invisible, clipped, covered, outsidePage, unmapped}}], regions:
+ * [{index, pageIndex, failure, text, glyphCount, hiddenGlyphCount}]}`.
+ */
+export function page_text(pdf: Uint8Array, options_json: string): any;
 
 /**
  * Permanently redacts service-compatible percentage areas from a PDF.

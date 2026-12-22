@@ -215,7 +215,47 @@ Limits and errors:
   file that opens without a password.
 - A damaged PDF gives `malformed_container`.
 
-There is no text export: read a PDF's text with pdf.js.
+### Page text, page images and region mapping
+
+The Node and browser builds export `page_text(pdf, options_json)`,
+`page_images(pdf, options_json)`, `page_image(pdf, options_json)` and
+`map_page_region(options_json)`; the worker offers the same as `pageText`,
+`pageImages`, `pageImage` (input `{ pdf, optionsJson }`) and `mapPageRegion`
+(input `{ optionsJson }`). Result shapes are typed in `worker.d.ts`
+(`PageTextResult`, `PageImagesResult`, `PageImageResult`,
+`MapPageRegionResult`). Pages here are **zero-based** (`pageIndexes`,
+`pageIndex`), like redaction areas; unknown option keys are refused.
+
+| Export | Options | Returns |
+| --- | --- | --- |
+| `page_text` | `pageIndexes` (default all, at most 2,000), `regions`: up to 800 `{ pageIndex, left, top, width, height }` in displayed-page percent on those pages | `{ pageCount, pages, regions }`; each page has `page` (box in points, rotation, displayed size), `failure`, `text`, `hasVisibleText`, `imageOnly`, `needsRecognition`, `empty`, `visibleImages` and `leftOut` counts (`invisible`, `clipped`, `covered`, `outsidePage`, `unmapped`); each region its visible `text`, `glyphCount`, `hiddenGlyphCount` |
+| `page_images` | `pageIndexes` (default all, at most 2,000 pages and 1,000 images), `maxPixels` (default 50,000,000, at most 100,000,000), `maxImageBytes` (default 32 MiB, at most 64 MiB) | `{ pageCount, pages }`; each page has `page`, `failure`, `hasVisibleText`, `needsRecognition`, `imageAvailable`, `empty`, `images` and `leftOutImages`; each image its pixel size, `matrix`, `points` and `percent` placement, `status` (`ok`, `unreadable`, `too_large`), `reason`, `format`, `mimeType` |
+| `page_image` | `pageIndex`, `imageIndex` (from `page_images`), `maxPixels`, `maxImageBytes` | `{ pageIndex, page, image, bytes }`; `bytes` is JPEG or PNG when `image.status` is `ok`, otherwise `null` |
+| `map_page_region` | `page` (`{ box, rotation }`), optional `image` (`{ matrix, pixelWidth, pixelHeight }`; the objects `page_images` returns may be passed as they are), `from`: `percent`, `points` or `pixels`, and `region` in that system | `{ percent, points, pixels }`; `pixels` is `null` without an image or when the region misses it |
+
+Text is read with the same font decoding as redaction and only what a reader
+sees is returned: text drawn invisibly (render mode 3 or 7, transparent paint,
+zero size, hidden optional content), clipped away, outside the page box or
+under a later opaque rectangle or picture is left out and counted. A page the
+reader cannot prove gives `failure` (`unsupported`, `too_large` or
+`unreadable`, with the engine error code) and `needsRecognition: true` instead
+of failing the call; document problems (not a PDF, password, too many pages)
+fail the call as usual. `needsRecognition` is true for a page without visible
+text that draws anything (pictures, vector drawings such as outlined text,
+annotation appearances); with `imageAvailable: false` no picture on it can be
+returned, so the page must not be treated as blank or finished. `empty` is true
+only for a page that draws nothing visible.
+
+Pictures come from image XObjects (also inside Form XObjects) and inline
+images. JPEG data is passed through unchanged; Flate, ASCII hex, ASCII 85,
+run-length and unfiltered samples in gray, RGB, CMYK, ICC-based, calibrated or
+indexed colour, and 1-bit masks, are returned as PNG. CMYK becomes RGB by the
+plain formula, and masks are not applied (`hasMask`). JBIG2, JPEG 2000, CCITT,
+LZW and Crypt data, Lab, Separation, DeviceN and Pattern colour, JPEG with a
+non-default `/Decode` and damaged data give `unreadable` with a `reason`; a
+picture over the pixel or byte limit gives `too_large`. Neither carries bytes.
+The engine has no renderer: a page whose content is not one picture cannot be
+returned as a whole-page picture.
 
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.29`

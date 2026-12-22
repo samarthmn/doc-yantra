@@ -1,11 +1,12 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.pageCount = exports.probePdfEngine = exports.redactPdfWithReport = exports.markdownToPdf = exports.csvToPdf = exports.mergeAndWatermark = void 0;
+exports.mapPageRegion = exports.pageImage = exports.pageImages = exports.pageText = exports.pageCount = exports.probePdfEngine = exports.redactPdfWithReport = exports.markdownToPdf = exports.csvToPdf = exports.mergeAndWatermark = void 0;
 const node_module_1 = require("node:module");
 const node_perf_hooks_1 = require("node:perf_hooks");
 const zod_1 = require("zod");
 const constants_js_1 = require("./constants.js");
 const engine_errors_js_1 = require("./engine-errors.js");
+const provider_interface_js_1 = require("./provider-interface.js");
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isPdfWorkerModule = (value) => isRecord(value) && typeof value.createPdfEngineWorker === "function";
 const binaryOutputSchema = zod_1.z.instanceof(Uint8Array);
@@ -24,6 +25,127 @@ const redactionReportSchema = zod_1.z.object({
         }),
     ]))
         .max(1_024),
+});
+const count = zod_1.z.number().int().nonnegative();
+const finite = zod_1.z.number().finite();
+const pageFailureSchema = zod_1.z
+    .object({
+    kind: zod_1.z.enum(["unsupported", "too_large", "unreadable"]),
+    code: zod_1.z.enum(provider_interface_js_1.PROVIDER_ERROR_CODES),
+    message: zod_1.z.string().max(1_024),
+})
+    .nullable();
+const pageGeometrySchema = zod_1.z.object({
+    box: zod_1.z.object({
+        left: finite,
+        bottom: finite,
+        width: finite.positive(),
+        height: finite.positive(),
+    }),
+    rotation: zod_1.z.union([
+        zod_1.z.literal(0),
+        zod_1.z.literal(90),
+        zod_1.z.literal(180),
+        zod_1.z.literal(270),
+    ]),
+    displayedWidth: finite.positive(),
+    displayedHeight: finite.positive(),
+});
+const percentSchema = zod_1.z.object({
+    left: finite,
+    top: finite,
+    width: finite,
+    height: finite,
+});
+const pointsSchema = zod_1.z.object({
+    left: finite,
+    bottom: finite,
+    width: finite,
+    height: finite,
+});
+const pixelsSchema = zod_1.z.object({
+    x: count,
+    y: count,
+    width: count,
+    height: count,
+});
+const pageTextSchema = zod_1.z.object({
+    pageCount: zod_1.z.number().int().positive(),
+    pages: zod_1.z
+        .array(zod_1.z.object({
+        pageIndex: count,
+        page: pageGeometrySchema.nullable(),
+        failure: pageFailureSchema,
+        text: zod_1.z.string(),
+        hasVisibleText: zod_1.z.boolean(),
+        imageOnly: zod_1.z.boolean(),
+        needsRecognition: zod_1.z.boolean(),
+        empty: zod_1.z.boolean(),
+        visibleImages: count,
+        leftOut: zod_1.z.object({
+            invisible: count,
+            clipped: count,
+            covered: count,
+            outsidePage: count,
+            unmapped: count,
+        }),
+    }))
+        .max(2_000),
+    regions: zod_1.z
+        .array(zod_1.z.object({
+        index: count,
+        pageIndex: count,
+        failure: pageFailureSchema,
+        text: zod_1.z.string(),
+        glyphCount: count,
+        hiddenGlyphCount: count,
+    }))
+        .max(800),
+});
+const pageImageInfoSchema = zod_1.z.object({
+    imageIndex: count,
+    origin: zod_1.z.enum(["xobject", "inline"]),
+    pixelWidth: count,
+    pixelHeight: count,
+    bitsPerComponent: count.nullable(),
+    colorSpace: zod_1.z.enum(["gray", "rgb", "cmyk", "indexed", "mask", "other"]),
+    filters: zod_1.z.array(zod_1.z.string().max(64)).max(32),
+    hasMask: zod_1.z.boolean(),
+    matrix: zod_1.z.tuple([finite, finite, finite, finite, finite, finite]),
+    points: pointsSchema,
+    percent: percentSchema,
+    status: zod_1.z.enum(["ok", "unreadable", "too_large"]),
+    reason: zod_1.z.string().max(64).nullable(),
+    format: zod_1.z.enum(["jpeg", "png"]).nullable(),
+    mimeType: zod_1.z.enum(["image/jpeg", "image/png"]).nullable(),
+    byteLength: count.nullable(),
+});
+const pageImagesSchema = zod_1.z.object({
+    pageCount: zod_1.z.number().int().positive(),
+    pages: zod_1.z
+        .array(zod_1.z.object({
+        pageIndex: count,
+        page: pageGeometrySchema.nullable(),
+        failure: pageFailureSchema,
+        hasVisibleText: zod_1.z.boolean(),
+        needsRecognition: zod_1.z.boolean(),
+        imageAvailable: zod_1.z.boolean(),
+        empty: zod_1.z.boolean(),
+        images: zod_1.z.array(pageImageInfoSchema).max(1_000),
+        leftOutImages: count,
+    }))
+        .max(2_000),
+});
+const pageImageSchema = zod_1.z.object({
+    pageIndex: count,
+    page: pageGeometrySchema,
+    image: pageImageInfoSchema,
+    bytes: zod_1.z.instanceof(Uint8Array).nullable(),
+});
+const mappedRegionSchema = zod_1.z.object({
+    percent: percentSchema,
+    points: pointsSchema,
+    pixels: pixelsSchema.nullable(),
 });
 const requireCjs = (0, node_module_1.createRequire)(__filename);
 const PDF_ENGINE_UNAVAILABLE_MESSAGE = "The PDF engine is temporarily unavailable.";
@@ -384,4 +506,98 @@ const pageCount = async (pdf, timeoutMs) => {
     }
 };
 exports.pageCount = pageCount;
+/** Runs one page text or page images worker call with the shared input
+ * limits, deadline handling, output validation and failure normalization. */
+const runPageOperation = async (operation, method, pdf, timeoutMs, messages, call, schema, wrap) => {
+    const source = pdf === null ? null : toUint8(pdf);
+    if (source && source.byteLength > constants_js_1.PDF_PROCESSING_MAX_INPUT_BYTES) {
+        return (0, engine_errors_js_1.toFailureResult)((0, engine_errors_js_1.createEngineFailure)({
+            code: "resource_limit",
+            message: `PDF (${source.byteLength} bytes) exceeds the ${constants_js_1.PDF_PROCESSING_MAX_INPUT_BYTES}-byte processing limit.`,
+            operation,
+            format: "pdf",
+        }));
+    }
+    const deadline = immediateDeadline(operation, "pdf", timeoutMs, messages.deadline);
+    if (deadline)
+        return deadline;
+    const clientResult = getWorker(operation, "pdf");
+    if (!clientResult.ok)
+        return clientResult;
+    // An engine release without this operation is not an outage.
+    if (typeof clientResult.client[method] !== "function") {
+        return (0, engine_errors_js_1.toFailureResult)((0, engine_errors_js_1.createEngineFailure)({
+            code: "unsupported_feature",
+            message: "This PDF engine version does not offer this page operation.",
+            operation,
+            format: "pdf",
+        }));
+    }
+    try {
+        const parsed = schema.safeParse(await call(clientResult.client, source));
+        if (!parsed.success) {
+            return (0, engine_errors_js_1.toFailureResult)((0, engine_errors_js_1.createEngineFailure)({
+                code: "invalid_output",
+                message: messages.invalid,
+                operation,
+                format: "pdf",
+                detail: zod_1.z.prettifyError(parsed.error),
+            }));
+        }
+        await recordLoadedVersion(clientResult.client);
+        return wrap(parsed.data);
+    }
+    catch (error) {
+        return normalizeFailure(error, {
+            operation,
+            format: "pdf",
+            fallbackMessage: messages.failed,
+        });
+    }
+};
+/** Splits the call budget from the engine options. */
+const engineOptions = (options) => {
+    const { timeoutMs, ...rest } = options ?? {};
+    return { optionsJson: JSON.stringify(rest), timeoutMs };
+};
+const pageText = (pdf, options) => {
+    const { optionsJson, timeoutMs } = engineOptions(options);
+    return runPageOperation("page_text", "pageText", pdf, timeoutMs, {
+        deadline: "PDF page text deadline exceeded.",
+        invalid: "The PDF engine returned invalid page text.",
+        failed: "The PDF engine failed to read page text.",
+    }, (client, source) => client.pageText({ pdf: source, optionsJson, timeoutMs }), pageTextSchema, (value) => ({ ok: true, ...value }));
+};
+exports.pageText = pageText;
+const pageImages = (pdf, options) => {
+    const { optionsJson, timeoutMs } = engineOptions(options);
+    return runPageOperation("page_images", "pageImages", pdf, timeoutMs, {
+        deadline: "PDF page images deadline exceeded.",
+        invalid: "The PDF engine returned an invalid image list.",
+        failed: "The PDF engine failed to list page images.",
+    }, (client, source) => client.pageImages({ pdf: source, optionsJson, timeoutMs }), pageImagesSchema, (value) => ({ ok: true, ...value }));
+};
+exports.pageImages = pageImages;
+const pageImage = (pdf, options) => {
+    const { optionsJson, timeoutMs } = engineOptions(options);
+    return runPageOperation("page_images", "pageImage", pdf, timeoutMs, {
+        deadline: "PDF page image deadline exceeded.",
+        invalid: "The PDF engine returned an invalid page image.",
+        failed: "The PDF engine failed to read this page image.",
+    }, (client, source) => client.pageImage({ pdf: source, optionsJson, timeoutMs }), pageImageSchema, (value) => ({
+        ok: true,
+        ...value,
+        bytes: value.bytes === null ? null : toArrayBuffer(value.bytes),
+    }));
+};
+exports.pageImage = pageImage;
+const mapPageRegion = (input) => {
+    const { optionsJson, timeoutMs } = engineOptions(input);
+    return runPageOperation("page_images", "mapPageRegion", null, timeoutMs, {
+        deadline: "PDF region mapping deadline exceeded.",
+        invalid: "The PDF engine returned an invalid region.",
+        failed: "The PDF engine failed to map this region.",
+    }, (client) => client.mapPageRegion({ optionsJson, timeoutMs }), mappedRegionSchema, (value) => ({ ok: true, ...value }));
+};
+exports.mapPageRegion = mapPageRegion;
 //# sourceMappingURL=pdf-core.js.map
