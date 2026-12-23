@@ -298,7 +298,7 @@ export interface PageTextPage {
      * curved clipping path is in force), or the glyph is drawn under a
      * clipping shape that cannot be kept exactly. */
     clipped: number;
-    /** Under a later opaque rectangle or image. */
+    /** Under later opaque rectangles or images, judged together. */
     covered: number;
     outsidePage: number;
     /** Shown but with no Unicode mapping. */
