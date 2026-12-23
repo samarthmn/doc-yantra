@@ -293,8 +293,9 @@ export interface PageTextPage {
      * text under a blend mode other than Normal, a soft mask or a transfer
      * function, on the text or an enclosing Form XObject, is returned). */
     invisible: number;
-    /** No part of the clipping region comes within 0.01 pt of the glyph
-     * (0.02 pt for a curved clipping path), or the glyph is drawn under a
+    /** No part of the clipping region (the part inside every clipping path
+     * in force at once) comes within 0.01 pt of the glyph (0.02 pt when a
+     * curved clipping path is in force), or the glyph is drawn under a
      * clipping shape that cannot be kept exactly. */
     clipped: number;
     /** Under a later opaque rectangle or image. */

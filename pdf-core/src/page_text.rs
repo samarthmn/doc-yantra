@@ -13,10 +13,12 @@
 //!   with nothing painted behind it (not judged, so returned, under a blend
 //!   mode other than Normal, a soft mask or a transfer function, in its own
 //!   graphics state or on any Form XObject it is drawn in);
-//! - `clipped`: no part of the clipping region comes within 0.01 pt of the
-//!   glyph box. Clipping paths are applied exactly under their nonzero or
-//!   even-odd rule, parts with no area (a lone line) adding nothing; curves
-//!   are flattened to within 0.01 pt (and the margin grows by as much). A
+//! - `clipped`: no part of the clipping region, the part inside every
+//!   clipping path in force at once, comes within 0.01 pt of the glyph box.
+//!   Clipping paths are applied exactly under their nonzero or even-odd rule,
+//!   parts with no area (a lone line) adding nothing, and their overlap is
+//!   swept exactly; curves are flattened to within 0.01 pt (and the margin
+//!   grows by as much). A
 //!   clipping shape that cannot be kept exactly (a path of more than 16,384
 //!   points after flattening, or the glyph outlines of text clipping modes 4
 //!   to 7) hides all text drawn under it, which is counted here;
@@ -1086,7 +1088,8 @@ struct ScanState {
     effects_inherited: bool,
     exact_clip: ExactClip,
     /// The clipping shapes in force that are not one axis-aligned rectangle,
-    /// newest first. A glyph that no part of one of them reaches is clipped.
+    /// newest first. A glyph that no part of their overlap (with
+    /// [`Self::exact_clip`]) reaches is clipped.
     clip_chain: Option<Arc<ClipNode>>,
     /// Drawn inside a transparency group whose own paint is not opaque.
     group_not_opaque: bool,
@@ -1670,19 +1673,6 @@ impl ClipPath {
         Ok(coverage)
     }
 
-    /// Whether no part of the region comes within the path's margin of the
-    /// box, so nothing in the box can show.
-    fn excludes(&self, bounds: BoxPts, checks: &mut u64, page_index: u32) -> Result<bool> {
-        let margin = self.margin;
-        let area = [
-            f64::from(bounds.left) - margin,
-            f64::from(bounds.right) + margin,
-            f64::from(bounds.bottom) - margin,
-            f64::from(bounds.top) + margin,
-        ];
-        Ok(!self.coverage(area, checks, page_index)?.inside)
-    }
-
     /// Whether the region holds the whole box.
     fn holds(&self, bounds: BoxPts, checks: &mut u64, page_index: u32) -> Result<bool> {
         let area = [
@@ -1713,6 +1703,127 @@ fn chain_holds(
         }
     }
     Ok(true)
+}
+
+/// The box `shown` grown by `margin` on every side and cut to the clipping
+/// rectangle `rect`, as `[left, right, bottom, top]`, or `None` when nothing
+/// of it is left.
+fn clip_area(shown: BoxPts, margin: f64, rect: Option<BoxPts>) -> Option<[f64; 4]> {
+    let mut area = [
+        f64::from(shown.left) - margin,
+        f64::from(shown.right) + margin,
+        f64::from(shown.bottom) - margin,
+        f64::from(shown.top) + margin,
+    ];
+    if let Some(rect) = rect {
+        area[0] = area[0].max(f64::from(rect.left));
+        area[1] = area[1].min(f64::from(rect.right));
+        area[2] = area[2].max(f64::from(rect.bottom));
+        area[3] = area[3].min(f64::from(rect.top));
+    }
+    (area[0] < area[1] && area[2] < area[3]).then_some(area)
+}
+
+/// Whether some part of the box `[left, right, bottom, top]` lies inside
+/// every one of `paths` at once, each under its own fill rule, exactly
+/// (DK-82 F9). The same sweep as [`ClipPath::coverage`], over the edges of
+/// all the paths together: the box is cut into horizontal bands at every
+/// height where an edge of any path inside it starts, ends, leaves the box or
+/// crosses an edge of any path, so within a band no two edges change order;
+/// on each band's middle line every piece between two crossings is inside or
+/// outside each path as a whole. Parts narrower than [`CLIP_SLIVER`] are
+/// ignored, so regions that only touch along an edge do not overlap.
+fn intersection_reaches(
+    paths: &[&ClipPath],
+    area: [f64; 4],
+    checks: &mut u64,
+    page_index: u32,
+) -> Result<bool> {
+    let [left, right, bottom, top] = area;
+    let edges: u64 = paths.iter().map(|path| path.edges).sum::<u64>().max(1);
+    charge_clip_checks(checks, edges, page_index)?;
+    let mut heights = vec![bottom, top];
+    let mut meeting: Vec<Segment> = Vec::new();
+    for path in paths {
+        for (a, b) in path.edges() {
+            if let Some((start, end)) = clip_segment(a, b, area) {
+                heights.push(a.1 + start * (b.1 - a.1));
+                heights.push(a.1 + end * (b.1 - a.1));
+                meeting.push((a, b));
+            }
+        }
+    }
+    let pairs = (meeting.len() as u64).saturating_mul(meeting.len() as u64) / 2;
+    charge_clip_checks(checks, pairs, page_index)?;
+    for (index, first) in meeting.iter().enumerate() {
+        for second in &meeting[index + 1..] {
+            if let Some(height) = crossing_height(*first, *second) {
+                heights.push(height);
+            }
+        }
+    }
+    heights.retain(|height| height.is_finite() && *height >= bottom && *height <= top);
+    heights.sort_by(f64::total_cmp);
+    heights.dedup();
+    let bands = heights.len().saturating_sub(1) as u64;
+    charge_clip_checks(checks, bands.saturating_mul(edges), page_index)?;
+    let mut winding = vec![0i64; paths.len()];
+    let mut crossings = vec![0u64; paths.len()];
+    let mut crossings_inside: Vec<(f64, usize, i64)> = Vec::new();
+    for band in heights.windows(2) {
+        if band[1] - band[0] <= CLIP_SLIVER {
+            continue;
+        }
+        let y = 0.5 * (band[0] + band[1]);
+        winding.fill(0);
+        crossings.fill(0);
+        crossings_inside.clear();
+        for (index, path) in paths.iter().enumerate() {
+            for (a, b) in path.edges() {
+                let direction = if a.1 <= y && b.1 > y {
+                    1
+                } else if b.1 <= y && a.1 > y {
+                    -1
+                } else {
+                    continue;
+                };
+                let x = a.0 + (y - a.1) * (b.0 - a.0) / (b.1 - a.1);
+                if x <= left {
+                    winding[index] += direction;
+                    crossings[index] += 1;
+                } else if x < right {
+                    crossings_inside.push((x, index, direction));
+                }
+            }
+        }
+        crossings_inside.sort_by(|first, second| first.0.total_cmp(&second.0));
+        // How many paths the current piece of the band is outside of.
+        let mut outside = paths
+            .iter()
+            .enumerate()
+            .filter(|(index, path)| !path.inside(winding[*index], crossings[*index]))
+            .count();
+        let mut start = left;
+        for &(x, index, direction) in &crossings_inside {
+            if outside == 0 && x - start > CLIP_SLIVER {
+                return Ok(true);
+            }
+            let path = paths[index];
+            let was_inside = path.inside(winding[index], crossings[index]);
+            winding[index] += direction;
+            crossings[index] += 1;
+            match (was_inside, path.inside(winding[index], crossings[index])) {
+                (true, false) => outside += 1,
+                (false, true) => outside -= 1,
+                _ => {}
+            }
+            start = x;
+        }
+        if outside == 0 && right - start > CLIP_SLIVER {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// One opaque area painted over earlier text.
@@ -2394,7 +2505,7 @@ impl Scanner<'_> {
                 GlyphVisibility::OutsidePage
             } else if rp::visible_graphics_bounds(bounds, state.graphics.clip, self.page_bounds)
                 .is_none()
-                || self.clipped_by_chain(bounds, &state.clip_chain)?
+                || self.clipped_by_chain(bounds, &state)?
             {
                 GlyphVisibility::Clipped
             } else if white_text && !self.painted_behind(bounds) {
@@ -2457,40 +2568,92 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    /// Whether a glyph cannot show through the clipping shapes in force that
-    /// are not one rectangle: one of them is not known, or no part of one
-    /// comes within its margin of the glyph's box on the page.
-    fn clipped_by_chain(&mut self, bounds: BoxPts, chain: &Option<Arc<ClipNode>>) -> Result<bool> {
+    /// Whether a glyph cannot show through the clipping in force: a shape in
+    /// the chain is not known, or no part of the region where the clipping
+    /// rectangle and every exact clipping shape overlap comes within their
+    /// margin of the glyph's box on the page (DK-82 F9).
+    fn clipped_by_chain(&mut self, bounds: BoxPts, state: &ScanState) -> Result<bool> {
         let Some(visible) = rp::intersect_box(bounds, self.page_bounds) else {
             return Ok(false);
         };
+        Ok(!self.clip_reaches(visible, state.exact_clip, &state.clip_chain, true)?)
+    }
+
+    /// Whether a placed image box is wholly outside the region where the
+    /// clipping rectangle and every exact clipping shape in force overlap. A
+    /// shape that is not known is not judged: the image stays visible and
+    /// counts toward recognition.
+    fn image_clipped_away(&mut self, shown: BoxPts, state: &ScanState) -> Result<bool> {
+        Ok(!self.clip_reaches(shown, state.exact_clip, &state.clip_chain, false)?)
+    }
+
+    /// Whether some part of the region inside the clipping rectangle `exact`
+    /// and inside every exact clipping shape of `chain` at once comes within
+    /// the shapes' margin of `shown`. A shape that is not known makes the
+    /// answer `false` when `unknown_hides`, and is passed over otherwise.
+    ///
+    /// Each shape is first judged alone on the box: one that reaches no part
+    /// of it ends the check, and one that holds all of it cannot narrow the
+    /// overlap, so it is passed over. Only when two or more shapes each hold
+    /// a part of the box is their overlap swept exactly
+    /// ([`intersection_reaches`]).
+    fn clip_reaches(
+        &mut self,
+        shown: BoxPts,
+        exact: ExactClip,
+        chain: &Option<Arc<ClipNode>>,
+        unknown_hides: bool,
+    ) -> Result<bool> {
+        let mut paths: Vec<&ClipPath> = Vec::new();
         for shape in clip_shapes(chain) {
             charge_clip_checks(&mut self.clip_checks, 1, self.page_index)?;
             match shape {
-                ClipShape::Unknown => return Ok(true),
-                ClipShape::Path(path) => {
-                    if path.excludes(visible, &mut self.clip_checks, self.page_index)? {
-                        return Ok(true);
-                    }
+                ClipShape::Unknown if unknown_hides => return Ok(false),
+                ClipShape::Unknown => {}
+                ClipShape::Path(path) => paths.push(path),
+            }
+        }
+        if paths.is_empty() {
+            // The clipping rectangle alone is judged through the graphics
+            // state's clip, which holds it exactly.
+            return Ok(true);
+        }
+        let rect = match exact {
+            ExactClip::Empty => return Ok(false),
+            ExactClip::Unbounded => None,
+            ExactClip::Rect(rect) => Some(rect),
+        };
+        let margin = paths.iter().map(|path| path.margin).fold(0.0, f64::max);
+        let Some(area) = clip_area(shown, margin, rect) else {
+            return Ok(false);
+        };
+        let mut partial: Vec<&ClipPath> = Vec::new();
+        for path in paths {
+            if path.margin < margin {
+                // A straight path keeps its own, smaller margin when judged
+                // alone.
+                let Some(own) = clip_area(shown, path.margin, rect) else {
+                    return Ok(false);
+                };
+                if !path
+                    .coverage(own, &mut self.clip_checks, self.page_index)?
+                    .inside
+                {
+                    return Ok(false);
                 }
             }
-        }
-        Ok(false)
-    }
-
-    /// Whether a placed image box is wholly outside one of the exact
-    /// clipping shapes in force. A shape that is not known is not judged: the
-    /// image stays visible and counts toward recognition.
-    fn image_clipped_away(&mut self, shown: BoxPts, chain: &Option<Arc<ClipNode>>) -> Result<bool> {
-        for shape in clip_shapes(chain) {
-            charge_clip_checks(&mut self.clip_checks, 1, self.page_index)?;
-            if let ClipShape::Path(path) = shape
-                && path.excludes(shown, &mut self.clip_checks, self.page_index)?
-            {
-                return Ok(true);
+            let coverage = path.coverage(area, &mut self.clip_checks, self.page_index)?;
+            if !coverage.inside {
+                return Ok(false);
+            }
+            if coverage.outside {
+                partial.push(path);
             }
         }
-        Ok(false)
+        if partial.len() < 2 {
+            return Ok(true);
+        }
+        intersection_reaches(&partial, area, &mut self.clip_checks, self.page_index)
     }
 
     /// Records an area drawn in something other than plain white.
@@ -2644,7 +2807,7 @@ impl Scanner<'_> {
             None
         };
         let shown = match shown {
-            Some(shown) if !self.image_clipped_away(shown, &state.clip_chain)? => shown,
+            Some(shown) if !self.image_clipped_away(shown, &state)? => shown,
             _ => {
                 self.left_out_images += 1;
                 return Ok(());
