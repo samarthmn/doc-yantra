@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "1d23550c0de36278a79c3c668bfedb3a5d18b038c1a98474f0e1fbeabd2b2c89",
+  "sourceHash": "a5a7e4402820f040a819e7d21c69e981f819388955cf52440a845937cf566185",
   "fileCount": 52,
-  "artifactHash": "fc6f9f3d52f6cf8a690cfd88c2d2547dc2ca4746dea732b01a8003fc95505756",
+  "artifactHash": "d4586007104f8d59d749b1491aa4fdd30c1021eecb58bd18666bf1df3c58ddef",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -67,8 +67,8 @@
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "d55a9c08f049cddd04112e4dac502107dbe61d7fe370299c6f7e095247b7f0ad",
-      "byteLength": 7101723
+      "sha256": "c40e7246cd07c128fe10809839af7fdae59dd1f15acbafc3d56c3fef4e2a1858",
+      "byteLength": 7113495
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
@@ -112,8 +112,8 @@
     },
     {
       "path": "worker.d.ts",
-      "sha256": "d9b78ede324643b988640b086bdcae5579084ad1fd2105786ff924ae5a0a1869",
-      "byteLength": 15136
+      "sha256": "c128ad98b98acf0ef61484bd9ab946f2c22be917198ea8277ddeabb3e98f0722",
+      "byteLength": 15574
     },
     {
       "path": "worker.js",

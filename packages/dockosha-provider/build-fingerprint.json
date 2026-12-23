@@ -1,8 +1,8 @@
 {
   "target": "adapter",
-  "sourceHash": "273fbcab506353987798026ed5bc2ba8ab2d10230a5827329c8acdea19f9227a",
+  "sourceHash": "66d8595f7091c5641fc75507c719d00ac5eb33e498e0f99b39246365891864ee",
   "fileCount": 19,
-  "artifactHash": "951ffaac54ee236ea148ccc8f5434c6bfe7bf170b24afa4e7501b6719521bc1b",
+  "artifactHash": "d416ce87d9622039d98f36f4409e73cdddcd5bbec207a40f00359bc02030bd40",
   "artifactFileCount": 36,
   "artifacts": [
     {
@@ -147,8 +147,8 @@
     },
     {
       "path": "provider-interface.d.ts",
-      "sha256": "2bada7eefa31efc39eb889565a6a3af2da9fa08a23c0d27cd7e5b1e288771159",
-      "byteLength": 9315
+      "sha256": "fe336b633b0fffe1a496f3b59e477838b55197c3e8199cf00b26b79df37720bc",
+      "byteLength": 9342
     },
     {
       "path": "provider-interface.d.ts.map",

@@ -126,9 +126,9 @@ export interface PageText {
     /** No visible text, but at least one visible image. */
     imageOnly: boolean;
     /**
-     * No visible text and the page draws something, its images cover at least
-     * a quarter of the page (a scan with a native header), or it could not be
-     * read.
+     * No visible text and the page draws something, the parts of its images
+     * that can show cover at least a quarter of the page (a scan with a native
+     * header), or it could not be read.
      */
     needsRecognition: boolean;
     /** Draws nothing visible at all. */
