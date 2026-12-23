@@ -279,8 +279,9 @@ export interface PageTextPage {
   hasVisibleText: boolean;
   /** No visible text, but at least one visible image. */
   imageOnly: boolean;
-  /** No visible text and the page draws something, images cover at least a
-   * quarter of the page (a scan with a native header), or it could not be read. */
+  /** No visible text and the page draws something, the parts of its images
+   * that can show (placement cut to the page and the clipping) cover at least
+   * a quarter of the page (a scan with a native header), or it could not be read. */
   needsRecognition: boolean;
   /** Draws nothing visible at all. */
   empty: boolean;
@@ -288,8 +289,13 @@ export interface PageTextPage {
   /** Glyphs left out of `text`. */
   leftOut: {
     /** Invisible render mode, transparent paint, zero size, hidden optional
-     * content, or filled in plain white with nothing painted behind it. */
+     * content, or filled in plain white with nothing painted behind it (white
+     * text under a blend mode other than Normal, a soft mask or a transfer
+     * function, on the text or an enclosing Form XObject, is returned). */
     invisible: number;
+    /** No part of the clipping region comes within 0.01 pt of the glyph
+     * (0.02 pt for a curved clipping path), or the glyph is drawn under a
+     * clipping shape that cannot be kept exactly. */
     clipped: number;
     /** Under a later opaque rectangle or image. */
     covered: number;

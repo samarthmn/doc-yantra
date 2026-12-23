@@ -235,14 +235,21 @@ The Node and browser builds export `page_text(pdf, options_json)`,
 
 Text is read with the same font decoding as redaction and only what a reader
 sees is returned: text drawn invisibly (render mode 3 or 7, transparent paint,
-zero size, hidden optional content), clipped away (straight-line clipping
-paths are applied exactly, under the nonzero or even-odd rule), outside the
-page box or under a later opaque rectangle (drawn with `re` or as a closed
-four-corner path) or picture is left out and counted. Text filled in plain
+zero size, hidden optional content), clipped away, outside the page box or
+under a later opaque rectangle (drawn with `re` or as a closed four-corner
+path) or picture is left out and counted. Clipping paths are applied exactly,
+under the nonzero or even-odd rule; parts with no area add nothing, curves are
+flattened to within 0.01 pt, and a glyph counts as showing when the clipping
+region comes within 0.01 pt of its box (0.02 pt for a curved path). When a
+clipping shape cannot be kept exactly (a path of more than 16,384 points, or
+the letter shapes of text drawn in a clipping render mode), the text drawn
+under it is left out and counted as `clipped`. Text filled in plain
 white (gray, RGB or CMYK, normal blending, not a Type 3 font) with nothing
 drawn behind it is on the plain page and counted as invisible; white text over
 any shape, picture, shading or other text is returned, and so is anything the
-reader cannot judge. Region queries still count every glyph, hidden or not,
+reader cannot judge, including white text under a blend mode other than
+Normal, a soft mask or a transfer function, set on the text or on any Form
+XObject it is drawn in. Region queries still count every glyph, hidden or not,
 in `glyphCount`. A page the
 reader cannot prove gives `failure` (`unsupported`, `too_large` or
 `unreadable`, with the engine error code) and `needsRecognition: true` instead
@@ -251,9 +258,14 @@ fail the call as usual. `needsRecognition` is true for a page without visible
 text that draws anything (pictures, vector drawings such as outlined text,
 annotation appearances), and for a page whose visible pictures cover at least a
 quarter of it even when it has some visible text (a scanned body with a native
-header); with `imageAvailable: false` no picture on it can be
-returned, so the page must not be treated as blank or finished. `empty` is true
-only for a page that draws nothing visible.
+header). Coverage counts only the part of each picture that can show: its
+placement cut to the page and to the clipping in force (the bounds of a
+clipping shape that is not a rectangle, so coverage is never understated). A
+picture wholly outside an exactly kept clipping path is not visible; under a
+clipping shape that cannot be kept exactly it still counts. With
+`imageAvailable: false` no picture on it can be returned, so the page must not
+be treated as blank or finished. `empty` is true only for a page that draws
+nothing visible.
 
 Pictures come from image XObjects (also inside Form XObjects) and inline
 images. JPEG data is passed through unchanged; Flate, ASCII hex, ASCII 85,
