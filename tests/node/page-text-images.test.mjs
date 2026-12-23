@@ -326,3 +326,51 @@ describe("page images and recognition flags (item 17)", () => {
     assert.deepEqual(mapped.pixels, { x: 3, y: 3, width: 1, height: 1 });
   });
 });
+
+// DK-82 round 7 (L1): opaque covers must be judged together, the same as
+// clipping paths (F9). Today mark_covered checks each cover rectangle alone,
+// so two rectangles that together cover a word, while neither alone contains
+// the middle of a glyph, leave the text returned.
+describe("page text leaves out text hidden by several opaque covers together (item 16, DK-82 L1)", () => {
+  const BLACK = "0 0 0 rg";
+
+  test("text under two opaque rectangles that together cover it is left out", () => {
+    // SECRET at (100,700), 12pt. Two black bands meet at the glyph mid-line;
+    // neither alone holds the middle 80% of a glyph, together they cover it.
+    const page = firstPageText(
+      makePdf([`${text("SECRET")}\n${BLACK} 96 703 70 8 re f 96 695 70 8 re f`]),
+    );
+    assert.doesNotMatch(page.text, /SECRET/, "covered text came back as page text");
+    assert.equal(page.text.trim(), "", "part of the covered text came back");
+    assert.ok(page.leftOut.covered >= "SECRET".length, "not every covered glyph was counted");
+  });
+
+  test("text under four opaque strips that tile it is left out", () => {
+    const strips = [696, 700, 704, 707]
+      .map((y) => `${BLACK} 96 ${y} 70 4 re f`)
+      .join("\n");
+    const page = firstPageText(makePdf([`${text("SECRET")}\n${strips}`]));
+    assert.equal(page.text.trim(), "", "text tiled by several opaque strips came back");
+    assert.ok(page.leftOut.covered >= "SECRET".length);
+  });
+
+  test("text under two opaque rectangles drawn inside a clip that holds it is left out", () => {
+    const page = firstPageText(
+      makePdf([`q 0 690 612 30 re W n ${text("SECRET")}\n${BLACK} 96 703 70 8 re f 96 695 70 8 re f Q`]),
+    );
+    assert.equal(page.text.trim(), "", "covered-under-clip text came back");
+    assert.ok(page.leftOut.covered >= "SECRET".length);
+  });
+
+  test("visible text with no cover is still returned", () => {
+    const page = firstPageText(makePdf([text("VISIBLE")]));
+    assert.equal(page.text, "VISIBLE");
+    assert.equal(page.hasVisibleText, true);
+  });
+
+  test("text a single opaque rectangle only partly overlaps is still returned", () => {
+    // A cover that touches only the top sliver of the word leaves it readable.
+    const page = firstPageText(makePdf([`${text("VISIBLE")}\n${BLACK} 96 708 80 6 re f`]));
+    assert.match(page.text, /VISIBLE/, "text people can still read was dropped");
+  });
+});
