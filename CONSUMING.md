@@ -237,7 +237,8 @@ Text is read with the same font decoding as redaction and only what a reader
 sees is returned: text drawn invisibly (render mode 3 or 7, transparent paint,
 zero size, hidden optional content), clipped away, outside the page box or
 under a later opaque rectangle (drawn with `re` or as a closed four-corner
-path) or picture is left out and counted. Clipping paths are applied exactly,
+path) or picture, or several of them together, is left out and counted.
+Clipping paths are applied exactly,
 under the nonzero or even-odd rule; parts with no area add nothing, curves are
 flattened to within 0.01 pt, and a glyph counts as showing when the clipping
 region (the part inside every clipping path in force at once, so two paths

@@ -24,9 +24,10 @@
 //!   to 7) hides all text drawn under it, which is counted here;
 //! - `covered`: painted over later on the page by an opaque, unmasked
 //!   rectangle fill (drawn with `re` or as one closed four-corner path whose
-//!   edges are axis-aligned) or image whose exact edges are known, the
-//!   middle of the glyph box (a tenth in from each side) lying inside the
-//!   painted part of it;
+//!   edges are axis-aligned) or image whose exact edges are known, or by
+//!   several of them together, the middle of the glyph box (a tenth in from
+//!   each side) lying inside the painted part. One that a clipping path
+//!   other than a plain rectangle cuts within that middle is not counted;
 //! - `outside_page`: outside the page box (CropBox, else MediaBox);
 //! - `unmapped`: visible glyphs whose font gives no Unicode text.
 //!
@@ -62,6 +63,9 @@ pub(crate) const MAX_IMAGES_PER_PAGE: usize = 2_000;
 const MAX_COVERS_PER_PAGE: usize = 20_000;
 /// Most glyph-against-cover comparisons one page may make.
 const MAX_COVER_CHECKS_PER_PAGE: u64 = 50_000_000;
+/// Gaps between opaque covers up to this wide (points) do not show text:
+/// rounding leaves such gaps between strips that touch.
+const COVER_SLIVER: f64 = 0.01;
 /// Most text bytes one page returns.
 const MAX_TEXT_BYTES_PER_PAGE: usize = 8 * 1024 * 1024;
 /// Most text bytes one call returns.
@@ -1836,6 +1840,91 @@ struct Cover {
     clip: Option<Arc<ClipNode>>,
 }
 
+/// Counts glyph-against-cover comparisons, failing the page past the limit.
+fn charge_cover_checks(checks: &mut u64, amount: u64, page_index: u32) -> Result<()> {
+    *checks = checks.saturating_add(amount);
+    if *checks > MAX_COVER_CHECKS_PER_PAGE {
+        return Err(PdfCoreError::ResourceLimit(format!(
+            "page {page_index}: too many glyphs under opaque areas to check"
+        )));
+    }
+    Ok(())
+}
+
+/// Whether `covers` together paint all of `inner`. Each cover's part of the
+/// box is cut away and what is left must be empty, gaps of up to
+/// [`COVER_SLIVER`] aside. A cover whose own clipping shapes do not hold all
+/// of its part paints an unknown share of it and is not counted.
+fn covered_together(
+    covers: &[(BoxPts, &Cover)],
+    inner: BoxPts,
+    checks: &mut u64,
+    clip_checks: &mut u64,
+    page_index: u32,
+) -> Result<bool> {
+    let area = |part: &BoxPts| {
+        (f64::from(part.right) - f64::from(part.left))
+            * (f64::from(part.top) - f64::from(part.bottom))
+    };
+    // Parts too small to fill the box, even without any overlap, leave some
+    // of it showing.
+    if covers.iter().map(|(part, _)| area(part)).sum::<f64>() < 0.98 * area(&inner) {
+        return Ok(false);
+    }
+    let sliver_x = COVER_SLIVER.min(0.01 * (f64::from(inner.right) - f64::from(inner.left)));
+    let sliver_y = COVER_SLIVER.min(0.01 * (f64::from(inner.top) - f64::from(inner.bottom)));
+    let mut showing = vec![inner];
+    for (part, cover) in covers {
+        charge_cover_checks(checks, showing.len() as u64, page_index)?;
+        if !showing
+            .iter()
+            .any(|piece| rp::intersect_box(*piece, *part).is_some())
+            || !chain_holds(&cover.clip, *part, clip_checks, page_index)?
+        {
+            continue;
+        }
+        let mut left = Vec::with_capacity(showing.len() + 3);
+        for piece in showing {
+            let Some(cut) = rp::intersect_box(piece, *part) else {
+                left.push(piece);
+                continue;
+            };
+            // Below, above, left and right of the cut.
+            let around = [
+                BoxPts {
+                    top: cut.bottom,
+                    ..piece
+                },
+                BoxPts {
+                    bottom: cut.top,
+                    ..piece
+                },
+                BoxPts {
+                    right: cut.left,
+                    bottom: cut.bottom,
+                    top: cut.top,
+                    ..piece
+                },
+                BoxPts {
+                    left: cut.right,
+                    bottom: cut.bottom,
+                    top: cut.top,
+                    ..piece
+                },
+            ];
+            left.extend(around.into_iter().filter(|rest| {
+                f64::from(rest.right) - f64::from(rest.left) > sliver_x
+                    && f64::from(rest.top) - f64::from(rest.bottom) > sliver_y
+            }));
+        }
+        if left.is_empty() {
+            return Ok(true);
+        }
+        showing = left;
+    }
+    Ok(false)
+}
+
 struct Scanner<'a> {
     document: &'a Document,
     page_index: u32,
@@ -3092,8 +3181,9 @@ impl Scanner<'_> {
     /// Marks visible glyphs that later opaque content paints over. The glyph
     /// box (font ascent to descent) is shrunk by a tenth of its size on each
     /// side, since ink rarely reaches the box edges; that inner box must lie
-    /// inside the painted rectangle and inside every exact clipping shape it
-    /// was painted under.
+    /// inside one painted rectangle and every exact clipping shape it was
+    /// painted under, or inside several of them together
+    /// ([`covered_together`], DK-82 L1).
     fn mark_covered(&mut self) -> Result<()> {
         if self.covers.is_empty() {
             return Ok(());
@@ -3115,18 +3205,13 @@ impl Scanner<'_> {
                 bottom: visible.bottom + dy,
                 top: visible.top - dy,
             };
+            let mut partly: Vec<(BoxPts, &Cover)> = Vec::new();
             for cover in self.covers.iter().rev() {
                 if cover.seq < glyph.seq {
                     break;
                 }
                 let rect = cover.rect;
-                checks += 1;
-                if checks > MAX_COVER_CHECKS_PER_PAGE {
-                    return Err(PdfCoreError::ResourceLimit(format!(
-                        "page {}: too many glyphs under opaque areas to check",
-                        self.page_index
-                    )));
-                }
+                charge_cover_checks(&mut checks, 1, page_index)?;
                 if rect.left <= inner.left
                     && rect.right >= inner.right
                     && rect.bottom <= inner.bottom
@@ -3136,6 +3221,21 @@ impl Scanner<'_> {
                     glyph.visibility = GlyphVisibility::Covered;
                     break;
                 }
+                if let Some(part) = rp::intersect_box(rect, inner) {
+                    partly.push((part, cover));
+                }
+            }
+            if glyph.visibility == GlyphVisibility::Visible
+                && partly.len() > 1
+                && covered_together(
+                    &partly,
+                    inner,
+                    &mut checks,
+                    &mut self.clip_checks,
+                    page_index,
+                )?
+            {
+                glyph.visibility = GlyphVisibility::Covered;
             }
         }
         Ok(())
