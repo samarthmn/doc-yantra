@@ -101,6 +101,9 @@ describe("page text leaves hidden text out (item 16)", () => {
       makePdf([`${text("SECRETPATH")}\n1 1 1 rg 90 690 m 290 690 l 290 720 l 90 720 l h f`]),
     );
     assert.doesNotMatch(page.text, /SECRETPATH/, "covered text came back as page text");
+    // No part of the word may come back, and every glyph is counted as covered.
+    assert.equal(page.text.trim(), "", "part of the covered text came back");
+    assert.ok(page.leftOut.covered >= "SECRETPATH".length, "not every covered glyph was counted");
   });
 
   test("text inside the hole of an even-odd clipping path is left out", () => {
@@ -108,6 +111,29 @@ describe("page text leaves hidden text out (item 16)", () => {
       makePdf([`q 0 0 612 792 re 90 690 200 30 re W* n ${text("SECRETCLIP")} Q`]),
     );
     assert.doesNotMatch(page.text, /SECRETCLIP/, "clipped-away text came back as page text");
+    assert.equal(page.text.trim(), "", "part of the clipped-away text came back");
+    assert.ok(page.leftOut.clipped >= "SECRETCLIP".length, "not every clipped glyph was counted");
+  });
+
+  test("text clipped away by a rectangle that also has a zero-area line in its clipping path is left out", () => {
+    // The line adds no area, so only the small rectangle far from the text is visible.
+    for (const rule of ["W", "W*"]) {
+      const page = firstPageText(
+        makePdf([`q 10 10 50 50 re 0 0 m 612 792 l ${rule} n ${text("SECRETLINE")} Q`]),
+      );
+      assert.equal(page.text.trim(), "", `${rule}: clipped-away text came back as page text`);
+      assert.ok(page.leftOut.clipped >= "SECRETLINE".length, `${rule}: not every clipped glyph was counted`);
+    }
+  });
+
+  test("the hole of an even-odd clipping path still hides text after many other clipping paths", () => {
+    // Each earlier path keeps the whole page; only the last one cuts the hole.
+    const keepPage = Array.from({ length: 40 }, () => "-10 -10 m 2000 -10 l -10 2000 l h W n").join(" ");
+    const page = firstPageText(
+      makePdf([`q ${keepPage} 0 0 612 792 re 90 690 200 30 re W* n ${text("SECRETMANY")} Q`]),
+    );
+    assert.equal(page.text.trim(), "", "text in the hole came back once the engine stopped tracking clips");
+    assert.ok(page.leftOut.clipped >= "SECRETMANY".length);
   });
 });
 
@@ -144,6 +170,22 @@ describe("white text (owner's N2)", () => {
     assert.match(nearWhite.text, /NEARWHITE/u);
     const stroked = firstPageText(makePdf([`1 1 1 RG 0 0 0 rg BT 1 Tr /F1 12 Tf 100 700 Td (STROKED) Tj ET`]));
     assert.match(stroked.text, /STROKED/u);
+  });
+
+  test("white text inside a group blended with Difference is visible (black on the page) and returned", () => {
+    // White composited with Difference over the white page shows as black.
+    const inner = `/GSn gs 1 1 1 rg ${text("WHITEDIFF")}`;
+    const form =
+      `<< /Type /XObject /Subtype /Form /BBox [0 0 612 792] /Group << /S /Transparency >> ` +
+      `/Resources << /Font << /F1 3 0 R >> /ExtGState << /GSn << /BM /Normal >> >> >> ` +
+      `/Length ${inner.length} >>\nstream\n${inner}\nendstream`;
+    const page = firstPageText(
+      makePdf(["q /GSd gs /Fm0 Do Q"], {
+        resources: "/XObject << /Fm0 6 0 R >> /ExtGState << /GSd << /BM /Difference >> >>",
+        extraObjects: [form],
+      }),
+    );
+    assert.match(page.text, /WHITEDIFF/u, "visible white text in a Difference group was left out");
   });
 
   test("a region over white text on the plain page still counts its glyphs, so a redaction check refuses", () => {
@@ -214,6 +256,16 @@ describe("page images and recognition flags (item 17)", () => {
       assert.equal(textPage.needsRecognition, false, `${label}: page_text flags a text page`);
       assert.match(textPage.text ?? JSON.stringify(textPage), /Annual report/u, label);
     }
+  });
+
+  test("a text page whose full-page image is clipped to a logo needs no recognition (B9, visible coverage)", () => {
+    const body = [text("Annual report", 100, 700), text("Revenue grew in every quarter.", 100, 680)].join(" ");
+    const pdf = makePdf([`q 450 720 50 50 re W n 612 0 0 792 0 0 cm /Im0 Do Q ${body}`], {
+      resources: IMAGE_RESOURCES,
+      extraObjects: [rgbImage()],
+    });
+    assert.equal(main.page_images(pdf, "{}").pages[0].needsRecognition, false, "page_images counts the clipped-away image");
+    assert.equal(firstPageText(pdf).needsRecognition, false, "page_text counts the clipped-away image");
   });
 
   test("an image over the byte limit is too_large in the manifest and in the image read, with no bytes", () => {
