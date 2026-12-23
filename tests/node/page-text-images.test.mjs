@@ -135,6 +135,15 @@ describe("page text leaves hidden text out (item 16)", () => {
     assert.equal(page.text.trim(), "", "text in the hole came back once the engine stopped tracking clips");
     assert.ok(page.leftOut.clipped >= "SECRETMANY".length);
   });
+
+  test("text under two clipping paths whose intersection is empty is left out (DK-82 final check)", () => {
+    // Each path alone crosses the glyphs (two thin bands each), but the bands
+    // of the second never overlap those of the first: nothing shows.
+    const clips = "0 698 612 2 re 0 706 612 2 re W n 0 702 612 2 re 0 710 612 2 re W n";
+    const page = firstPageText(makePdf([`q ${clips} ${text("SECRETBANDS")} Q`]));
+    assert.equal(page.text.trim(), "", "text under an empty clip intersection came back as page text");
+    assert.ok(page.leftOut.clipped >= "SECRETBANDS".length, "not every clipped glyph was counted");
+  });
 });
 
 // Owner's N2 conditions: text in plain white on the plain page is left out
@@ -256,6 +265,18 @@ describe("page images and recognition flags (item 17)", () => {
       assert.equal(textPage.needsRecognition, false, `${label}: page_text flags a text page`);
       assert.match(textPage.text ?? JSON.stringify(textPage), /Annual report/u, label);
     }
+  });
+
+  test("an image under two clipping paths whose intersection is empty is left out (DK-82 final check)", () => {
+    const clips = "0 698 612 2 re 0 706 612 2 re W n 0 702 612 2 re 0 710 612 2 re W n";
+    const pdf = makePdf([`q ${clips} q 100 0 0 100 50 650 cm /Im0 Do Q Q`], {
+      resources: IMAGE_RESOURCES,
+      extraObjects: [rgbImage()],
+    });
+    const page = main.page_images(pdf, "{}").pages[0];
+    assert.equal(page.images.length, 0, "an image no clip lets through was listed");
+    assert.equal(page.imageAvailable, false);
+    assert.equal(page.leftOutImages, 1);
   });
 
   test("a text page whose full-page image is clipped to a logo needs no recognition (B9, visible coverage)", () => {
