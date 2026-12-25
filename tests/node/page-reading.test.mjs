@@ -786,3 +786,97 @@ describe("small points of the third fix round (DK-134)", () => {
     }
   });
 });
+
+describe("a bar drawn tightly over the letters hides them (DK-134 item 1)", () => {
+  // Height of the ink over the baseline and depth under it, in em.
+  const WORDS = [
+    ["TOTAL 4417", 0.73, 0.02],
+    ["company", 0.55, 0.22],
+    ["Kestrel", 0.75, 0.02],
+  ];
+  const FONTS = ["Helvetica", "Times-Roman", "Courier"];
+  const page = (font, size, content, extra = "", objects = {}) =>
+    readPage(
+      makePdf([{ content: `${text("Above", 100, 700 + size * 1.2, size)} ${text("Below", 100, 700 - size * 1.2, size)} ${content}`, extra }], {
+        F1: `<< /Type /Font /Subtype /Type1 /BaseFont /${font} /Encoding /WinAnsiEncoding >>`,
+        ...objects,
+      }),
+    );
+
+  for (const font of FONTS) {
+    test(`${font}: a black bar, a white bar and a black comment with a margin of 1 pt at 12 pt and more`, () => {
+      for (const size of [12, 18, 24]) {
+        for (const [word, height, depth] of WORDS) {
+          const bottom = 700 - depth * size - 1;
+          const tall = (height + depth) * size + 2;
+          const words = text(word, 100, 700, size);
+          const label = `${word} at ${size} pt`;
+          for (const colour of ["0 g", "1 g"]) {
+            const { text: read } = page(font, size, `${words} ${colour} 90 ${bottom} 300 ${tall} re f`);
+            assert.equal(read, "Above\nBelow", `${label}, bar ${colour}`);
+          }
+          const comment = `/Annots [<< /Type /Annot /Subtype /Square /F 4 /Rect [90 ${bottom} 390 ${bottom + tall}] /AP << /N @bar >> >>]`;
+          const bar = { dict: `/Type /XObject /Subtype /Form /BBox [0 0 300 ${tall}]`, data: `0 g 0 0 300 ${tall} re f` };
+          assert.equal(page(font, size, words, comment, { bar }).text, "Above\nBelow", `${label}, comment`);
+        }
+      }
+    });
+
+    test(`${font}: lines that a reader can still read stay`, () => {
+      const word = text("Kestrel", 100, 700, 12);
+      for (const [label, content] of [
+        ["underlined", `${word} 0 g 100 698 40 0.6 re f`],
+        ["struck through", `${word} 0 g 100 703.5 40 0.6 re f`],
+        ["a box over the upper edge only", `${word} 0 g 90 707.5 60 6 re f`],
+        ["a table line just above", `${word} 0 g 90 710 300 0.5 re f`],
+      ]) {
+        assert.match(page(font, 12, content).text, /Kestrel/u, label);
+      }
+    });
+  }
+
+  test("a phrase under the bar has no place", () => {
+    const pdf = makePdf([{ content: `${text("Jane Doe")} 0 g 90 699 120 10.8 re f` }]);
+    const [phrase] = readText(pdf, { phrases: [{ pageIndex: 0, text: "Jane Doe" }] }).phrases;
+    assert.deepEqual(phrase.places, []);
+  });
+});
+
+describe("what the third fix round changed by mistake (DK-134)", () => {
+  test("a picture under a solid strip of 1.3 pt is partly hidden", () => {
+    const content = `${PICTURE} q 200 0 0 100 100 600 cm /W Do Q`;
+    const objects = { im: grayPicture(4, 4), ...maskedCover(600, 300, (x) => (x >= 300 && x <= 303 ? 255 : 0)) };
+    const { pictures } = readPage(makePdf([{ content, resources: "/XObject << /Im @im /W @cover >>" }], objects));
+    assert.equal(pictures[0], "partly_hidden");
+  });
+
+  test("white text on black stripes that are painted white again is hidden", () => {
+    const stripes = { dict: "/Type /XObject /Subtype /Image /ImageMask true /Width 64 /Height 1 /BitsPerComponent 1", data: "UUUUUUUU" };
+    const paint = (colour) => `q ${colour} 120 0 0 30 100 680 cm /M Do Q`;
+    const content = `${paint("0 g")} ${paint("1 g")} 1 g ${text("SECRET")}`;
+    assert.equal(readPage(makePdf([{ content, resources: "/XObject << /M @stripes >>" }], { stripes })).text, "");
+  });
+
+  test("a layer that a viewer rule switches on counts as on, also under /Not", () => {
+    const read = (layer) =>
+      readPage(
+        makePdf([{ content: `/OC /L BDC ${text("LAYER")} EMC`, resources: "/Properties << /L @layer >>" }], {
+          catalog:
+            "<< /Type /Catalog /Pages @pages /OCProperties << /OCGs [@group] /D << /BaseState /OFF " +
+            "/AS [<< /Event /View /Category [/View] /OCGs [@group] >>] >> >> >>",
+          group: "<< /Type /OCG /Name (a) /Usage << /View << /ViewState /ON >> >> >>",
+          layer,
+        }),
+      ).text;
+    assert.equal(read("<< /Type /OCMD /VE [/Not @group] >>"), "");
+  });
+
+  test("white text over a box in a layer that cannot be told is not returned", () => {
+    const layer = `<< /Type /OCMD /VE ${"[/Not ".repeat(17)}@group${"]".repeat(17)} >>`;
+    const content = `/OC /L BDC 0 g 90 690 200 30 re f EMC 1 g ${text("SECRET")}`;
+    const { text: words, reason } = readPage(
+      makePdf([{ content, resources: "/Properties << /L @layer >>" }], { layer, group: "<< /Type /OCG /Name (a) >>" }),
+    );
+    assert.deepEqual([words, reason], ["", "visibility_unclear"]);
+  });
+});
