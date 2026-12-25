@@ -28,10 +28,10 @@ const makePdf = (pages, extraObjects = {}) => {
     pages: `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `@page${i}`).join(" ")}] >>`,
     F1: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
   };
-  pages.forEach(({ content, resources = "", extra = "", box = "0 0 612 792" }, index) => {
+  pages.forEach(({ content, resources = "", extra = "", box = "0 0 612 792", fonts = "" }, index) => {
     objects[`page${index}`] =
       `<< /Type /Page /Parent @pages /MediaBox [${box}] ` +
-      `/Resources << /Font << /F1 @F1 >> ${resources} >> /Contents @content${index} ${extra} >>`;
+      `/Resources << /Font << /F1 @F1 ${fonts} >> ${resources} >> /Contents @content${index} ${extra} >>`;
     objects[`content${index}`] = { dict: "", data: content };
   });
   Object.assign(objects, extraObjects);
@@ -581,5 +581,208 @@ describe("one extreme page never costs the others (DK-134 items 1 and 4)", () =>
     const fm = { dict: `${FORM} /Resources << /Font << ${fonts} >> >>`, data: "q Q" };
     const milliseconds = timeOf(drawForm(5_000, { fm }));
     assert.ok(milliseconds < 3_000, `took ${milliseconds} ms`);
+  });
+});
+
+// --- Third fix round ------------------------------------------------------
+
+const FORM_DICT = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+const KEEP = text("Keep", 100, 100);
+/** Text, reason and pictures of page 1, which both calls must agree about. */
+const readPage = (pdf) => {
+  const [page] = readText(pdf).pages;
+  const [listed] = listPictures(pdf).pages;
+  assert.equal(listed.reason, page.reason);
+  const pictures = listed.images.map(({ imageIndex }) => readPicture(pdf, { imageIndex }));
+  return { text: page.text, reason: page.reason, page, pictures: pictures.map(({ image, bytes }) => (bytes ? "ok" : image.reason)) };
+};
+
+describe("a picture too faint to see is not handed over (DK-134 round 3, A)", () => {
+  const group = (content, objects) => ({
+    dict: `${FORM_DICT} /Group << /S /Transparency >> /Resources << /XObject << /Im @im /In @inner >> /ExtGState << /G @state >> >>`,
+    data: content,
+    ...objects,
+  });
+  const withOpacity = (opacity, content, form, inner = PICTURE) =>
+    makePdf([{ content: `${KEEP} ${content}`, resources: "/XObject << /Im @im /Fm @form >> /ExtGState << /G @state >>" }], {
+      im: grayPicture(4, 4),
+      state: `<< /ca ${opacity} >>`,
+      form: group(form),
+      inner: { dict: `${FORM_DICT} /Group << /S /Transparency >> /Resources << /XObject << /Im @im >> >>`, data: inner },
+    });
+  for (const [opacity, pictures] of [[0, []], [0.01, []], [0.03, []], [0.04, ["ok"]], [1, ["ok"]]]) {
+    test(`opacity ${opacity}: ${pictures.length ? "handed over" : "left out"}`, () => {
+      assert.deepEqual(readPage(withOpacity(opacity, `q /G gs ${PICTURE} Q`, "")).pictures, pictures, "its own");
+      assert.deepEqual(readPage(withOpacity(opacity, "q /G gs /Fm Do Q", PICTURE)).pictures, pictures, "of its group");
+    });
+  }
+  test("the opacities of nested groups count together", () => {
+    assert.deepEqual(readPage(withOpacity(0.15, "q /G gs /Fm Do Q", "/G gs /In Do")).pictures, []);
+    assert.deepEqual(readPage(withOpacity(0.5, "q /G gs /Fm Do Q", "/G gs /In Do")).pictures, ["ok"]);
+  });
+});
+
+describe("layers (DK-134 round 3, B and C)", () => {
+  const LAYERS = {
+    on: "<< /Type /OCG /Name (On) >>",
+    off: "<< /Type /OCG /Name (Off) >>",
+    im: grayPicture(4, 4),
+  };
+  const CATALOG = "<< /Type /Catalog /Pages @pages /OCProperties << /OCGs [@on @off] /D << /Order [@on @off] /OFF [@off] >> >> >>";
+  const inLayer = (layer, objects = {}) =>
+    makePdf(
+      [{ content: `${KEEP} /OC /L BDC ${text("LAYER")} ${PICTURE} EMC`, resources: "/Properties << /L @layer >> /XObject << /Im @im >>" }],
+      { catalog: CATALOG, ...LAYERS, layer, ...objects },
+    );
+  const assertShows = (pdf, shows, label) => {
+    const { text: words, reason, pictures } = readPage(pdf);
+    assert.equal(reason, null, label);
+    assert.equal(words.includes("LAYER"), shows, label);
+    assert.deepEqual(pictures, shows ? ["ok"] : [], label);
+  };
+
+  test("a rule or a part of it may be stored as a reference", () => {
+    const rule = "<< /Type /OCMD /VE @rule >>";
+    assertShows(inLayer(rule, { rule: "[/Not @on]" }), false, "not on");
+    assertShows(inLayer(rule, { rule: "[/Not @off]" }), true, "not off");
+    assertShows(inLayer("<< /Type /OCMD /VE [/And @on @part] >>", { part: "[/Not @on]" }), false, "a part");
+    assertShows(inLayer("<< /Type /OCMD /VE [/Or @off @part] >>", { part: "[/And @on @on]" }), true, "a part of /Or");
+  });
+
+  test("the four policies, with the list direct or as a reference", () => {
+    for (const [policy, layers, shows] of [
+      ["AnyOn", "@on @off", true], ["AllOn", "@on @off", false], ["AnyOff", "@on @off", true], ["AllOff", "@on @off", false],
+      ["AllOff", "@off", true], ["AnyOff", "@on", false], ["AllOn", "@on null", true],
+    ]) {
+      assertShows(inLayer(`<< /Type /OCMD /OCGs [${layers}] /P /${policy} >>`), shows, `${policy} ${layers}`);
+      assertShows(inLayer(`<< /Type /OCMD /OCGs @list /P /${policy} >>`, { list: `[${layers}]` }), shows, `${policy} @[${layers}]`);
+    }
+  });
+
+  test("a rule that is too deep or unknown is unclear, never visible", () => {
+    for (const rule of [`[/Not ${"[/And ".repeat(20)}@on${"]".repeat(20)}]`, "[/Not [/Xor @on @off]]"]) {
+      const { text: words, reason, pictures } = readPage(inLayer(`<< /Type /OCMD /VE ${rule} >>`));
+      assert.deepEqual([words, reason, pictures], ["", "visibility_unclear", ["visibility_unclear"]]);
+    }
+  });
+
+  test("ordinary files with layers stay readable", () => {
+    const watermark = (layer) => ({
+      mark: { dict: `${FORM_DICT} /OC ${layer} /Resources << /Font << /F1 @F1 >> >>`, data: `0.5 g ${text("DRAFT", 200, 300, 40)}` },
+    });
+    const stamped = (objects) => makePdf([{ content: `${text("Agreement")} /Fm0 Do`, resources: "/XObject << /Fm0 @mark >>" }], { ...LAYERS, ...objects });
+    const acrobat = watermark("<< /Type /OCMD /OCGs @on >>");
+    assert.equal(readPage(stamped({ catalog: CATALOG, ...acrobat })).text, "Agreement\nDRAFT");
+    assert.equal(readPage(stamped({ catalog: CATALOG, ...watermark("<< /Type /OCMD /OCGs @off >>") })).text, "Agreement");
+    assert.equal(readPage(stamped(acrobat)).text, "Agreement\nDRAFT", "a page taken out of its file, without /OCProperties");
+
+    const drawing =
+      `${text("Plan", 100, 700)} /OC /A BDC ${text("Walls", 100, 600)} EMC /OC /B BDC ${text("Cables", 100, 500)} EMC ` +
+      `/OC /C BDC ${text("Room 12", 100, 400)} EMC`;
+    const resources = "/Properties << /A @on /B @off /C @on >>";
+    assert.equal(readPage(makePdf([{ content: drawing, resources }], { catalog: CATALOG, ...LAYERS })).text, "Plan\nWalls\nRoom 12");
+    assert.equal(readPage(makePdf([{ content: drawing, resources }], LAYERS)).text, "Plan\nWalls\nCables\nRoom 12");
+  });
+});
+
+/** A white picture with a soft mask of `width` x `height`, over what is there. */
+const maskedCover = (width, height, sample) => ({
+  cover: grayPicture(1, 1, Buffer.from([255]), "/SMask @mask"),
+  mask: grayPicture(width, height, Buffer.from(Array.from({ length: width * height }, (_, i) => sample(i % width, Math.floor(i / width))))),
+});
+
+describe("masks are read in full (DK-134 round 3, D)", () => {
+  const under = (width, height, sample) =>
+    readPage(
+      makePdf([{ content: `${text("SECRET")} ${KEEP} q 300 0 0 60 90 685 cm /W Do Q`, resources: "/XObject << /W @cover >>" }], maskedCover(width, height, sample)),
+    ).text;
+  test("visible text under a fine pattern is read, covered text is not", () => {
+    assert.equal(under(2000, 1, (x) => (x % 2 ? 0 : 255)), "SECRET\nKeep");
+    assert.equal(under(2000, 1, (x) => (x % 2 ? 255 : 0)), "SECRET\nKeep");
+    assert.equal(under(2000, 1, () => 0), "SECRET\nKeep");
+    assert.equal(under(2000, 1, () => 255), "Keep");
+  });
+
+  test("a 1-bit checkerboard at 600 dpi hides nothing", () => {
+    const [width, height] = [1600, 500];
+    const row = width / 8;
+    const bits = Buffer.alloc(row * height);
+    for (let y = 0; y < height; y++) bits.fill(y % 2 ? 0x55 : 0xaa, y * row, (y + 1) * row);
+    const objects = {
+      cover: grayPicture(1, 1, Buffer.from([255]), "/SMask @mask"),
+      mask: {
+        dict: `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceGray /BitsPerComponent 1 /Filter /FlateDecode`,
+        data: deflateSync(bits),
+      },
+    };
+    const content = `${text("SECRET", 100, 700, 24)} q 192 0 0 60 90 685 cm /W Do Q`;
+    assert.equal(readPage(makePdf([{ content, resources: "/XObject << /W @cover >>" }], objects)).text, "SECRET");
+  });
+});
+
+describe("fonts and unknown letters (DK-134 round 3, E and F)", () => {
+  const type0 = (more, descendant = "") => ({
+    F2: `<< /Type /Font /Subtype /Type0 /BaseFont /Made /Encoding /Identity-H /DescendantFonts [@cid] ${more} >>`,
+    cid:
+      "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Made /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> " +
+      `/DW 600 ${descendant} /FontDescriptor @about >>`,
+    about: `<< /Type /FontDescriptor /FontName /Made /Flags 4 /FontBBox [0 -200 1000 800] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 700 /StemV 80 ${descendant ? "/FontFile2 @program" : ""} >>`,
+  });
+
+  test("a font that unpacks to a very large size is not opened, and the page is read", () => {
+    const map = "1 begincodespacerange <0000> <ffff> endcodespacerange 1 beginbfrange <0041> <0043> <0041> endbfrange";
+    const packed = deflateSync(Buffer.alloc(200 * 1024 * 1024));
+    const script = `
+      const main = require(${JSON.stringify(require.resolve("../../pdf-core/wasm/pkg/pdf_core_wasm.js"))});
+      const [page] = main.page_text(new Uint8Array(require("node:fs").readFileSync(0)), "{}").pages;
+      console.log(JSON.stringify([page.text, page.reason, process.memoryUsage().rss]));`;
+    for (const program of [
+      { dict: "/Filter /FlateDecode", data: packed },
+      { dict: "/Filter [/FlateDecode /FlateDecode]", data: deflateSync(packed) },
+    ]) {
+      const pdf = makePdf([{ content: "BT /F2 12 Tf 100 700 Td <004100420043> Tj ET", fonts: "/F2 @F2" }], {
+        ...type0("/ToUnicode @map", "/CIDToGIDMap /Identity"),
+        map: { dict: "", data: map },
+        program,
+      });
+      const [words, reason, memory] = JSON.parse(execFileSync(process.execPath, ["-e", script], { input: pdf, encoding: "utf8" }));
+      assert.deepEqual([words, reason], ["ABC", null]);
+      assert.ok(memory < 300 * 1024 * 1024, `took ${Math.round(memory / 1024 / 1024)} MB`);
+    }
+  });
+
+  test("unknown_letters from 20 unknown letters that are a fifth of the page, with the text kept", () => {
+    for (const [known, unknown, reason] of [
+      [10, 19, null], [10, 20, "unknown_letters"], [80, 20, "unknown_letters"], [81, 20, null], [80, 19, null], [500, 1, null],
+    ]) {
+      const content = `${text("A".repeat(known), 50, 700, 1)} BT /F2 1 Tf 50 600 Td <${"0041".repeat(unknown)}> Tj ET`;
+      const result = readPage(makePdf([{ content, fonts: "/F2 @F2" }], type0("")));
+      const label = `${known} known, ${unknown} unknown`;
+      assert.deepEqual([result.text, result.reason], ["A".repeat(known), reason], label);
+      assert.equal(result.page.failure, null, label);
+      assert.equal(result.page.needsRecognition, reason !== null, label);
+    }
+  });
+});
+
+describe("small points of the third fix round (DK-134)", () => {
+  test("a region beside a turned picture maps to no pixels", () => {
+    const page = { box: { left: 0, bottom: 0, width: 612, height: 792 }, rotation: 0 };
+    const image = { matrix: [100, 100, -100, 100, 100, 0], pixelWidth: 100, pixelHeight: 100 };
+    const pixels = (region) => main.map_page_region(JSON.stringify({ page, image, from: "points", region })).pixels;
+    assert.equal(pixels({ left: 210, bottom: 0, width: 10, height: 200 }), null);
+    assert.notEqual(pixels({ left: 90, bottom: 90, width: 20, height: 20 }), null);
+  });
+
+  test("maxImageBytes also holds for the decoded samples", () => {
+    const im = {
+      dict: "/Type /XObject /Subtype /Image /Width 1000 /Height 1000 /ColorSpace /DeviceGray /BitsPerComponent 16 /Filter /FlateDecode",
+      data: deflateSync(Buffer.alloc(2_000_000, 7)),
+    };
+    const pdf = makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }], { im });
+    for (const [maxImageBytes, status] of [[1_500_000, "too_large"], [2_000_000, "ok"]]) {
+      assert.equal(listPictures(pdf, { maxImageBytes }).pages[0].images[0].status, status);
+      assert.equal(readPicture(pdf, { maxImageBytes }).image.status, status);
+    }
   });
 });
