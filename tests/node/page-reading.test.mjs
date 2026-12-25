@@ -405,6 +405,73 @@ const jpegSize = (jpeg) => {
   throw new Error("no frame header");
 };
 
+/** Data as ASCII 85 text in lines of 60, as ReportLab writes it. */
+const ascii85 = (bytes) => {
+  let out = "";
+  for (let at = 0; at < bytes.length; at += 4) {
+    const group = bytes.subarray(at, at + 4);
+    let value = 0;
+    for (let index = 0; index < 4; index++) value = value * 256 + (group[index] ?? 0);
+    if (value === 0 && group.length === 4) {
+      out += "z";
+      continue;
+    }
+    let letters = "";
+    for (let index = 0; index < 5; index++) {
+      letters = String.fromCharCode(33 + (value % 85)) + letters;
+      value = Math.floor(value / 85);
+    }
+    out += letters.slice(0, group.length + 1);
+  }
+  return `${out}~>`.replace(/(.{60})/gsu, "$1\n");
+};
+
+describe("ordinary documents of the first fix round (DK-134)", () => {
+  const FILTERS = "/Filter [/ASCII85Decode /FlateDecode]";
+  const written = (content) => ascii85(deflateSync(Buffer.from(content)));
+  const reportLab = (data) => makePdf([{ content: "" }, NEXT_PAGE], { content0: { dict: FILTERS, data } });
+  const agreement = `${text("Signed by Jane Doe")} ${text("SECRET", 100, 600)} 0 g 90 590 80 30 re f`;
+
+  test("a page as ReportLab writes it is read, and still hides what a reader cannot see", () => {
+    const pdf = reportLab(written(agreement));
+    const { pages, phrases } = readText(pdf, {
+      phrases: [{ pageIndex: 0, text: "Jane Doe" }, { pageIndex: 0, text: "SECRET" }],
+    });
+    assert.deepEqual(pages.map((page) => page.text), ["Signed by Jane Doe", "NEXT PAGE"]);
+    assert.deepEqual(phrases.map(({ places }) => places.length), [1, 0]);
+    assert.deepEqual(listPictures(pdf).pages.map((page) => page.reason), [null, null]);
+  });
+
+  test("such a page is damaged when it is cut off, and too complex past the size limit", () => {
+    const long = written(`${agreement}\n`.repeat(200));
+    const reasons = (data) => readText(reportLab(data)).pages.map((page) => page.reason);
+    assert.deepEqual(reasons(long.slice(0, long.length >> 1)), ["damaged", null]);
+    assert.deepEqual(reasons(written(Buffer.alloc(300 * 1024 * 1024, 32))), ["too_complex", null]);
+  });
+
+  test("redaction still refuses such a page", () => {
+    const areas = JSON.stringify([{ pageIndex: 0, left: 10, top: 10, width: 30, height: 5 }]);
+    assert.throws(() => main.redact_pdf(reportLab(written(agreement)), areas), /unsupported/u);
+  });
+
+  test("words in table cells that touch stay apart, although the edge cuts off the space", () => {
+    const cell = (words, x, width) => `q ${x} 690 ${width} 20 re W n ${text(`${words} `, x, 695)} Q`;
+    // "R0C0" in Helvetica 12 is 30.7 pt wide; the space after it is cut off.
+    const pdf = makePdf([{ content: `${cell("R0C0", 100, 31.5)} ${cell("R0C1", 131.5, 31.5)} ${cell("R0C2", 163, 60)}` }]);
+    const phrases = ["R0C0", "R0C1", "R0C1 R0C2"].map((phrase) => ({ pageIndex: 0, text: phrase }));
+    const regions = [{ pageIndex: 0, left: 0, top: 0, width: 100, height: 100 }];
+    const read = readText(pdf, { phrases, regions });
+    assert.equal(read.pages[0].text, "R0C0 R0C1 R0C2");
+    assert.equal(read.regions[0].text, "R0C0 R0C1 R0C2");
+    assert.deepEqual(read.phrases.map(({ places }) => places.length), [1, 1, 1]);
+  });
+
+  test("a hidden word between two visible ones leaves a space, never its letters", () => {
+    const content = `${text("One", 100)} 3 Tr ${text(" HIDDEN ", 122)} 0 Tr ${text("Two", 180)}`;
+    assert.equal(readText(makePdf([{ content }])).pages[0].text, "One Two");
+  });
+});
+
 describe("one extreme page never costs the others (DK-134 items 1 and 4)", () => {
   test("a page 64 billion points tall does not crash the engine", () => {
     const pdf = makePdf(
