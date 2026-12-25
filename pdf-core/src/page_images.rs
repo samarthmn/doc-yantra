@@ -1075,16 +1075,147 @@ pub(crate) enum ImageOpacity {
 
 /// Reads a picture's own mask: a stencil (`/ImageMask`), a soft mask, a
 /// stencil mask or a colour-key mask.
-pub(crate) fn image_opacity(
+///
+/// Only masks in the formats that [`page_image`] returns as PNG can be read. A
+/// mask in JPEG, JPEG 2000, JBIG2, fax or LZW data, a broken one, and one of
+/// more than `max_pixels` pixels are [`ImageOpacity::Unknown`].
+pub(crate) fn image_opacity(document: &Document, stream: &Stream, max_pixels: u64) -> ImageOpacity {
+    let dict = &stream.dict;
+    let entry =
+        |key: &[u8]| get(document, dict, key, key).filter(|object| !matches!(object, Object::Null));
+    if is_image_mask(document, dict) {
+        return mask_alpha(document, stream, max_pixels, true);
+    }
+    // Transparency inside the picture's own data exists only in JPEG 2000.
+    let in_data = entry(b"SMaskInData")
+        .and_then(|object| object.as_i64().ok())
+        .is_some_and(|value| value != 0);
+    if in_data
+        && filter_list(document, dict).map_or(true, |filters| {
+            filters
+                .iter()
+                .any(|(_, filter, _)| *filter == Filter::Unsupported("jpx"))
+        })
+    {
+        return ImageOpacity::Unknown;
+    }
+    // A soft mask replaces /Mask. Its /Matte changes colours, not opacity.
+    match entry(b"SMask") {
+        None => {}
+        Some(Object::Name(name)) if name == b"None" => {}
+        Some(Object::Stream(mask)) => return mask_alpha(document, mask, max_pixels, false),
+        Some(_) => return ImageOpacity::Unknown,
+    }
+    match entry(b"Mask") {
+        None => ImageOpacity::Opaque,
+        // The picture paints where this stencil would paint.
+        Some(Object::Stream(mask)) if is_image_mask(document, &mask.dict) => {
+            mask_alpha(document, mask, max_pixels, true)
+        }
+        Some(Object::Array(ranges)) => color_key_alpha(document, stream, ranges, max_pixels),
+        Some(_) => ImageOpacity::Unknown,
+    }
+}
+
+/// Decodes a picture for its opacity, when it has raw samples and at most
+/// `max_pixels` pixels.
+fn decode_for_opacity(document: &Document, stream: &Stream, max_pixels: u64) -> Decoded {
+    let limits = ImageLimits {
+        max_pixels,
+        max_image_bytes: usize::try_from(max_pixels.saturating_mul(3))
+            .unwrap_or(usize::MAX)
+            .min(2 * MAX_IMAGE_BYTES_CEILING),
+    };
+    decode_image(document, stream, limits, &mut PixelBudget::new())
+}
+
+fn opacity_of(width: u32, height: u32, alpha: Vec<u8>) -> ImageOpacity {
+    if alpha.iter().all(|value| *value == 255) {
+        ImageOpacity::Opaque
+    } else {
+        ImageOpacity::Samples {
+            width,
+            height,
+            alpha,
+        }
+    }
+}
+
+/// The opacity a mask stream gives: a stencil, or the gray of a soft mask.
+fn mask_alpha(document: &Document, mask: &Stream, max_pixels: u64, stencil: bool) -> ImageOpacity {
+    let decoded = decode_for_opacity(document, mask, max_pixels);
+    let Ok(Payload::Raw {
+        space,
+        bits,
+        decode,
+        data,
+    }) = decoded.outcome
+    else {
+        return ImageOpacity::Unknown;
+    };
+    if !matches!(
+        (&space, stencil),
+        (Space::Mask, true) | (Space::Gray, false)
+    ) {
+        return ImageOpacity::Unknown;
+    }
+    let mut alpha = to_pixels(
+        &space,
+        bits,
+        decode.as_deref(),
+        decoded.width as usize,
+        decoded.height as usize,
+        &data,
+    );
+    if stencil {
+        // Drawn as a picture, a stencil is black (0) where it paints.
+        for value in &mut alpha {
+            *value = 255 - *value;
+        }
+    }
+    opacity_of(decoded.width, decoded.height, alpha)
+}
+
+/// The opacity a colour-key mask gives: pixels whose stored samples all lie in
+/// `ranges` (a lowest and a highest value for each component) paint nothing.
+fn color_key_alpha(
     document: &Document,
     stream: &Stream,
-    _max_pixels: u64,
+    ranges: &[Object],
+    max_pixels: u64,
 ) -> ImageOpacity {
-    if image_has_transparency(document, &stream.dict) {
-        ImageOpacity::Unknown
-    } else {
-        ImageOpacity::Opaque
+    let decoded = decode_for_opacity(document, stream, max_pixels);
+    let Ok(Payload::Raw {
+        space, bits, data, ..
+    }) = decoded.outcome
+    else {
+        return ImageOpacity::Unknown;
+    };
+    let components = space.components();
+    let ranges: Option<Vec<i64>> = ranges
+        .iter()
+        .map(|item| document.dereference(item).ok()?.1.as_i64().ok())
+        .collect();
+    let Some(ranges) = ranges.filter(|ranges| ranges.len() == 2 * components) else {
+        return ImageOpacity::Unknown;
+    };
+    let width = decoded.width as usize;
+    let bits = usize::from(bits);
+    let row_bytes = (width * components * bits).div_ceil(8);
+    let mut alpha = Vec::with_capacity(width * decoded.height as usize);
+    for row in data.chunks_exact(row_bytes) {
+        for column in 0..width {
+            let hidden = ranges
+                .chunks_exact(2)
+                .enumerate()
+                .all(|(component, range)| {
+                    let value = i64::from(sample_at(row, bits, column * components + component));
+                    (range[0]..=range[1]).contains(&value)
+                });
+            alpha.push(if hidden { 0 } else { 255 });
+        }
     }
+    opacity_of(decoded.width, decoded.height, alpha)
 }
 
 /// One stored sample of a row; the row must hold it.
