@@ -75,7 +75,9 @@ use crate::page_reason::{PageFacts, PageReadReason, decide};
 use crate::page_visibility::{
     Area, Blend, Cap, Clip, ClipShape, Colour, Group, Ink, Join, Judge, LetterLook,
     MAX_PATH_POINTS, Mask, Outline, Paint, PathOutline, Pen, PictureLook, Shape, area_of, common,
+    is_faint,
 };
+use crate::prune::{DecodeError, Leftovers, decode_bounded};
 use crate::redact_pure::{
     self as rp, ClipRule, CodeKey, ContentRefusal, GraphicsState, Matrix, PathGeometry,
 };
@@ -106,6 +108,16 @@ const FORM_DRAW_BYTES: usize = 1024;
 /// Most bytes of font data (character maps, drawn letters) one page reads. A
 /// stream counts for every font that uses it.
 const MAX_FONT_BYTES_PER_PAGE: u64 = 128 * 1024 * 1024;
+/// Most bytes one font program may unpack to. The largest fonts in use, with
+/// every Chinese, Japanese and Korean letter, have about half of this.
+const MAX_FONT_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
+/// Most bytes of font programs one page unpacks. A program counts once to be
+/// measured and once for every font that uses it. Past it, fonts are read
+/// without their programs.
+const MAX_FONT_PROGRAM_BYTES_PER_PAGE: u64 = 512 * 1024 * 1024;
+/// Counted at least for font data that cannot be decoded: a part of it may
+/// have been unpacked before that shows.
+const BROKEN_FONT_DATA_BYTES: u64 = 8 * 1024 * 1024;
 /// Most steps one page takes to look up fonts, layers and other resources and
 /// to look through the values of form fields.
 const MAX_LOOKUP_STEPS_PER_PAGE: u64 = 20_000_000;
@@ -309,8 +321,8 @@ pub struct PageText {
     pub image_only: bool,
     /// The page shows something but no readable text (images, drawings,
     /// outlined text or glyphs without Unicode), its images cover at least a
-    /// quarter of the page (a scanned body with a native text header), or it
-    /// could not be read.
+    /// quarter of the page (a scanned body with a native text header), a good
+    /// part of its letters are glyphs without Unicode, or it could not be read.
     pub needs_recognition: bool,
     /// Why the page needs recognition; set exactly when it does.
     pub reason: Option<PageReadReason>,
@@ -646,9 +658,9 @@ fn flate_content(stream: &Stream, page_index: u32, label: &str, limit: usize) ->
     })
 }
 
-/// How many bytes a stream of a font decodes to: exactly for plain and Flate
-/// data, and otherwise an estimate.
-fn decoded_length(stream: &Stream) -> u64 {
+/// How many bytes a stream of a font decodes to, its stored ones included.
+/// Data in other filters than one Flate is decoded for that, within a limit.
+fn decoded_length(document: &Document, stream: &Stream) -> u64 {
     let length = stream.content.len() as u64;
     if !stream.dict.has(b"Filter") {
         return length;
@@ -658,8 +670,66 @@ fn decoded_length(stream: &Stream) -> u64 {
             let limit = usize::try_from(MAX_FONT_BYTES_PER_PAGE).unwrap_or(usize::MAX);
             length + inflate_check(&stream.content, limit).1
         }
-        _ => length.saturating_mul(16),
+        _ => match decode_bounded(document, stream, Leftovers::Skip) {
+            Ok(data) => length + data.len() as u64,
+            Err(DecodeError::Limit) => u64::MAX,
+            Err(DecodeError::Unsupported(_)) => {
+                length.saturating_mul(16).max(BROKEN_FONT_DATA_BYTES)
+            }
+        },
     }
+}
+
+/// The work of unpacking a font program (`/FontFile2`), and whether page reading
+/// opens it: only plain and simple Flate data of a length measured here.
+fn program_size(stream: &Stream) -> (u64, bool) {
+    let length = stream.content.len() as u64;
+    let plain = (length, length <= MAX_FONT_PROGRAM_BYTES as u64);
+    if !stream.dict.has(b"Filter") {
+        return plain;
+    }
+    let predicted = stream
+        .dict
+        .get(b"DecodeParms")
+        .and_then(Object::as_dict)
+        .is_ok_and(|parms| parms.has(b"Predictor"));
+    match stream.filters() {
+        Ok(filters) if filters.as_slice() == [b"FlateDecode".as_slice()] && !predicted => {
+            let (end, unpacked) = inflate_check(&stream.content, MAX_FONT_PROGRAM_BYTES);
+            // Data without a readable start is not a font.
+            let fits = !matches!(end, Inflated::TooLong) && unpacked > 0;
+            (length + unpacked, fits)
+        }
+        Ok(_) => (length, false),
+        // The filter is not a name: the data is taken as it is.
+        Err(_) => plain,
+    }
+}
+
+/// A copy of a Type 0 font that is read without its font program: its letters
+/// then have the size the PDF gives them, as in fonts of other types. `None`
+/// when the font is not built as it should be; it is refused before its program
+/// matters.
+fn without_program(document: &Document, font: &Dictionary) -> Option<Object> {
+    let fonts = entry(document, font, b"DescendantFonts")?.as_array().ok()?;
+    let [descendant] = fonts.as_slice() else {
+        return None;
+    };
+    let mut descendant = document
+        .dereference(descendant)
+        .ok()?
+        .1
+        .as_dict()
+        .ok()?
+        .clone();
+    // The program is only opened for fonts that name this map.
+    descendant.remove(b"CIDToGIDMap");
+    let mut font = font.clone();
+    font.set(
+        "DescendantFonts",
+        Object::Array(vec![Object::Dictionary(descendant)]),
+    );
+    Some(Object::Dictionary(font))
 }
 
 /// The decoded content of a page, its parts joined.
@@ -875,6 +945,8 @@ impl LoadedPdf {
             fonts: BTreeMap::new(),
             font_stream_bytes: BTreeMap::new(),
             font_bytes: 0,
+            programs: BTreeMap::new(),
+            program_bytes: 0,
             letters: 0,
             glyphs: Vec::new(),
             glyph_text: String::new(),
@@ -889,6 +961,7 @@ impl LoadedPdf {
             clip_points: 0,
             letter_clip_checks: 0,
             other_content: false,
+            unclear_layers: 0,
             in_comment: false,
             comment_letters: false,
             comment_text: false,
@@ -975,9 +1048,7 @@ impl OptionalContent {
                 .and_then(|(_, object)| object.as_array().ok())
             {
                 for item in array.iter().take(100_000) {
-                    if let Object::Reference(id) = item {
-                        set.insert(*id);
-                    }
+                    set.extend(layer_id(document, item));
                 }
             }
         }
@@ -1029,11 +1100,11 @@ impl OptionalContent {
                     return;
                 }
                 left -= 1;
-                let Object::Reference(id) = group else {
+                let Some(id) = layer_id(document, group) else {
                     continue;
                 };
                 let usage = document
-                    .get_dictionary(*id)
+                    .get_dictionary(id)
                     .ok()
                     .and_then(|group| entry(document, group, b"Usage"))
                     .and_then(|object| object.as_dict().ok());
@@ -1047,134 +1118,145 @@ impl OptionalContent {
                     })
                 });
                 if off {
-                    self.off_in_viewer.insert(*id);
+                    self.off_in_viewer.insert(id);
                 }
             }
         }
     }
 
-    fn group_visible(&self, id: ObjectId) -> bool {
-        if self.off.contains(&id) || self.off_in_viewer.contains(&id) {
-            return false;
+    /// Whether the layer `object` refers to is on. `None` when it is not a
+    /// layer, so that its state cannot be told.
+    fn layer(&self, document: &Document, object: &Object) -> Option<bool> {
+        let (id, resolved) = document.dereference(object).ok()?;
+        let off = id.is_some_and(|id| self.off.contains(&id));
+        let on = id.is_some_and(|id| self.on.contains(&id));
+        let is_layer = match entry(document, resolved.as_dict().ok()?, b"Type") {
+            Some(kind) => kind.as_name().ok() == Some(b"OCG".as_slice()),
+            // Without a type it is one when the configuration lists it.
+            None => off || on,
+        };
+        if !is_layer {
+            return None;
         }
-        if self.on.contains(&id) {
-            return true;
+        if off || id.is_some_and(|id| self.off_in_viewer.contains(&id)) {
+            return Some(false);
         }
-        !self.base_off
+        Some(on || !self.base_off)
     }
 
     /// Whether an optional-content group or membership dictionary is visible.
-    /// Anything that cannot be resolved counts as hidden, so its content is
-    /// never returned as visible.
+    /// `None` when that cannot be told: it may then show or not.
     /// Every group and expression looked at is counted in `steps`; past the
     /// page's limit the answer means nothing and the page is refused.
-    fn visible(
-        &self,
-        document: &Document,
-        object: &Object,
-        depth: usize,
-        steps: &Cell<u64>,
-    ) -> bool {
-        if depth > MAX_VISIBILITY_DEPTH {
-            return false;
+    fn visible(&self, document: &Document, object: &Object, steps: &Cell<u64>) -> Option<bool> {
+        let (_, resolved) = document.dereference(object).ok()?;
+        if matches!(resolved, Object::Null) {
+            // The same as no entry at all.
+            return Some(true);
         }
-        let Ok((id, resolved)) = document.dereference(object) else {
-            return false;
-        };
-        let Ok(dict) = resolved.as_dict() else {
-            return false;
-        };
-        let kind = dict
-            .get(b"Type")
-            .ok()
-            .and_then(|object| document.dereference(object).ok())
-            .and_then(|(_, object)| object.as_name().ok());
-        match kind {
-            Some(b"OCG") => id.is_none_or(|id| self.group_visible(id)),
-            Some(b"OCMD") => {
-                if let Ok(expression) = dict.get(b"VE") {
-                    return self.expression_visible(document, expression, depth + 1, steps);
-                }
-                let groups: Vec<&Object> = match dict
-                    .get(b"OCGs")
-                    .ok()
-                    .and_then(|object| document.dereference(object).ok())
-                {
-                    None | Some((_, Object::Null)) => return true,
-                    Some((_, Object::Array(items))) => {
-                        if !take_steps(steps, items.len()) {
-                            return false;
-                        }
-                        items.iter().collect()
-                    }
-                    Some(_) => match dict.get(b"OCGs") {
-                        Ok(object) => vec![object],
-                        Err(_) => return true,
-                    },
-                };
-                if groups.is_empty() {
-                    return true;
-                }
-                if !take_steps(steps, groups.len()) {
-                    return false;
-                }
-                let states: Vec<bool> = groups
-                    .iter()
-                    .map(|group| match group {
-                        Object::Reference(id) => self.group_visible(*id),
-                        Object::Null => true,
-                        _ => false,
-                    })
-                    .collect();
-                let policy = dict
-                    .get(b"P")
-                    .ok()
-                    .and_then(|object| document.dereference(object).ok())
-                    .and_then(|(_, object)| object.as_name().ok());
-                match policy {
-                    Some(b"AllOn") => states.iter().all(|state| *state),
-                    Some(b"AnyOff") => states.iter().any(|state| !*state),
-                    Some(b"AllOff") => states.iter().all(|state| !*state),
-                    _ => states.iter().any(|state| *state),
-                }
+        let dict = resolved.as_dict().ok()?;
+        let kind = entry(document, dict, b"Type").and_then(|kind| kind.as_name().ok());
+        if kind != Some(b"OCMD".as_slice()) {
+            return self.layer(document, object);
+        }
+        if let Ok(expression) = dict.get(b"VE") {
+            let (_, resolved) = document.dereference(expression).ok()?;
+            match resolved {
+                Object::Null => {}
+                Object::Array(_) => return self.expression(document, resolved, 1, steps),
+                _ => return None,
             }
-            _ => false,
+        }
+        let groups: Vec<&Object> = match dict.get(b"OCGs") {
+            Err(_) => Vec::new(),
+            Ok(object) => match document.dereference(object) {
+                Ok((_, Object::Array(items))) => items.iter().collect(),
+                _ => vec![object],
+            },
+        };
+        if !take_steps(steps, groups.len()) {
+            return None;
+        }
+        // Empty entries and references to nothing do not count.
+        let mut states = groups
+            .into_iter()
+            .filter(|group| {
+                !matches!(
+                    document.dereference(group),
+                    Ok((_, Object::Null)) | Err(lopdf::Error::ObjectNotFound(_))
+                )
+            })
+            .map(|group| self.layer(document, group))
+            .peekable();
+        if states.peek().is_none() {
+            return Some(true);
+        }
+        match entry(document, dict, b"P").map(|policy| policy.as_name().ok()) {
+            None | Some(Some(b"AnyOn")) => any_on(states),
+            Some(Some(b"AllOn")) => all_on(states),
+            Some(Some(b"AnyOff")) => all_on(states).map(|on| !on),
+            Some(Some(b"AllOff")) => any_on(states).map(|on| !on),
+            Some(_) => None,
         }
     }
 
-    fn expression_visible(
+    /// The value of a visibility expression: a layer, or a list of an operator
+    /// and its operands. `None` when it cannot be told, also past the depth
+    /// limit and for an operator that is not known. It is never `false` then,
+    /// as `/Not` would turn that into "visible".
+    fn expression(
         &self,
         document: &Document,
         object: &Object,
         depth: usize,
         steps: &Cell<u64>,
-    ) -> bool {
+    ) -> Option<bool> {
         if depth > MAX_VISIBILITY_DEPTH || !take_steps(steps, 1) {
-            return false;
+            return None;
         }
-        if let Object::Reference(id) = object {
-            return self.group_visible(*id);
+        let (_, resolved) = document.dereference(object).ok()?;
+        let Object::Array(items) = resolved else {
+            return self.layer(document, object);
+        };
+        let (operator, operands) = items.split_first()?;
+        let operator = document.dereference(operator).ok()?.1.as_name().ok()?;
+        if operands.is_empty() {
+            return None;
         }
-        let Ok((_, resolved)) = document.dereference(object) else {
-            return false;
-        };
-        let Ok(items) = resolved.as_array() else {
-            return false;
-        };
-        let Some(operator) = items.first().and_then(|item| item.as_name().ok()) else {
-            return false;
-        };
-        let operands = &items[1..];
         let mut values = operands
             .iter()
-            .map(|item| self.expression_visible(document, item, depth + 1, steps));
+            .map(|item| self.expression(document, item, depth + 1, steps));
         match operator {
-            b"And" => !operands.is_empty() && values.all(|value| value),
-            b"Or" => values.any(|value| value),
-            b"Not" => operands.len() == 1 && values.next().is_some_and(|value| !value),
-            _ => false,
+            b"And" => all_on(values),
+            b"Or" => any_on(values),
+            b"Not" if operands.len() == 1 => values.next()?.map(|value| !value),
+            _ => None,
         }
     }
+}
+
+/// Whether all of `states` are on. One that cannot be told matters only when
+/// none of the others is off.
+fn all_on(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    let mut all = Some(true);
+    for state in states {
+        match state {
+            Some(true) => {}
+            Some(false) => return Some(false),
+            None => all = None,
+        }
+    }
+    all
+}
+
+/// Whether any of `states` is on, in the same way.
+fn any_on(states: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    all_on(states.map(|state| state.map(|on| !on))).map(|none| !none)
+}
+
+/// The object a list of layers names, followed to its end.
+fn layer_id(document: &Document, item: &Object) -> Option<ObjectId> {
+    document.dereference(item).ok()?.0
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,14 +1401,14 @@ impl PageScan {
 
     pub(crate) fn summary(&self) -> PageSummary {
         let mut left_out = LeftOutText::default();
-        let mut has_visible_text = false;
+        let mut known_letters = 0u64;
         let mut visible_glyphs = false;
         for glyph in &self.glyphs {
             match glyph.visibility {
                 GlyphVisibility::Visible => {
                     visible_glyphs = true;
                     match self.text_of(glyph) {
-                        Some(text) => has_visible_text |= !text.trim().is_empty(),
+                        Some(text) => known_letters += u64::from(!text.trim().is_empty()),
                         None => left_out.unmapped += 1,
                     }
                 }
@@ -1337,14 +1419,15 @@ impl PageScan {
                 GlyphVisibility::Unclear => {}
             }
         }
+        let has_visible_text = known_letters > 0;
         let visible_images = self.images.len() as u64;
         let empty = !visible_glyphs && !self.unclear && visible_images == 0 && !self.other_content;
         let reason = decide(PageFacts {
             unclear: self.unclear,
             empty,
             image_share: self.image_share(),
-            has_visible_text,
-            has_unknown_letters: left_out.unmapped > 0,
+            known_letters,
+            unknown_letters: left_out.unmapped,
         });
         PageSummary {
             has_visible_text: has_visible_text && !self.unclear,
@@ -1740,7 +1823,8 @@ struct PicturePlace {
     seq: u64,
     clip: Clip,
     group: usize,
-    masked: bool,
+    /// It is painted through a soft mask, or in a layer that may be off.
+    unclear: bool,
 }
 
 /// The resources in force in a form: its own first, then those of what it is
@@ -1798,6 +1882,9 @@ struct Scanner<'a> {
     /// Decoded length of the font streams met.
     font_stream_bytes: BTreeMap<ObjectId, u64>,
     font_bytes: u64,
+    /// The size of the font programs met, and whether they may be unpacked.
+    programs: BTreeMap<ObjectId, (u64, bool)>,
+    program_bytes: u64,
     /// Letters seen so far, those in comments included.
     letters: usize,
     glyphs: Vec<ScannedGlyph>,
@@ -1817,6 +1904,9 @@ struct Scanner<'a> {
     clip_points: usize,
     letter_clip_checks: usize,
     other_content: bool,
+    /// How many layers around what is being walked may be on or off. What is
+    /// in them may show or not.
+    unclear_layers: usize,
     /// The drawing of a comment or form field is being walked: its letters
     /// and pictures are not page content.
     in_comment: bool,
@@ -1908,10 +1998,27 @@ impl<'a> Scanner<'a> {
         None
     }
 
-    /// Whether a layer is on. Counted in [`Self::steps`].
-    fn layer_visible(&self, layer: &Object) -> bool {
+    /// Whether a layer is on, or `None` when that cannot be told. Counted in
+    /// [`Self::steps`].
+    fn layer_visible(&self, layer: &Object) -> Option<bool> {
         self.optional_content
-            .visible(self.document, layer, 0, &self.steps)
+            .visible(self.document, layer, &self.steps)
+    }
+
+    /// Whether the layer that a picture, form or comment names in `/OC` is on.
+    fn own_layer_visible(&self, dict: &Dictionary) -> Option<bool> {
+        dict.get(b"OC")
+            .map_or(Some(true), |layer| self.layer_visible(layer))
+    }
+
+    /// The opacity of `group` and of the groups it is in, together.
+    fn group_alpha(&self, mut group: usize) -> f64 {
+        let mut alpha = 1.0;
+        while group != 0 {
+            alpha *= self.groups[group].alpha;
+            group = self.groups[group].parent;
+        }
+        alpha
     }
 
     /// The font a content stream calls `name`.
@@ -1941,8 +2048,15 @@ impl<'a> Scanner<'a> {
             Some(Some(font)) => Rc::clone(font),
             Some(None) => return Err(refused("cannot be read")),
             None => {
-                self.take_font(object)?;
-                match rp::parse_font(self.document, object, page_index) {
+                let plain = if self.take_font(object)? {
+                    None
+                } else {
+                    object
+                        .as_dict()
+                        .ok()
+                        .and_then(|font| without_program(self.document, font))
+                };
+                match rp::parse_font(self.document, plain.as_ref().unwrap_or(object), page_index) {
                     Ok(metrics) => {
                         let font = Rc::new(PageFont {
                             object,
@@ -1965,10 +2079,11 @@ impl<'a> Scanner<'a> {
 
     /// Counts the work of reading a font before it is read: many fonts can
     /// name the same large character map, list of widths or drawn letter.
-    fn take_font(&mut self, font: &'a Object) -> Result<()> {
+    /// `false` when the font must be read without its font program.
+    fn take_font(&mut self, font: &'a Object) -> Result<bool> {
         let document = self.document;
         let Ok(font) = font.as_dict() else {
-            return Ok(());
+            return Ok(true);
         };
         let descendant = entry(document, font, b"DescendantFonts")
             .and_then(|object| object.as_array().ok())
@@ -1988,14 +2103,6 @@ impl<'a> Scanner<'a> {
                 self.take_array(entry(document, encoding, b"Differences"));
             }
         }
-        if !font.has(b"ToUnicode") {
-            // Its letters may be looked up in the font program.
-            let program = descendant
-                .and_then(|dict| entry(document, dict, b"FontDescriptor"))
-                .and_then(|object| object.as_dict().ok())
-                .and_then(|descriptor| descriptor.get(b"FontFile2").ok());
-            streams.extend(program);
-        }
         if let Some(letters) =
             entry(document, font, b"CharProcs").and_then(|object| object.as_dict().ok())
         {
@@ -2010,7 +2117,7 @@ impl<'a> Scanner<'a> {
             };
             let bytes = match id.and_then(|id| self.font_stream_bytes.get(&id)) {
                 Some(bytes) => *bytes,
-                None => decoded_length(stream),
+                None => decoded_length(document, stream),
             };
             if let Some(id) = id {
                 self.font_stream_bytes.insert(id, bytes);
@@ -2023,7 +2130,42 @@ impl<'a> Scanner<'a> {
                 ));
             }
         }
-        Ok(())
+        Ok(descendant.is_none_or(|descendant| self.take_program(descendant)))
+    }
+
+    /// Whether the program of a Type 0 font, which gives the exact size of its
+    /// letters, may be unpacked. It is counted before that.
+    fn take_program(&mut self, descendant: &'a Dictionary) -> bool {
+        let document = self.document;
+        let opened = entry(document, descendant, b"CIDToGIDMap")
+            .and_then(|object| object.as_name().ok())
+            == Some(b"Identity".as_slice());
+        let program = entry(document, descendant, b"FontDescriptor")
+            .and_then(|object| object.as_dict().ok())
+            .and_then(|descriptor| descriptor.get(b"FontFile2").ok())
+            .filter(|_| opened)
+            .and_then(|object| document.dereference(object).ok());
+        let Some((id, Object::Stream(stream))) = program else {
+            return true;
+        };
+        if self.program_bytes >= MAX_FONT_PROGRAM_BYTES_PER_PAGE {
+            return false;
+        }
+        let known = id.and_then(|id| self.programs.get(&id)).copied();
+        let (bytes, fits) = known.unwrap_or_else(|| {
+            let size = program_size(stream);
+            // Measuring it is work too, also when it is not unpacked then.
+            self.program_bytes = self.program_bytes.saturating_add(size.0);
+            size
+        });
+        if let Some(id) = id {
+            self.programs.insert(id, (bytes, fits));
+        }
+        if !fits {
+            return false;
+        }
+        self.program_bytes = self.program_bytes.saturating_add(bytes);
+        self.program_bytes <= MAX_FONT_PROGRAM_BYTES_PER_PAGE
     }
 
     /// Counts the items of an array and of the arrays in it.
@@ -2062,8 +2204,11 @@ impl<'a> Scanner<'a> {
         };
         let mut state = initial;
         let mut stack: Vec<ScanState> = Vec::new();
-        let mut marked: Vec<bool> = Vec::new();
+        // Whether each marked part being walked shows, as far as its layer
+        // says.
+        let mut marked: Vec<Option<bool>> = Vec::new();
         let mut hidden_depth = 0usize;
+        let unclear_outside = self.unclear_layers;
         let mut text: Option<TextObject> = None;
         let mut path = PathGeometry::default();
         let mut outline = PathOutline::default();
@@ -2379,7 +2524,7 @@ impl<'a> Scanner<'a> {
                     state.graphics.miter_limit = limit.max(1.0);
                 }
                 "BMC" => {
-                    marked.push(false);
+                    marked.push(Some(true));
                 }
                 "BDC" => {
                     rp::require_operands(operation, 2, page_index)?;
@@ -2388,21 +2533,28 @@ impl<'a> Scanner<'a> {
                         .map_err(|_| {
                             rp::unsupported(page_index, "marked-content tag is not a name")
                         })?;
-                    let hides = tag == b"OC"
-                        && !self.marked_content_visible(&resources, &operation.operands[1]);
-                    if hides {
-                        hidden_depth += 1;
+                    let shows = if tag == b"OC" {
+                        self.marked_content_visible(&resources, &operation.operands[1])
+                    } else {
+                        Some(true)
+                    };
+                    match shows {
+                        Some(true) => {}
+                        Some(false) => hidden_depth += 1,
+                        None => self.unclear_layers += 1,
                     }
-                    marked.push(hides);
+                    marked.push(shows);
                 }
-                "EMC" => {
-                    if marked.pop() == Some(true) {
-                        hidden_depth -= 1;
-                    }
-                }
+                "EMC" => match marked.pop() {
+                    Some(Some(false)) => hidden_depth -= 1,
+                    Some(None) => self.unclear_layers -= 1,
+                    Some(Some(true)) | None => {}
+                },
                 _ => {}
             }
         }
+        // A part that is not closed ends with the content it is in.
+        self.unclear_layers = unclear_outside;
         Ok(())
     }
 
@@ -2664,7 +2816,7 @@ impl<'a> Scanner<'a> {
             clip: state.clip.clone(),
             alpha: painted.alpha,
             blend: state.blend,
-            solid: painted.solid && !state.soft_mask,
+            solid: painted.solid && !state.soft_mask && self.unclear_layers == 0,
             colour: painted.colour,
             mask,
             group: state.group,
@@ -2672,11 +2824,13 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    fn marked_content_visible(&self, resources: &Resources<'a>, property: &Object) -> bool {
+    /// Whether the layer of a marked part is on; `None` when that cannot be
+    /// told, also when the resources do not have it.
+    fn marked_content_visible(&self, resources: &Resources<'a>, property: &Object) -> Option<bool> {
         match property {
             Object::Name(name) => self
                 .resource(resources, b"Properties", name)
-                .is_some_and(|layer| self.layer_visible(layer)),
+                .and_then(|layer| self.layer_visible(layer)),
             other => self.layer_visible(other),
         }
     }
@@ -2891,7 +3045,7 @@ impl<'a> Scanner<'a> {
                 clip: state.clip.clone(),
                 group: state.group,
                 inks,
-                unclear: state.soft_mask || clip_only,
+                unclear: state.soft_mask || clip_only || self.unclear_layers > 0,
             });
         }
         let document = self.document;
@@ -3048,7 +3202,7 @@ impl<'a> Scanner<'a> {
                 matrix: image.matrix,
                 clip: &place.clip,
                 group: place.group,
-                masked: place.masked,
+                unclear: place.unclear,
             };
             if !judge.picture_is_drawn(&look) {
                 self.left_out_images += 1;
@@ -3089,12 +3243,11 @@ impl<'a> Scanner<'a> {
             .ok()
             .and_then(|object| document.dereference(object).ok())
             .and_then(|(_, object)| object.as_name().ok());
-        let hidden = hidden
-            || stream
-                .dict
-                .get(b"OC")
-                .is_ok_and(|oc| !self.layer_visible(oc));
-        match subtype {
+        let shows = self.own_layer_visible(&stream.dict);
+        let hidden = hidden || shows == Some(false);
+        let unclear_outside = self.unclear_layers;
+        self.unclear_layers += usize::from(shows.is_none());
+        let result = match subtype {
             Some(b"Image") => {
                 let data = match id {
                     Some(id) => ImageData::Indirect(id),
@@ -3104,7 +3257,9 @@ impl<'a> Scanner<'a> {
             }
             Some(b"Form") => self.draw_form(resources, stream, id, name, state, hidden),
             _ => Ok(()),
-        }
+        };
+        self.unclear_layers = unclear_outside;
+        result
     }
 
     fn draw_image(
@@ -3182,6 +3337,12 @@ impl<'a> Scanner<'a> {
         if self.in_comment {
             return Ok(());
         }
+        // Too faint to see, like a letter with that opacity. Many such
+        // pictures together can still hide what is under them.
+        if is_faint(state.fill_alpha * self.group_alpha(state.group)) {
+            self.left_out_images += 1;
+            return Ok(());
+        }
         if has_long_filter_name(self.document, &stream.dict) {
             return Err(too_complex(
                 page_index,
@@ -3206,7 +3367,7 @@ impl<'a> Scanner<'a> {
             seq: self.seq,
             clip: state.clip.clone(),
             group: state.group,
-            masked: state.soft_mask,
+            unclear: state.soft_mask || self.unclear_layers > 0,
         });
         Ok(())
     }
@@ -3468,10 +3629,14 @@ impl<'a> Scanner<'a> {
                 .and_then(|object| object.as_i64().ok())
                 .unwrap_or(0);
             // Hidden, or not shown in a viewer.
-            let hidden =
-                flags & (2 | 32) != 0 || dict.get(b"OC").is_ok_and(|oc| !self.layer_visible(oc));
-            if !hidden {
+            if flags & (2 | 32) != 0 {
+                continue;
+            }
+            let shows = self.own_layer_visible(dict);
+            if shows != Some(false) {
+                self.unclear_layers = usize::from(shows.is_none());
                 self.draw_comment(dict)?;
+                self.unclear_layers = 0;
             }
         }
         Ok(())
@@ -3521,10 +3686,12 @@ impl<'a> Scanner<'a> {
             }
             Appearance::Drawing(id, stream) => {
                 let paints = self.paints.len();
+                let unclear_layers = self.unclear_layers;
                 self.in_comment = true;
                 self.comment_letters = false;
                 let result = self.draw_appearance(dict, subtype, rect, id, stream);
                 self.in_comment = false;
+                self.unclear_layers = unclear_layers;
                 self.form_stack.clear();
                 if !link {
                     self.comment_text |= self.comment_letters;

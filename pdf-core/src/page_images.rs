@@ -284,8 +284,9 @@ pub struct PageImages {
     /// No visible text but something is drawn, images cover at least a
     /// quarter of the page, or the page could not be read.
     pub needs_recognition: bool,
-    /// Why the page needs recognition; set exactly when it does, and always
-    /// the same as in page text.
+    /// Why the page needs recognition; set exactly when it does. The same as in
+    /// page text, unless the text of the regions requested there took the page
+    /// over its text limit.
     pub reason: Option<PageReadReason>,
     /// A comment or form field a reader can see has text of its own.
     pub has_comment_text: bool,
@@ -645,6 +646,22 @@ fn end_edge(value: f64) -> f64 {
     }
 }
 
+/// Whether a rectangle lies beside, above or below all of a placed image. The
+/// pixels of a turned image cannot tell: there the box around such a rectangle
+/// can still reach into the image.
+fn misses(image: &ImagePlacement, rect: PointRect) -> bool {
+    let [a, b, c, d, e, f] = image.matrix;
+    let beside = |start: f64, first: f64, second: f64, low: f64, high: f64| {
+        let least = start + first.min(0.0) + second.min(0.0);
+        let most = start + first.max(0.0) + second.max(0.0);
+        // Less than this is rounding, not a part they share.
+        let margin = 1e-9 * (1.0 + least.abs().max(most.abs()));
+        high <= least + margin || low >= most - margin
+    };
+    beside(e, a, c, rect.left, rect.left + rect.width)
+        || beside(f, b, d, rect.bottom, rect.bottom + rect.height)
+}
+
 /// PDF points to the image pixels they cover, clamped to the image. Each
 /// rectangle edge is mapped on its own (start edges down, end edges up, both
 /// snapped to a whole pixel within floating-point error), so a pixel region
@@ -675,7 +692,7 @@ pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Optio
             "region is outside supported precision".to_string(),
         ));
     }
-    if rect.width <= 0.0 || rect.height <= 0.0 {
+    if rect.width <= 0.0 || rect.height <= 0.0 || misses(image, rect) {
         return Ok(None);
     }
     let x0 = start_edge(left.clamp(0.0, width));
@@ -1324,6 +1341,8 @@ fn decode_image(
                 return Err(Refusal::TooLarge("byte_limit"));
             }
             let facts = jpeg_facts(&jpeg).ok_or(Refusal::Unreadable("corrupt_data"))?;
+            // The caller has counted the size in the dictionary.
+            let counted = pixels;
             decoded.width = facts.width;
             if facts.height > 0 {
                 decoded.height = facts.height;
@@ -1331,6 +1350,9 @@ fn decode_image(
             let pixels = u64::from(decoded.width) * u64::from(decoded.height);
             if pixels > limits.max_pixels {
                 return Err(Refusal::TooLarge("pixel_limit"));
+            }
+            if !budget.take(pixels.saturating_sub(counted)) {
+                return Err(OUT_OF_BUDGET);
             }
             if !facts.has_picture() {
                 return Err(Refusal::Unreadable("corrupt_data"));
@@ -1361,7 +1383,7 @@ fn decode_image(
             .checked_mul(height)
             .and_then(|value| value.checked_mul(space.output_channels()))
             .ok_or(Refusal::TooLarge("byte_limit"))?;
-        if output > limits.max_image_bytes || expected > MAX_IMAGE_BYTES_CEILING * 2 {
+        if output.max(expected) > limits.max_image_bytes {
             return Err(Refusal::TooLarge("byte_limit"));
         }
         let decode = non_default_decode(document, dict, &Ok(space.clone()), bits);

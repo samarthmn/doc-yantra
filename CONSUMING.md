@@ -250,8 +250,10 @@ comments, with their real outlines, all together.
 
 What is painted on top may let light through. A highlighter does, a black box
 does not. At most 10% light hides a letter, more than 30% shows it, and
-anything between is unclear. Patterns, shadings, unusual blend modes and masks
-the engine cannot read are unclear too.
+anything between is unclear. Under a picture with a mask, the average of the
+mask over each small part of the letter counts. Patterns, shadings, unusual
+blend modes, masks the engine cannot read and layers whose state it cannot tell
+are unclear too.
 
 These letters are hidden as well, and counted as `invisible`: text drawn
 invisibly or fully transparent, letters under 1 pt, layers that a viewer
@@ -265,7 +267,10 @@ on a `visibility_unclear` page, with empty `text` and no `failure`.
 
 `needsRecognition: true` means that `text` is not all there is to read. Then,
 and only then, the page has a `reason`. The first one that applies counts, and
-`page_text` and `page_images` always give the same one.
+`page_text` and `page_images` give the same one, with one exception: when the
+text of the requested `regions` takes a page over its text limit, `page_text`
+answers `too_complex` for it and `page_images` does not. Ask again with fewer
+regions.
 
 | `reason` | When | Sentence for people |
 | --- | --- | --- |
@@ -274,7 +279,7 @@ and only then, the page has a `reason`. The first one that applies counts, and
 | `unsupported` | Uses something the engine does not know | This page uses a format that cannot be read. |
 | `visibility_unclear` | The engine cannot tell what a reader sees | It is not certain what a reader sees on this page. |
 | `scan` | Pictures cover at least a quarter of the page | This page is a scan or a picture. |
-| `unknown_letters` | The font does not say which letters it shows | The font on this page does not say which letters it shows. |
+| `unknown_letters` | The font does not say which letters it shows, for all of the text or for a good part of it | The font on this page does not say which letters it shows. |
 | `no_text` | Shapes, small pictures or comments only | This page has no text of its own. |
 
 The first four also set `failure`, with the engine error code and a `kind`:
@@ -284,7 +289,9 @@ read. Problems with the whole document (not a PDF, a password, too many pages)
 fail the call as usual.
 
 A page with the reason `scan` can still have `text`, for example a scan with a
-typed header. With `imageAvailable: false` no picture on the page can be
+typed header. So can one with `unknown_letters`: a page with readable text gets
+that reason when at least 20 of its letters, and at least a fifth of them, are
+unknown. The `text` is what can be read. With `imageAvailable: false` no picture on the page can be
 returned, so never treat such a page as blank or finished. `empty` is true only
 for a page that draws nothing visible.
 
@@ -308,6 +315,12 @@ const { phrases } = await worker.pageText({
     phrases: [{ pageIndex: 0, text: "Jane Doe" }],
   }),
 });
+// With a reason, a part of the page was not searched: a scan, for example, can
+// show the name once more. Do not present such a page as fully redacted.
+const notFullySearched = phrases.filter(({ reason }) => reason !== null);
+if (notFullySearched.length > 0) {
+  throw new Error("Some pages could not be searched completely. Check them by eye.");
+}
 const areas = phrases.flatMap(({ pageIndex, places }) =>
   places.flatMap(({ lines }) =>
     lines.map(({ redactArea }) => ({ pageIndex, ...redactArea })),
@@ -337,9 +350,15 @@ indexed colour, and 1-bit masks, are returned as PNG. CMYK becomes RGB by the
 plain formula, and masks are not applied (`hasMask`). JBIG2, JPEG 2000, CCITT,
 LZW and Crypt data, Lab, Separation, DeviceN and Pattern colour, JPEG with a
 non-default `/Decode` and damaged data give `unreadable` with a `reason`; a
-picture over the pixel or byte limit gives `too_large`. Neither carries bytes.
+picture over the pixel or byte limit gives `too_large`. `maxImageBytes` holds for
+the returned bytes and for the decoded samples: an A4 page at 300 dpi in raw CMYK
+has 35 MB of them, more than the default. Neither carries bytes.
 The engine has no renderer: a page whose content is not one picture cannot be
 returned as a whole-page picture.
+
+A picture that is clipped away, on a switched-off layer or almost transparent
+(3% opacity or less, together with the groups it is drawn in) is not listed, only
+counted in `leftOutImages`.
 
 A picture is handed over only when a reader can see all of it, a strip of up to
 1 pt aside. The engine cannot cut a hidden part out, so a picture that is partly
@@ -370,7 +389,12 @@ draw it.
   the engine does not see.
 - A page with a side over 1,000,000 points, or with a font or filter name of
   more than 1,024 bytes, is `too_complex`. So is a page that draws the same form,
-  font or layer list so often that reading it again adds up to too much work.
+  font or layer list so often that reading it again adds up to too much work,
+  and one with very large masks over much of its text.
+- A font program that unpacks to more than 64 MiB, or that is packed in anything
+  but one Flate filter, is not opened. The letters then have the size that the
+  PDF gives them, as in fonts of other types. The same holds for the last fonts
+  of a page with more than about 250 MB of font programs.
 - Page text and pictures can be read on pages whose content is Flate data
   written as ASCII 85 text, as ReportLab makes them. Redaction refuses such
   pages.

@@ -20,7 +20,7 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
 | `page_text` | visible text per page (redaction's font decoding), with what was left out (invisible, clipped, covered, outside the page, unmapped), page box and rotation, recognition flags, whether visible comments or form fields have text (`has_comment_text`), and text inside displayed-percentage regions |
 | `page_find` | where a phrase is in a page's visible text: per line, `area` (the full letters, for showing) and `redact_area` (a thin strip, for redacting) |
-| `page_reason` | one reason for each page that cannot be read, the same for `page_text` and `page_images` |
+| `page_reason` | one reason for each page that cannot be read, the same for `page_text` and `page_images` unless the text of requested regions is over the limit |
 | `page_images` | embedded pictures per page with pixel size and placement; JPEG passed through, Flate/raw samples as PNG, undecodable formats and partly hidden pictures `unreadable`, limits `too_large`; `draw_refusal` when a viewer cannot draw a picture completely; region mapping between displayed-page percent, PDF points and image pixels |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
@@ -141,7 +141,7 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   comments). It is also left out when it is invisible, under 1 pt, on a
   switched-off layer, or in the colour of what is directly behind it. When the
   engine cannot tell (patterns, shadings, unusual blend modes, unreadable
-  masks), the page gives no text and the reason `visibility_unclear`; the other
+  masks, layers whose state is not clear), the page gives no text and the reason `visibility_unclear`; the other
   pages are still read.
 - **Each page that needs recognition has one reason,** the first that applies:
 
@@ -152,7 +152,7 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   | `unsupported` | Uses something the engine does not know | This page uses a format that cannot be read. |
   | `visibility_unclear` | The engine cannot tell what a reader sees | It is not certain what a reader sees on this page. |
   | `scan` | Pictures cover at least a quarter of the page | This page is a scan or a picture. |
-  | `unknown_letters` | The font does not say which letters it shows | The font on this page does not say which letters it shows. |
+  | `unknown_letters` | The font does not say which letters it shows, for all of the text or for at least 20 letters and a fifth of them | The font on this page does not say which letters it shows. |
   | `no_text` | Shapes, small pictures or comments only | This page has no text of its own. |
 
 - **Known limits of page text and pictures:** text over a picture, pattern or

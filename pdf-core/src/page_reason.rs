@@ -8,6 +8,12 @@ use crate::error::PdfCoreError;
 /// header or footer.
 const RECOGNITION_IMAGE_SHARE: f64 = 0.25;
 
+/// A page with readable text needs recognition when at least this many of its
+/// letters have no known text, and at least one in [`UNKNOWN_LETTERS_SHARE`]
+/// letters is such a one. A bullet or a logo does not make it so.
+const FEWEST_UNKNOWN_LETTERS: u64 = 20;
+const UNKNOWN_LETTERS_SHARE: u64 = 5;
+
 /// Why a page has no text, or not all of it. A page has a reason exactly when
 /// it needs recognition; the first one that applies counts, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +28,8 @@ pub enum PageReadReason {
     VisibilityUnclear,
     /// Pictures cover at least a quarter of the page.
     Scan,
-    /// The font does not say which letters it shows.
+    /// The font does not say which letters it shows, for all of the text or for
+    /// a good part of it. The rest of the text can be read.
     UnknownLetters,
     /// Shapes, small pictures or comments only.
     NoText,
@@ -36,9 +43,10 @@ pub(crate) struct PageFacts {
     pub(crate) empty: bool,
     /// The share of the page, 0 to 1, that its pictures cover.
     pub(crate) image_share: f64,
-    pub(crate) has_visible_text: bool,
-    /// Some visible letters have no known text.
-    pub(crate) has_unknown_letters: bool,
+    /// Visible letters with a known text, spaces aside.
+    pub(crate) known_letters: u64,
+    /// Visible letters without one.
+    pub(crate) unknown_letters: u64,
 }
 
 /// The reason of a page that was walked, for page text and page images alike.
@@ -50,12 +58,17 @@ pub(crate) fn decide(facts: PageFacts) -> Option<PageReadReason> {
         None
     } else if facts.image_share >= RECOGNITION_IMAGE_SHARE {
         Some(PageReadReason::Scan)
-    } else if facts.has_visible_text {
-        None
-    } else if facts.has_unknown_letters {
-        Some(PageReadReason::UnknownLetters)
+    } else if facts.known_letters == 0 {
+        Some(if facts.unknown_letters > 0 {
+            PageReadReason::UnknownLetters
+        } else {
+            PageReadReason::NoText
+        })
     } else {
-        Some(PageReadReason::NoText)
+        let letters = facts.known_letters + facts.unknown_letters;
+        (facts.unknown_letters >= FEWEST_UNKNOWN_LETTERS
+            && facts.unknown_letters * UNKNOWN_LETTERS_SHARE >= letters)
+            .then_some(PageReadReason::UnknownLetters)
     }
 }
 
