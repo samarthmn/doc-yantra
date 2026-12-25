@@ -1689,6 +1689,28 @@ impl MaskView {
     }
 }
 
+/// The answer for the last piece looked at. Without masks, a piece inside the
+/// same outlines has the same one, and most neighbouring pieces are.
+#[derive(Default)]
+struct LastPiece {
+    inside: Vec<bool>,
+    /// `None` before the first piece. The light on a piece is `None` when it
+    /// does not stand out from what is behind it.
+    light: Option<Option<(f64, f64)>>,
+}
+
+impl LastPiece {
+    fn answer(&self, inside: &[bool]) -> Option<Option<(f64, f64)>> {
+        self.light.filter(|_| self.inside == inside)
+    }
+
+    fn keep(&mut self, inside: &[bool], light: Option<(f64, f64)>) {
+        self.inside.clear();
+        self.inside.extend_from_slice(inside);
+        self.light = Some(light);
+    }
+}
+
 /// The outlines met in one area. Shapes shared by several paints, such as
 /// their clipping, are worked out once.
 struct Parts {
@@ -1968,7 +1990,8 @@ impl<'a> Judge<'a> {
         &self,
         layers: impl Iterator<Item = (&'l Layer, f64)>,
         around: &[usize],
-    ) -> (f64, f64) {
+        work: &mut Work,
+    ) -> Result<(f64, f64)> {
         let mut page = (1.0, 1.0);
         // The other groups by number. A group is made after the one it is in,
         // so it has the higher number.
@@ -1983,6 +2006,7 @@ impl<'a> Judge<'a> {
             passed.1 = passed.1 * light.pass.1 + light.add.1;
         }
         while let Some((group, light)) = open.pop_last() {
+            work.spend(GROUP_WORK)?;
             let Group { parent, alpha, .. } = self.groups[group];
             let passed = if parent == 0 || around.contains(&parent) {
                 &mut page
@@ -1992,7 +2016,7 @@ impl<'a> Judge<'a> {
             passed.0 *= 1.0 - alpha * (1.0 - light.0);
             passed.1 *= 1.0 - alpha * (1.0 - light.1);
         }
-        page
+        Ok(page)
     }
 
     /// Whether a reader sees a letter with the box `bounds`.
@@ -2145,7 +2169,8 @@ impl<'a> Judge<'a> {
             let Some(layer) = self.layer(paint(index), &around, &mut parts, work)? else {
                 continue;
             };
-            let alone = self.light_through(std::iter::once((&layer, layer.alpha)), &around);
+            let alone =
+                self.light_through(std::iter::once((&layer, layer.alpha)), &around, work)?;
             if alone.0 >= 1.0 - ROUNDING && !layer.tinted {
                 // It leaves everything as it is.
                 continue;
@@ -2174,31 +2199,50 @@ impl<'a> Judge<'a> {
         // The size of what is inside the clipping, of that what stands out
         // from its background, and of that what may show and does show.
         let (mut clipped_in, mut coloured, mut may_show, mut shows) = (0.0, 0.0, 0.0, 0.0);
+        // Whether a piece stands out, and the light on it.
+        let mut known = LastPiece::default();
         sweep(area, &parts.paths, cell, work, |swept, work| {
             let Swept::Piece(piece, inside) = swept else {
                 return Ok(true);
             };
-            work.spend(layers)?;
+            work.spend(1 + inside.len() / 16)?;
             if !clip.iter().all(|index| inside[*index]) {
                 return Ok(true);
             }
             clipped_in += piece.size;
-            if judge_colour {
-                let mut colour = base;
-                for layer in behind.iter().filter(|layer| layer.covers(inside)) {
-                    colour = layer.painted_on(colour, layer.alpha_at(piece.middle));
+            let light = match known.answer(inside).filter(|_| !masked) {
+                Some(light) => light,
+                None => {
+                    work.spend(layers)?;
+                    let mut stands_out = true;
+                    if judge_colour {
+                        let mut colour = base;
+                        for layer in behind.iter().filter(|layer| layer.covers(inside)) {
+                            colour = layer.painted_on(colour, layer.alpha_at(piece.middle));
+                        }
+                        stands_out = shows_on(colour);
+                    }
+                    let light = if stands_out {
+                        Some(
+                            self.light_through(
+                                over.iter()
+                                    .filter(|layer| layer.covers(inside))
+                                    .map(|layer| (layer, layer.alpha_at(piece.middle))),
+                                &around,
+                                work,
+                            )?,
+                        )
+                    } else {
+                        None
+                    };
+                    known.keep(inside, light);
+                    light
                 }
-                if !shows_on(colour) {
-                    return Ok(true);
-                }
-            }
+            };
+            let Some(light) = light else {
+                return Ok(true);
+            };
             coloured += piece.size;
-            let light = self.light_through(
-                over.iter()
-                    .filter(|layer| layer.covers(inside))
-                    .map(|layer| (layer, layer.alpha_at(piece.middle))),
-                &around,
-            );
             if light.1 > HIDING_LIGHT + ROUNDING {
                 may_show += piece.size;
             }
@@ -2381,6 +2425,7 @@ impl<'a> Judge<'a> {
         };
         let mut hidden = HiddenSquare::default();
         let mut maybe_hidden = HiddenSquare::default();
+        let mut known = LastPiece::default();
         sweep(tile, &parts.paths, cell, work, |swept, work| {
             let (piece, inside) = match swept {
                 Swept::Piece(piece, inside) => (piece, inside),
@@ -2390,7 +2435,7 @@ impl<'a> Judge<'a> {
                     return Ok(!answer.hidden);
                 }
             };
-            work.spend(over.len() + 1)?;
+            work.spend(1 + inside.len() / 16)?;
             if edge.is_some_and(|index| !inside[index]) {
                 return Ok(true);
             }
@@ -2399,12 +2444,21 @@ impl<'a> Judge<'a> {
                 maybe_hidden.add(piece);
                 return Ok(true);
             }
-            let light = self.light_through(
-                over.iter()
-                    .filter(|layer| layer.covers(inside))
-                    .map(|layer| (layer, layer.alpha_at(piece.middle))),
-                around,
-            );
+            let light = match known.answer(inside).flatten().filter(|_| !masked) {
+                Some(light) => light,
+                None => {
+                    work.spend(over.len())?;
+                    let light = self.light_through(
+                        over.iter()
+                            .filter(|layer| layer.covers(inside))
+                            .map(|layer| (layer, layer.alpha_at(piece.middle))),
+                        around,
+                        work,
+                    )?;
+                    known.keep(inside, Some(light));
+                    light
+                }
+            };
             if light.1 <= HIDING_LIGHT + ROUNDING {
                 hidden.add(piece);
                 maybe_hidden.add(piece);
@@ -2422,7 +2476,8 @@ impl<'a> Judge<'a> {
     }
 }
 
-/// How many samples the mask of a picture claims to have.
+/// How many samples the mask of a picture claims to have. Its data counts too:
+/// many pictures can name the same mask.
 fn mask_samples(document: &Document, stream: &Stream) -> u64 {
     let mask = [b"SMask".as_slice(), b"Mask"]
         .iter()
@@ -2439,7 +2494,9 @@ fn mask_samples(document: &Document, stream: &Stream) -> u64 {
             .and_then(|(_, object)| object.as_i64())
             .map_or(0, |value| u64::try_from(value).unwrap_or(0))
     };
-    side(b"Width", b"W").saturating_mul(side(b"Height", b"H"))
+    side(b"Width", b"W")
+        .saturating_mul(side(b"Height", b"H"))
+        .saturating_add(mask.content.len() as u64 / 4)
 }
 
 /// What one part of a picture shows.

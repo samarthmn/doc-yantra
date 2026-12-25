@@ -55,8 +55,8 @@ use crate::image_check::{
 };
 use crate::page_reason::PageReadReason;
 use crate::page_text::{
-    ImageData, ImageKind, ImageVisibility, LoadedPdf, MAX_PAGES_PER_CALL, PageFailure,
-    PageGeometry, ScannedImage, image_has_transparency,
+    ImageData, ImageKind, ImageVisibility, LoadedPdf, MAX_NAME_BYTES, MAX_PAGES_PER_CALL,
+    PageFailure, PageGeometry, ScannedImage, image_has_transparency,
 };
 use crate::redact_pure::Matrix;
 use crate::redact_types::{BoxPts, PageRotation};
@@ -1192,11 +1192,14 @@ fn color_key_alpha(
         return ImageOpacity::Unknown;
     };
     let components = space.components();
+    if ranges.len() != 2 * components {
+        return ImageOpacity::Unknown;
+    }
     let ranges: Option<Vec<i64>> = ranges
         .iter()
         .map(|item| document.dereference(item).ok()?.1.as_i64().ok())
         .collect();
-    let Some(ranges) = ranges.filter(|ranges| ranges.len() == 2 * components) else {
+    let Some(ranges) = ranges else {
         return ImageOpacity::Unknown;
     };
     let width = decoded.width as usize;
@@ -1272,7 +1275,7 @@ fn decode_image(
     } else {
         get(document, dict, b"ColorSpace", b"CS")
             .ok_or(Refusal::Unreadable("color_space"))
-            .and_then(|object| resolve_space(document, object, 0, limits))
+            .and_then(|object| resolve_space(document, object, 0, budget))
     };
     if let Ok(space) = &space {
         decoded.color_space = space.label();
@@ -1407,7 +1410,9 @@ pub(crate) fn filter_list<'a>(
         return Ok(Vec::new());
     };
     let names: Vec<Vec<u8>> = match filter {
-        Object::Name(name) => vec![name.clone()],
+        Object::Name(name) if name.len() <= MAX_NAME_BYTES => vec![name.clone()],
+        // Counted before any name is copied.
+        Object::Array(items) if items.len() > 8 => return Err(Refusal::Unreadable("filter")),
         Object::Array(items) => items
             .iter()
             .map(|item| {
@@ -1415,15 +1420,13 @@ pub(crate) fn filter_list<'a>(
                     .dereference(item)
                     .ok()
                     .and_then(|(_, object)| object.as_name().ok())
+                    .filter(|name| name.len() <= MAX_NAME_BYTES)
                     .map(<[u8]>::to_vec)
                     .ok_or(Refusal::Unreadable("filter"))
             })
             .collect::<std::result::Result<_, _>>()?,
         _ => return Err(Refusal::Unreadable("filter")),
     };
-    if names.len() > 8 {
-        return Err(Refusal::Unreadable("filter"));
-    }
     let parms: Vec<Option<&Dictionary>> = match get(document, dict, b"DecodeParms", b"DP") {
         None => vec![None; names.len()],
         Some(Object::Dictionary(parms)) => {
@@ -1455,8 +1458,8 @@ pub(crate) fn filter_list<'a>(
 
 /// Runs the filters in order. Each output is limited to `cap` bytes; the
 /// last stage of raw samples may stop there (extra data is ignored), any
-/// other overflow is `too_large`. The output of every other stage is taken
-/// from the budget.
+/// other overflow is `too_large`. The input and the output of every other
+/// stage are taken from the budget.
 fn run_filters(
     input: &[u8],
     filters: &[FilterEntry<'_>],
@@ -1464,6 +1467,10 @@ fn run_filters(
     last_may_truncate: bool,
     budget: &mut PixelBudget,
 ) -> std::result::Result<Vec<u8>, Refusal> {
+    // Four bytes count as one pixel. Pictures can share a colour table.
+    if !budget.take(input.len() as u64 / 4) {
+        return Err(OUT_OF_BUDGET);
+    }
     let mut data: Vec<u8> = input.to_vec();
     for (position, (_, filter, parms)) in filters.iter().enumerate() {
         let last = position + 1 == filters.len();
@@ -1740,7 +1747,7 @@ fn resolve_space(
     document: &Document,
     object: &Object,
     depth: usize,
-    limits: ImageLimits,
+    budget: &mut PixelBudget,
 ) -> std::result::Result<Space, Refusal> {
     if depth > 4 {
         return Err(Refusal::Unreadable("color_space"));
@@ -1782,7 +1789,7 @@ fn resolve_space(
                         Some(3) => Ok(Space::Rgb),
                         Some(4) => Ok(Space::Cmyk),
                         _ => match stream.dict.get(b"Alternate") {
-                            Ok(alternate) => resolve_space(document, alternate, depth + 1, limits),
+                            Ok(alternate) => resolve_space(document, alternate, depth + 1, budget),
                             Err(_) => Err(Refusal::Unreadable("color_space")),
                         },
                     }
@@ -1791,7 +1798,7 @@ fn resolve_space(
                     let base = items
                         .get(1)
                         .ok_or(Refusal::Unreadable("color_space"))
-                        .and_then(|base| resolve_space(document, base, depth + 1, limits))?;
+                        .and_then(|base| resolve_space(document, base, depth + 1, budget))?;
                     if matches!(base, Space::Indexed { .. } | Space::Mask) {
                         return Err(Refusal::Unreadable("color_space"));
                     }
@@ -1807,7 +1814,9 @@ fn resolve_space(
                         .and_then(|item| document.dereference(item).ok())
                         .map(|(_, item)| item)
                     {
-                        Some(Object::String(bytes, _)) => bytes.clone(),
+                        Some(Object::String(bytes, _)) => {
+                            bytes[..bytes.len().min(MAX_LOOKUP_BYTES)].to_vec()
+                        }
                         Some(Object::Stream(stream)) => {
                             let filters = filter_list(document, &stream.dict)?;
                             if filters.iter().any(|(_, filter, _)| {
@@ -1815,13 +1824,7 @@ fn resolve_space(
                             }) {
                                 return Err(Refusal::Unreadable("color_space"));
                             }
-                            run_filters(
-                                &stream.content,
-                                &filters,
-                                MAX_LOOKUP_BYTES,
-                                true,
-                                &mut PixelBudget::new(),
-                            )?
+                            run_filters(&stream.content, &filters, MAX_LOOKUP_BYTES, true, budget)?
                         }
                         _ => return Err(Refusal::Unreadable("color_space")),
                     };
@@ -1852,6 +1855,7 @@ fn non_default_decode(
     let array = get(document, dict, b"Decode", b"D")?.as_array().ok()?;
     let values: Vec<f64> = array
         .iter()
+        .take(8)
         .filter_map(|item| {
             document
                 .dereference(item)

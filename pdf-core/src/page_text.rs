@@ -60,7 +60,9 @@
 //! and no text, while other pages are still read. A page past a limit on size,
 //! memory or time does the same, with the reason `too_complex`.
 
-use std::collections::BTreeSet;
+use std::cell::{Cell, OnceCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
 
 use flate2::{Decompress, FlushDecompress, Status};
 use lopdf::content::{Content, Operation};
@@ -75,8 +77,7 @@ use crate::page_visibility::{
     MAX_PATH_POINTS, Mask, Outline, Paint, PathOutline, Pen, PictureLook, Shape, area_of, common,
 };
 use crate::redact_pure::{
-    self as rp, ClipRule, CodeKey, ContentRefusal, FontResolver, GraphicsState, Matrix,
-    PathGeometry,
+    self as rp, ClipRule, CodeKey, ContentRefusal, GraphicsState, Matrix, PathGeometry,
 };
 use crate::redact_types::{BoxPts, PageRotation, RedactArea, derotate_box, resolve_rect};
 
@@ -95,9 +96,19 @@ pub(crate) const MAX_IMAGES_PER_PAGE: usize = 2_000;
 /// Longest side of a page, in points (about 350 m). Coordinates are exact to
 /// about 0.1 pt up to here; past it a page cannot be judged.
 const MAX_PAGE_SIDE: f64 = 1_000_000.0;
-/// Most bytes in the name of a picture's filter. The names are listed for
-/// every place the picture stands, and real ones are under 20 bytes.
-const MAX_FILTER_NAME_BYTES: usize = 1024;
+/// Most bytes in the name of a font or of a picture's filter. Font names are
+/// kept with every saved graphics state, and filter names are listed for every
+/// place the picture stands. PDF itself allows 127.
+pub(crate) const MAX_NAME_BYTES: usize = 1024;
+/// Counted for each form that is drawn, next to its data: also an empty one
+/// takes time.
+const FORM_DRAW_BYTES: usize = 1024;
+/// Most bytes of font data (character maps, drawn letters) one page reads. A
+/// stream counts for every font that uses it.
+const MAX_FONT_BYTES_PER_PAGE: u64 = 128 * 1024 * 1024;
+/// Most steps one page takes to look up fonts, layers and other resources and
+/// to look through the values of form fields.
+const MAX_LOOKUP_STEPS_PER_PAGE: u64 = 20_000_000;
 /// Most fills, lines and pictures one page keeps to tell what shows.
 const MAX_PAINTS_PER_PAGE: usize = 400_000;
 /// Most points of their outlines one page keeps, curves flattened.
@@ -566,8 +577,8 @@ enum Inflated {
     Broken,
 }
 
-/// Inflates a zlib stream without keeping it.
-fn inflate_check(input: &[u8], limit: usize) -> Inflated {
+/// Inflates a zlib stream without keeping it: how it ends, and its length.
+fn inflate_check(input: &[u8], limit: usize) -> (Inflated, u64) {
     let mut decoder = Decompress::new(true);
     let mut buffer = vec![0u8; 32 * 1024];
     loop {
@@ -576,15 +587,15 @@ fn inflate_check(input: &[u8], limit: usize) -> Inflated {
         let rest = input.get(read..).unwrap_or_default();
         let status = decoder.decompress(rest, &mut buffer, FlushDecompress::None);
         if decoder.total_out() > limit as u64 {
-            return Inflated::TooLong;
+            return (Inflated::TooLong, decoder.total_out());
         }
         match status {
             Ok(Status::StreamEnd) if decoder.total_in() == input.len() as u64 => {
-                return Inflated::Complete;
+                return (Inflated::Complete, decoder.total_out());
             }
             Ok(Status::Ok | Status::BufError)
                 if decoder.total_in() > read as u64 || decoder.total_out() > written => {}
-            _ => return Inflated::Broken,
+            _ => return (Inflated::Broken, decoder.total_out()),
         }
     }
 }
@@ -627,12 +638,28 @@ fn flate_content(stream: &Stream, page_index: u32, label: &str, limit: usize) ->
     if !known {
         return Err(error);
     }
-    Err(match inflate_check(&stream.content, limit) {
+    Err(match inflate_check(&stream.content, limit).0 {
         Inflated::TooLong => too_complex(page_index, format!("{label} is too long")),
         Inflated::Broken => damaged(page_index, format!("{label} is broken or cut off")),
         // Complete, and still refused: it is made of too many parts.
         Inflated::Complete => too_complex(page_index, format!("{label} has too many blocks")),
     })
+}
+
+/// How many bytes a stream of a font decodes to: exactly for plain and Flate
+/// data, and otherwise an estimate.
+fn decoded_length(stream: &Stream) -> u64 {
+    let length = stream.content.len() as u64;
+    if !stream.dict.has(b"Filter") {
+        return length;
+    }
+    match stream.filters() {
+        Ok(filters) if filters.as_slice() == [b"FlateDecode".as_slice()] => {
+            let limit = usize::try_from(MAX_FONT_BYTES_PER_PAGE).unwrap_or(usize::MAX);
+            length + inflate_check(&stream.content, limit).1
+        }
+        _ => length.saturating_mul(16),
+    }
 }
 
 /// The decoded content of a page, its parts joined.
@@ -844,6 +871,10 @@ impl LoadedPdf {
             seq: 0,
             operations: 0,
             content_bytes: bytes.len(),
+            steps: Cell::new(0),
+            fonts: BTreeMap::new(),
+            font_stream_bytes: BTreeMap::new(),
+            font_bytes: 0,
             letters: 0,
             glyphs: Vec::new(),
             glyph_text: String::new(),
@@ -864,9 +895,15 @@ impl LoadedPdf {
             form_stack: Vec::new(),
         };
         drop(bytes);
-        scanner.walk(resources, &content.operations, ScanState::default(), false)?;
+        scanner.walk(
+            Resources(resources.into_iter().collect()),
+            &content.operations,
+            ScanState::default(),
+            false,
+        )?;
         drop(content);
         scanner.draw_comments(page_id)?;
+        scanner.check_steps()?;
         scanner.judge(judge_pictures)?;
         let scan = PageScan {
             page_index,
@@ -1029,7 +1066,15 @@ impl OptionalContent {
     /// Whether an optional-content group or membership dictionary is visible.
     /// Anything that cannot be resolved counts as hidden, so its content is
     /// never returned as visible.
-    fn visible(&self, document: &Document, object: &Object, depth: usize) -> bool {
+    /// Every group and expression looked at is counted in `steps`; past the
+    /// page's limit the answer means nothing and the page is refused.
+    fn visible(
+        &self,
+        document: &Document,
+        object: &Object,
+        depth: usize,
+        steps: &Cell<u64>,
+    ) -> bool {
         if depth > MAX_VISIBILITY_DEPTH {
             return false;
         }
@@ -1048,7 +1093,7 @@ impl OptionalContent {
             Some(b"OCG") => id.is_none_or(|id| self.group_visible(id)),
             Some(b"OCMD") => {
                 if let Ok(expression) = dict.get(b"VE") {
-                    return self.expression_visible(document, expression, depth + 1);
+                    return self.expression_visible(document, expression, depth + 1, steps);
                 }
                 let groups: Vec<&Object> = match dict
                     .get(b"OCGs")
@@ -1056,7 +1101,12 @@ impl OptionalContent {
                     .and_then(|object| document.dereference(object).ok())
                 {
                     None | Some((_, Object::Null)) => return true,
-                    Some((_, Object::Array(items))) => items.iter().collect(),
+                    Some((_, Object::Array(items))) => {
+                        if !take_steps(steps, items.len()) {
+                            return false;
+                        }
+                        items.iter().collect()
+                    }
                     Some(_) => match dict.get(b"OCGs") {
                         Ok(object) => vec![object],
                         Err(_) => return true,
@@ -1064,6 +1114,9 @@ impl OptionalContent {
                 };
                 if groups.is_empty() {
                     return true;
+                }
+                if !take_steps(steps, groups.len()) {
+                    return false;
                 }
                 let states: Vec<bool> = groups
                     .iter()
@@ -1089,8 +1142,14 @@ impl OptionalContent {
         }
     }
 
-    fn expression_visible(&self, document: &Document, object: &Object, depth: usize) -> bool {
-        if depth > MAX_VISIBILITY_DEPTH {
+    fn expression_visible(
+        &self,
+        document: &Document,
+        object: &Object,
+        depth: usize,
+        steps: &Cell<u64>,
+    ) -> bool {
+        if depth > MAX_VISIBILITY_DEPTH || !take_steps(steps, 1) {
             return false;
         }
         if let Object::Reference(id) = object {
@@ -1108,7 +1167,7 @@ impl OptionalContent {
         let operands = &items[1..];
         let mut values = operands
             .iter()
-            .map(|item| self.expression_visible(document, item, depth + 1));
+            .map(|item| self.expression_visible(document, item, depth + 1, steps));
         match operator {
             b"And" => !operands.is_empty() && values.all(|value| value),
             b"Or" => values.any(|value| value),
@@ -1684,6 +1743,45 @@ struct PicturePlace {
     masked: bool,
 }
 
+/// The resources in force in a form: its own first, then those of what it is
+/// drawn in. They are looked through in this order, not copied together for
+/// every form that is drawn.
+#[derive(Clone, Default)]
+struct Resources<'a>(Vec<&'a Dictionary>);
+
+impl<'a> Resources<'a> {
+    /// The resources in a form that has `own` ones.
+    fn with(&self, own: Option<&'a Dictionary>) -> Self {
+        let outer = self
+            .0
+            .iter()
+            .copied()
+            .filter(|outer| own.is_none_or(|own| !std::ptr::eq(own, *outer)));
+        Self(own.into_iter().chain(outer).collect())
+    }
+}
+
+/// A font, read once for the whole page.
+struct PageFont<'a> {
+    object: &'a Object,
+    metrics: rp::FontMetrics,
+    /// The text of its codes, worked out when it shows letters.
+    text: OnceCell<BTreeMap<CodeKey, String>>,
+}
+
+/// The fonts one content stream has used, by name.
+struct NamedFonts<'a> {
+    resources: Resources<'a>,
+    known: BTreeMap<Vec<u8>, Rc<PageFont<'a>>>,
+}
+
+/// Counts steps that cannot fail where they are taken. `false` once there are
+/// more than a page may take; [`Scanner::check_steps`] then refuses the page.
+fn take_steps(steps: &Cell<u64>, count: usize) -> bool {
+    steps.set(steps.get().saturating_add(count as u64));
+    steps.get() <= MAX_LOOKUP_STEPS_PER_PAGE
+}
+
 struct Scanner<'a> {
     document: &'a Document,
     page_index: u32,
@@ -1692,6 +1790,14 @@ struct Scanner<'a> {
     seq: u64,
     operations: usize,
     content_bytes: usize,
+    /// Steps taken to look things up.
+    steps: Cell<u64>,
+    /// Fonts by where they are in the document; `None` when one cannot be
+    /// read.
+    fonts: BTreeMap<*const Object, Option<Rc<PageFont<'a>>>>,
+    /// Decoded length of the font streams met.
+    font_stream_bytes: BTreeMap<ObjectId, u64>,
+    font_bytes: u64,
     /// Letters seen so far, those in comments included.
     letters: usize,
     glyphs: Vec<ScannedGlyph>,
@@ -1757,7 +1863,185 @@ fn name_operand<'o>(operation: &'o Operation, page_index: u32) -> Result<&'o [u8
         })
 }
 
-impl Scanner<'_> {
+impl<'a> Scanner<'a> {
+    /// Refuses the page once it took too many steps to look things up.
+    fn check_steps(&self) -> Result<()> {
+        if self.steps.get() > MAX_LOOKUP_STEPS_PER_PAGE {
+            return Err(too_complex(
+                self.page_index,
+                "too much work to look up its fonts, layers and other resources",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Counts content before it is decoded or read.
+    fn take_content(&mut self, bytes: usize) -> Result<()> {
+        self.content_bytes = self.content_bytes.saturating_add(bytes);
+        if self.content_bytes > MAX_CONTENT_BYTES_PER_PAGE {
+            return Err(too_complex(
+                self.page_index,
+                format!("content exceeds {MAX_CONTENT_BYTES_PER_PAGE} bytes"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// An entry of the resources in force, the innermost one with this name.
+    fn resource(
+        &self,
+        resources: &Resources<'a>,
+        category: &[u8],
+        name: &[u8],
+    ) -> Option<&'a Object> {
+        for resources in &resources.0 {
+            take_steps(&self.steps, 1 + name.len() / 64);
+            let Ok(entries) = resources.get(category) else {
+                continue;
+            };
+            // Something else in its place hides the entries further out.
+            let entries = self.document.dereference(entries).ok()?.1.as_dict().ok()?;
+            if let Ok(object) = entries.get(name) {
+                return Some(object);
+            }
+        }
+        None
+    }
+
+    /// Whether a layer is on. Counted in [`Self::steps`].
+    fn layer_visible(&self, layer: &Object) -> bool {
+        self.optional_content
+            .visible(self.document, layer, 0, &self.steps)
+    }
+
+    /// The font a content stream calls `name`.
+    fn font(&mut self, fonts: &mut NamedFonts<'a>, name: &[u8]) -> Result<Rc<PageFont<'a>>> {
+        if let Some(font) = fonts.known.get(name) {
+            return Ok(Rc::clone(font));
+        }
+        let page_index = self.page_index;
+        if name.len() > MAX_NAME_BYTES {
+            return Err(too_complex(
+                page_index,
+                format!("a font name is over {MAX_NAME_BYTES} bytes"),
+            ));
+        }
+        let refused = |why: &str| {
+            rp::unsupported(
+                page_index,
+                format!("font /{} {why}", String::from_utf8_lossy(name)),
+            )
+        };
+        let object = self
+            .resource(&fonts.resources, b"Font", name)
+            .ok_or_else(|| refused("is not in the resources"))?;
+        let object = rp::deref(self.document, object)?;
+        let place = std::ptr::from_ref(object);
+        let font = match self.fonts.get(&place) {
+            Some(Some(font)) => Rc::clone(font),
+            Some(None) => return Err(refused("cannot be read")),
+            None => {
+                self.take_font(object)?;
+                match rp::parse_font(self.document, object, page_index) {
+                    Ok(metrics) => {
+                        let font = Rc::new(PageFont {
+                            object,
+                            metrics,
+                            text: OnceCell::new(),
+                        });
+                        self.fonts.insert(place, Some(Rc::clone(&font)));
+                        font
+                    }
+                    Err(error) => {
+                        self.fonts.insert(place, None);
+                        return Err(error);
+                    }
+                }
+            }
+        };
+        fonts.known.insert(name.to_vec(), Rc::clone(&font));
+        Ok(font)
+    }
+
+    /// Counts the work of reading a font before it is read: many fonts can
+    /// name the same large character map, list of widths or drawn letter.
+    fn take_font(&mut self, font: &'a Object) -> Result<()> {
+        let document = self.document;
+        let Ok(font) = font.as_dict() else {
+            return Ok(());
+        };
+        let descendant = entry(document, font, b"DescendantFonts")
+            .and_then(|object| object.as_array().ok())
+            .and_then(|fonts| document.dereference(fonts.first()?).ok())
+            .and_then(|(_, object)| object.as_dict().ok());
+        let mut streams: Vec<&Object> = Vec::new();
+        for dict in [Some(font), descendant].into_iter().flatten() {
+            for key in [b"ToUnicode".as_slice(), b"Encoding", b"CIDToGIDMap"] {
+                streams.extend(dict.get(key).ok());
+            }
+            for key in [b"Widths".as_slice(), b"W", b"W2"] {
+                self.take_array(entry(document, dict, key));
+            }
+            if let Some(encoding) =
+                entry(document, dict, b"Encoding").and_then(|object| object.as_dict().ok())
+            {
+                self.take_array(entry(document, encoding, b"Differences"));
+            }
+        }
+        if !font.has(b"ToUnicode") {
+            // Its letters may be looked up in the font program.
+            let program = descendant
+                .and_then(|dict| entry(document, dict, b"FontDescriptor"))
+                .and_then(|object| object.as_dict().ok())
+                .and_then(|descriptor| descriptor.get(b"FontFile2").ok());
+            streams.extend(program);
+        }
+        if let Some(letters) =
+            entry(document, font, b"CharProcs").and_then(|object| object.as_dict().ok())
+        {
+            take_steps(&self.steps, letters.len());
+            self.check_steps()?;
+            streams.extend(letters.iter().map(|(_, letter)| letter));
+        }
+        self.check_steps()?;
+        for object in streams {
+            let Ok((id, Object::Stream(stream))) = document.dereference(object) else {
+                continue;
+            };
+            let bytes = match id.and_then(|id| self.font_stream_bytes.get(&id)) {
+                Some(bytes) => *bytes,
+                None => decoded_length(stream),
+            };
+            if let Some(id) = id {
+                self.font_stream_bytes.insert(id, bytes);
+            }
+            self.font_bytes = self.font_bytes.saturating_add(bytes);
+            if self.font_bytes > MAX_FONT_BYTES_PER_PAGE {
+                return Err(too_complex(
+                    self.page_index,
+                    format!("font data exceeds {MAX_FONT_BYTES_PER_PAGE} bytes"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts the items of an array and of the arrays in it.
+    fn take_array(&self, array: Option<&Object>) {
+        let Some(Object::Array(items)) = array else {
+            return;
+        };
+        if take_steps(&self.steps, items.len()) {
+            for item in items {
+                if let Ok((_, Object::Array(inner))) = self.document.dereference(item)
+                    && !take_steps(&self.steps, inner.len())
+                {
+                    return;
+                }
+            }
+        }
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.seq += 1;
         self.seq
@@ -1765,14 +2049,17 @@ impl Scanner<'_> {
 
     fn walk(
         &mut self,
-        resources: Option<&Dictionary>,
+        resources: Resources<'a>,
         operations: &[Operation],
         initial: ScanState,
         hidden: bool,
     ) -> Result<()> {
         let page_index = self.page_index;
         let document = self.document;
-        let mut fonts = FontResolver::new(document, resources, page_index);
+        let mut fonts = NamedFonts {
+            resources: resources.clone(),
+            known: BTreeMap::new(),
+        };
         let mut state = initial;
         let mut stack: Vec<ScanState> = Vec::new();
         let mut marked: Vec<bool> = Vec::new();
@@ -1788,6 +2075,7 @@ impl Scanner<'_> {
                     "page {page_index}: content exceeds {MAX_OPERATIONS_PER_PAGE} operations"
                 )));
             }
+            self.check_steps()?;
             let hidden_now = hidden || hidden_depth > 0;
             match operation.operator.as_str() {
                 "BT" => {
@@ -1846,7 +2134,7 @@ impl Scanner<'_> {
                     })?;
                     let size =
                         rp::number(document, &operation.operands[1], page_index, "Tf font size")?;
-                    match fonts.get(name) {
+                    match self.font(&mut fonts, name) {
                         Ok(_) => {}
                         // The letters of a comment are not read, so its font
                         // need not be either.
@@ -1854,7 +2142,7 @@ impl Scanner<'_> {
                         Err(_) => {}
                     }
                     if self.in_comment {
-                        state.dingbats = self.is_dingbats(resources, name);
+                        state.dingbats = self.is_dingbats(&resources, name);
                     }
                     state.graphics.text.font = Some(name.to_vec());
                     state.graphics.text.size = size;
@@ -1906,7 +2194,7 @@ impl Scanner<'_> {
                     self.text_operation(operation, current, &mut state, &mut fonts, hidden_now)?;
                 }
                 "Do" => {
-                    self.draw_xobject(resources, operation, &state, hidden_now)?;
+                    self.draw_xobject(&resources, operation, &state, hidden_now)?;
                 }
                 "BI" => {
                     let stream = rp::inline_image_stream(operation, page_index)?;
@@ -2050,7 +2338,7 @@ impl Scanner<'_> {
                         )?;
                     }
                 }
-                "gs" => self.apply_ext_gstate(resources, operation, &mut state)?,
+                "gs" => self.apply_ext_gstate(&resources, operation, &mut state)?,
                 "g" | "rg" | "k" | "sc" | "scn" => {
                     self.set_colour(operation, &mut state.fill)?;
                 }
@@ -2059,7 +2347,7 @@ impl Scanner<'_> {
                 }
                 "cs" | "CS" => {
                     let name = name_operand(operation, page_index)?;
-                    let brush = self.colour_space(resources, name);
+                    let brush = self.colour_space(&resources, name);
                     if operation.operator == "cs" {
                         state.fill = brush;
                     } else {
@@ -2101,7 +2389,7 @@ impl Scanner<'_> {
                             rp::unsupported(page_index, "marked-content tag is not a name")
                         })?;
                     let hides = tag == b"OC"
-                        && !self.marked_content_visible(resources, &operation.operands[1]);
+                        && !self.marked_content_visible(&resources, &operation.operands[1]);
                     if hides {
                         hidden_depth += 1;
                     }
@@ -2145,7 +2433,7 @@ impl Scanner<'_> {
     }
 
     /// A colour space selected by name, with its first colour.
-    fn colour_space(&self, resources: Option<&Dictionary>, name: &[u8]) -> Brush {
+    fn colour_space(&self, resources: &Resources<'a>, name: &[u8]) -> Brush {
         let named = |name: &[u8]| match name {
             b"DeviceGray" | b"G" | b"CalGray" => Some(ColourSpace::Gray),
             b"DeviceRGB" | b"RGB" | b"CalRGB" => Some(ColourSpace::Rgb),
@@ -2156,10 +2444,8 @@ impl Scanner<'_> {
         let document = self.document;
         let mut icc = false;
         let space = named(name).or_else(|| {
-            let object =
-                rp::resource_entry(document, resources, b"ColorSpace", name, self.page_index)
-                    .and_then(|object| rp::deref(document, object))
-                    .ok()?;
+            let object = self.resource(resources, b"ColorSpace", name)?;
+            let object = rp::deref(document, object).ok()?;
             let items = match object {
                 Object::Name(name) => return named(name),
                 Object::Array(items) => items,
@@ -2226,10 +2512,9 @@ impl Scanner<'_> {
 
     /// Whether a font holds signs instead of letters, such as the tick of a
     /// check box.
-    fn is_dingbats(&self, resources: Option<&Dictionary>, name: &[u8]) -> bool {
-        rp::resource_entry(self.document, resources, b"Font", name, self.page_index)
-            .and_then(|font| rp::deref(self.document, font))
-            .ok()
+    fn is_dingbats(&self, resources: &Resources<'a>, name: &[u8]) -> bool {
+        self.resource(resources, b"Font", name)
+            .and_then(|font| rp::deref(self.document, font).ok())
             .and_then(|font| font.as_dict().ok())
             .and_then(|font| font.get(b"BaseFont").ok())
             .and_then(|base| base.as_name().ok())
@@ -2387,17 +2672,12 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn marked_content_visible(&self, resources: Option<&Dictionary>, property: &Object) -> bool {
-        let document = self.document;
+    fn marked_content_visible(&self, resources: &Resources<'a>, property: &Object) -> bool {
         match property {
-            Object::Name(name) => {
-                match rp::resource_entry(document, resources, b"Properties", name, self.page_index)
-                {
-                    Ok(object) => self.optional_content.visible(document, object, 0),
-                    Err(_) => false,
-                }
-            }
-            other => self.optional_content.visible(document, other, 0),
+            Object::Name(name) => self
+                .resource(resources, b"Properties", name)
+                .is_some_and(|layer| self.layer_visible(layer)),
+            other => self.layer_visible(other),
         }
     }
 
@@ -2406,7 +2686,7 @@ impl Scanner<'_> {
         operation: &Operation,
         text: &mut TextObject,
         state: &mut ScanState,
-        fonts: &mut FontResolver<'_>,
+        fonts: &mut NamedFonts<'a>,
         hidden: bool,
     ) -> Result<()> {
         let page_index = self.page_index;
@@ -2479,8 +2759,8 @@ impl Scanner<'_> {
                             let font = state.graphics.text.font.as_deref().ok_or_else(|| {
                                 rp::unsupported(page_index, "TJ adjustment has no selected font")
                             })?;
-                            let writing_mode = match fonts.get(font) {
-                                Ok(metrics) => metrics.writing_mode(),
+                            let writing_mode = match self.font(fonts, font) {
+                                Ok(font) => font.metrics.writing_mode(),
                                 Err(error) if self.skips_font_error(&error) => continue,
                                 Err(error) => return Err(error),
                             };
@@ -2509,7 +2789,7 @@ impl Scanner<'_> {
         bytes: &[u8],
         text: &mut TextObject,
         state: &ScanState,
-        fonts: &mut FontResolver<'_>,
+        fonts: &mut NamedFonts<'a>,
         hidden: bool,
     ) -> Result<()> {
         let page_index = self.page_index;
@@ -2536,20 +2816,19 @@ impl Scanner<'_> {
         // kept.
         let room = MAX_GLYPHS_PER_PAGE.saturating_sub(self.letters);
         let mut codes: Vec<(CodeKey, rp::GlyphCell)> = Vec::new();
-        let type3;
+        let font = match self.font(fonts, &font_name) {
+            Ok(font) => font,
+            Err(error) if self.skips_font_error(&error) => {
+                self.comment_letters |= !invisible_style
+                    && !state.dingbats
+                    && bytes.iter().any(|byte| !matches!(byte, 0 | b' '));
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let type3 = font.metrics.is_type3();
         {
-            let metrics = match fonts.get(&font_name) {
-                Ok(metrics) => metrics,
-                Err(error) if self.skips_font_error(&error) => {
-                    self.comment_letters |= !invisible_style
-                        && !state.dingbats
-                        && bytes.iter().any(|byte| !matches!(byte, 0 | b' '));
-                    return Ok(());
-                }
-                Err(error) => return Err(error),
-            };
-            type3 = metrics.is_type3();
-            metrics.for_each_code(bytes, page_index, |code| {
+            font.metrics.for_each_code(bytes, page_index, |code| {
                 if codes.len() >= room {
                     return Err(too_complex(
                         page_index,
@@ -2615,7 +2894,10 @@ impl Scanner<'_> {
                 unclear: state.soft_mask || clip_only,
             });
         }
-        let glyph_text = fonts.glyph_text(&font_name);
+        let document = self.document;
+        let glyph_text = font
+            .text
+            .get_or_init(|| rp::glyph_text_map(document, font.object, &font.metrics));
         for (key, cell) in codes {
             let transform = state.graphics.ctm.concat(text.matrix);
             let determinant = transform.a * transform.d - transform.b * transform.c;
@@ -2782,7 +3064,7 @@ impl Scanner<'_> {
 
     fn draw_xobject(
         &mut self,
-        resources: Option<&Dictionary>,
+        resources: &Resources<'a>,
         operation: &Operation,
         state: &ScanState,
         hidden: bool,
@@ -2792,8 +3074,7 @@ impl Scanner<'_> {
         rp::require_operands(operation, 1, page_index)?;
         let name = name_operand(operation, page_index)?;
         // A missing XObject paints nothing.
-        let Ok(object) = rp::resource_entry(document, resources, b"XObject", name, page_index)
-        else {
+        let Some(object) = self.resource(resources, b"XObject", name) else {
             return Ok(());
         };
         let Ok((id, resolved)) = document.dereference(object) else {
@@ -2812,7 +3093,7 @@ impl Scanner<'_> {
             || stream
                 .dict
                 .get(b"OC")
-                .is_ok_and(|oc| !self.optional_content.visible(document, oc, 0));
+                .is_ok_and(|oc| !self.layer_visible(oc));
         match subtype {
             Some(b"Image") => {
                 let data = match id {
@@ -2904,7 +3185,7 @@ impl Scanner<'_> {
         if has_long_filter_name(self.document, &stream.dict) {
             return Err(too_complex(
                 page_index,
-                format!("a filter name is over {MAX_FILTER_NAME_BYTES} bytes"),
+                format!("a filter name is over {MAX_NAME_BYTES} bytes"),
             ));
         }
         if self.images.len() >= MAX_IMAGES_PER_PAGE {
@@ -2932,8 +3213,8 @@ impl Scanner<'_> {
 
     fn draw_form(
         &mut self,
-        resources: Option<&Dictionary>,
-        stream: &Stream,
+        resources: &Resources<'a>,
+        stream: &'a Stream,
         id: Option<ObjectId>,
         name: &[u8],
         state: &ScanState,
@@ -3009,14 +3290,13 @@ impl Scanner<'_> {
                 })
             })
             .transpose()?;
-        let merged = rp::merge_resources(document, resources, local_resources, page_index)?;
-        let bytes = stream_content(stream, page_index, &label, rp::MAX_DECODED_CONTENT_BYTES)?;
-        self.content_bytes = self.content_bytes.saturating_add(bytes.len());
-        if self.content_bytes > MAX_CONTENT_BYTES_PER_PAGE {
-            return Err(PdfCoreError::ResourceLimit(format!(
-                "page {page_index}: decoded content exceeds {MAX_CONTENT_BYTES_PER_PAGE} bytes"
-            )));
-        }
+        // It is decoded again each time it is drawn, so its data counts each
+        // time, as it is stored and as it is decoded.
+        self.take_content(stream.content.len().saturating_add(FORM_DRAW_BYTES))?;
+        let room =
+            (MAX_CONTENT_BYTES_PER_PAGE - self.content_bytes).min(rp::MAX_DECODED_CONTENT_BYTES);
+        let bytes = stream_content(stream, page_index, &label, room)?;
+        self.take_content(bytes.len())?;
         let content = content_operations(&bytes, page_index, &format!("{label} content stream"))?;
         drop(bytes);
         let mut form_state = state.clone();
@@ -3065,7 +3345,12 @@ impl Scanner<'_> {
         // the invoker's.
         let form_id = id.unwrap_or((0, 0));
         self.form_stack.push(form_id);
-        let result = self.walk(Some(&merged), &content.operations, form_state, hidden);
+        let result = self.walk(
+            resources.with(local_resources),
+            &content.operations,
+            form_state,
+            hidden,
+        );
         self.form_stack.pop();
         result
     }
@@ -3081,7 +3366,7 @@ impl Scanner<'_> {
 
     fn apply_ext_gstate(
         &mut self,
-        resources: Option<&Dictionary>,
+        resources: &Resources<'a>,
         operation: &Operation,
         state: &mut ScanState,
     ) -> Result<()> {
@@ -3089,8 +3374,7 @@ impl Scanner<'_> {
         let document = self.document;
         rp::require_operands(operation, 1, page_index)?;
         let name = name_operand(operation, page_index)?;
-        let Ok(object) = rp::resource_entry(document, resources, b"ExtGState", name, page_index)
-        else {
+        let Some(object) = self.resource(resources, b"ExtGState", name) else {
             return Ok(());
         };
         let Ok(dict) = rp::deref(document, object)?.as_dict() else {
@@ -3172,6 +3456,7 @@ impl Scanner<'_> {
             ));
         }
         for annotation in annotations {
+            self.check_steps()?;
             let Some(dict) = document
                 .dereference(annotation)
                 .ok()
@@ -3183,10 +3468,8 @@ impl Scanner<'_> {
                 .and_then(|object| object.as_i64().ok())
                 .unwrap_or(0);
             // Hidden, or not shown in a viewer.
-            let hidden = flags & (2 | 32) != 0
-                || dict
-                    .get(b"OC")
-                    .is_ok_and(|oc| !self.optional_content.visible(document, oc, 0));
+            let hidden =
+                flags & (2 | 32) != 0 || dict.get(b"OC").is_ok_and(|oc| !self.layer_visible(oc));
             if !hidden {
                 self.draw_comment(dict)?;
             }
@@ -3194,7 +3477,7 @@ impl Scanner<'_> {
         Ok(())
     }
 
-    fn draw_comment(&mut self, dict: &Dictionary) -> Result<()> {
+    fn draw_comment(&mut self, dict: &'a Dictionary) -> Result<()> {
         let document = self.document;
         let subtype = entry(document, dict, b"Subtype")
             .and_then(|object| object.as_name().ok())
@@ -3219,8 +3502,8 @@ impl Scanner<'_> {
             // Off the page, or of no size: nobody sees it.
             return Ok(());
         };
-        if !link {
-            self.comment_text |= self.has_own_text(dict, subtype);
+        if !link && !self.comment_text {
+            self.comment_text = self.has_own_text(dict, subtype);
         }
 
         let drawn = match appearance {
@@ -3282,7 +3565,7 @@ impl Scanner<'_> {
         subtype: &[u8],
         rect: Area,
         id: ObjectId,
-        stream: &Stream,
+        stream: &'a Stream,
     ) -> Result<()> {
         let page_index = self.page_index;
         let document = self.document;
@@ -3350,7 +3633,7 @@ impl Scanner<'_> {
             None
         };
         self.draw_form(
-            form_resources,
+            &Resources(form_resources.into_iter().collect()),
             stream,
             Some(id),
             b"annotation appearance",
@@ -3362,8 +3645,10 @@ impl Scanner<'_> {
     /// Whether a comment has a note, or a form field a value.
     fn has_own_text(&self, dict: &Dictionary, subtype: &[u8]) -> bool {
         let document = self.document;
-        if entry(document, dict, b"Contents").is_some_and(|text| holds_text(document, text, false))
-            || entry(document, dict, b"RC").is_some_and(|text| holds_text(document, text, true))
+        if entry(document, dict, b"Contents")
+            .is_some_and(|text| holds_text(document, text, false, &self.steps))
+            || entry(document, dict, b"RC")
+                .is_some_and(|text| holds_text(document, text, true, &self.steps))
         {
             return true;
         }
@@ -3385,7 +3670,7 @@ impl Scanner<'_> {
         }
         // The value of a button only names its state.
         kind != Some(b"Btn".as_slice())
-            && value.is_some_and(|value| holds_text(document, value, false))
+            && value.is_some_and(|value| holds_text(document, value, false, &self.steps))
     }
 }
 
@@ -3440,9 +3725,13 @@ fn entry<'a>(document: &'a Document, dict: &'a Dictionary, key: &[u8]) -> Option
 }
 
 /// Whether a text string, or a list of them, says anything. `markup` leaves
-/// out what is between `<` and `>`.
-fn holds_text(document: &Document, object: &Object, markup: bool) -> bool {
+/// out what is between `<` and `>`. Many fields can share one long value, so
+/// what is looked through counts in `steps`.
+fn holds_text(document: &Document, object: &Object, markup: bool, steps: &Cell<u64>) -> bool {
     let says_something = |bytes: &[u8]| {
+        if !take_steps(steps, 1 + bytes.len() / 64) {
+            return false;
+        }
         let wide = |from: fn([u8; 2]) -> u16| -> String {
             let units = bytes[2..]
                 .chunks_exact(2)
@@ -3483,7 +3772,7 @@ fn holds_text(document: &Document, object: &Object, markup: bool) -> bool {
     }
 }
 
-/// Whether a picture names a filter with more than [`MAX_FILTER_NAME_BYTES`].
+/// Whether a picture names a filter with more than [`MAX_NAME_BYTES`].
 /// A picture with more than 8 filters lists none, so no more are looked at.
 fn has_long_filter_name(document: &Document, dict: &Dictionary) -> bool {
     let too_long = |object: &Object| {
@@ -3491,7 +3780,7 @@ fn has_long_filter_name(document: &Document, dict: &Dictionary) -> bool {
             .dereference(object)
             .ok()
             .and_then(|(_, object)| object.as_name().ok())
-            .is_some_and(|name| name.len() > MAX_FILTER_NAME_BYTES)
+            .is_some_and(|name| name.len() > MAX_NAME_BYTES)
     };
     let Ok(filter) = dict.get(b"Filter").or_else(|_| dict.get(b"F")) else {
         return false;

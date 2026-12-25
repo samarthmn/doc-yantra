@@ -4417,7 +4417,7 @@ const LATIN1_GLYPH_NAMES: [&str; 96] = [
 ];
 
 /// The code-to-text map of one font, for spelling out redacted glyphs.
-fn glyph_text_map(
+pub(crate) fn glyph_text_map(
     document: &Document,
     font: &Object,
     metrics: &FontMetrics,

@@ -368,8 +368,9 @@ draw it.
   over 50 million pixels get a `drawRefusal`, for example A3 at 600 dpi.
 - A font that is not inside the file is drawn by a viewer with a stand-in, which
   the engine does not see.
-- A page with a side over 1,000,000 points, or a picture whose filter name has
-  more than 1,024 bytes, is `too_complex`.
+- A page with a side over 1,000,000 points, or with a font or filter name of
+  more than 1,024 bytes, is `too_complex`. So is a page that draws the same form,
+  font or layer list so often that reading it again adds up to too much work.
 - Page text and pictures can be read on pages whose content is Flate data
   written as ASCII 85 text, as ReportLab makes them. Redaction refuses such
   pages.
