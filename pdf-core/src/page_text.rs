@@ -68,6 +68,7 @@ use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
 use crate::page_find::{self, PhraseQuery, PhraseResult, PhraseSearch};
+use crate::page_images::ascii_85;
 use crate::page_reason::{PageFacts, PageReadReason, decide};
 use crate::page_visibility::{
     Area, Blend, Cap, Clip, ClipShape, Colour, Group, Ink, Join, Judge, LetterLook,
@@ -91,6 +92,12 @@ const MAX_OPERATIONS_PER_PAGE: usize = 2_000_000;
 const MAX_CONTENT_BYTES_PER_PAGE: usize = 256 * 1024 * 1024;
 /// Most images one page may draw.
 pub(crate) const MAX_IMAGES_PER_PAGE: usize = 2_000;
+/// Longest side of a page, in points (about 350 m). Coordinates are exact to
+/// about 0.1 pt up to here; past it a page cannot be judged.
+const MAX_PAGE_SIDE: f64 = 1_000_000.0;
+/// Most bytes in the name of a picture's filter. The names are listed for
+/// every place the picture stands, and real ones are under 20 bytes.
+const MAX_FILTER_NAME_BYTES: usize = 1024;
 /// Most fills, lines and pictures one page keeps to tell what shows.
 const MAX_PAINTS_PER_PAGE: usize = 400_000;
 /// Most points of their outlines one page keeps, curves flattened.
@@ -582,8 +589,29 @@ fn inflate_check(input: &[u8], limit: usize) -> Inflated {
     }
 }
 
-/// The decoded data of one content stream, as redaction decodes it.
+/// The decoded data of one content stream, as redaction decodes it. Flate
+/// data written as ASCII 85 text is read too, as ReportLab makes it; redaction
+/// refuses that.
 fn stream_content(stream: &Stream, page_index: u32, label: &str, limit: usize) -> Result<Vec<u8>> {
+    let as_text = !stream.dict.has(b"DecodeParms")
+        && stream.filters().is_ok_and(|filters| {
+            filters.as_slice() == [b"ASCII85Decode".as_slice(), b"FlateDecode"]
+        });
+    if as_text {
+        let data = ascii_85(&stream.content, limit)
+            .map_err(|_| damaged(page_index, format!("{label} is broken or cut off")))?;
+        if data.len() > limit {
+            return Err(too_complex(page_index, format!("{label} is too long")));
+        }
+        let mut dict = Dictionary::new();
+        dict.set("Filter", "FlateDecode");
+        return flate_content(&Stream::new(dict, data), page_index, label, limit);
+    }
+    flate_content(stream, page_index, label, limit)
+}
+
+/// The decoded data of a content stream that is plain or Flate data.
+fn flate_content(stream: &Stream, page_index: u32, label: &str, limit: usize) -> Result<Vec<u8>> {
     let error = match rp::strict_stream_content(stream, page_index, label, limit) {
         Ok(data) => return Ok(data),
         Err(error) => error,
@@ -793,6 +821,9 @@ impl LoadedPdf {
     fn scan(&self, page_index: u32, judge_pictures: bool) -> Result<PageScan> {
         let page_id = self.page_id(page_index)?;
         let geometry = self.geometry(page_index)?;
+        if geometry.width.max(geometry.height) > MAX_PAGE_SIDE {
+            return Err(too_complex(page_index, "the page is too large"));
+        }
         let document = &self.document;
         let bytes = page_content(document, page_id, page_index)?;
         let content = content_operations(&bytes, page_index, "page content stream")?;
@@ -1378,6 +1409,8 @@ impl PageScan {
                         format!("text exceeds the {MAX_TEXT_BYTES_PER_PAGE} byte page limit"),
                     ));
                 }
+            } else {
+                builder.left_out(glyph, self.text_of(glyph));
             }
         }
         Ok(())
@@ -1405,6 +1438,7 @@ impl PageScan {
             result.glyph_count += 1;
             if glyph.visibility != GlyphVisibility::Visible {
                 result.hidden_glyph_count += 1;
+                builder.left_out(glyph, self.text_of(glyph));
             } else if !self.unclear {
                 builder.push(index, glyph, self.text_of(glyph));
                 if builder.text.len() > room {
@@ -1432,16 +1466,31 @@ pub(crate) struct TextLetters {
 
 /// Joins glyphs into lines: a glyph more than half an em off the previous
 /// glyph's baseline starts a new line, and a gap wider than 0.15 em (or a jump
-/// back) adds a space.
+/// back) adds a space. So does a space between them that was left out.
 #[derive(Default)]
 struct TextBuilder {
     text: String,
     keep_letters: bool,
     letters: Vec<(std::ops::Range<usize>, usize)>,
     last: Option<(f64, f64, f64, (f64, f64))>,
+    /// A space that was left out follows the last glyph.
+    space_left_out: bool,
 }
 
 impl TextBuilder {
+    /// Takes note of a glyph that is not part of the text. A space right after
+    /// the last glyph still ends its word: nobody sees a space, and the edge
+    /// of a table cell often cuts off the one at the end of the cell.
+    fn left_out(&mut self, glyph: &ScannedGlyph, text: Option<&str>) {
+        let Some((end_x, end_y, em, _)) = self.last else {
+            return;
+        };
+        if text.is_some_and(|text| text.trim().is_empty()) {
+            let distance = (glyph.origin.0 - end_x).hypot(glyph.origin.1 - end_y);
+            self.space_left_out |= distance <= 0.5 * em.max(glyph.em);
+        }
+    }
+
     fn push(&mut self, index: usize, glyph: &ScannedGlyph, text: Option<&str>) {
         if let Some((end_x, end_y, em, direction)) = self.last {
             let dx = glyph.origin.0 - end_x;
@@ -1450,6 +1499,7 @@ impl TextBuilder {
             let across = (dx * direction.1 - dy * direction.0).abs();
             let em = em.max(glyph.em).max(f64::EPSILON);
             let starts_blank = text.is_some_and(|text| text.starts_with(char::is_whitespace));
+            let space_left_out = std::mem::take(&mut self.space_left_out);
             if across > 0.5 * em {
                 while self.text.ends_with([' ', '\t']) {
                     self.text.pop();
@@ -1457,7 +1507,7 @@ impl TextBuilder {
                 if !self.text.is_empty() && !self.text.ends_with('\n') {
                     self.text.push('\n');
                 }
-            } else if (along > 0.15 * em || along < -0.5 * em)
+            } else if (along > 0.15 * em || along < -0.5 * em || space_left_out)
                 && !self.text.is_empty()
                 && !self.text.ends_with(char::is_whitespace)
                 && !starts_blank
@@ -2851,6 +2901,12 @@ impl Scanner<'_> {
         if self.in_comment {
             return Ok(());
         }
+        if has_long_filter_name(self.document, &stream.dict) {
+            return Err(too_complex(
+                page_index,
+                format!("a filter name is over {MAX_FILTER_NAME_BYTES} bytes"),
+            ));
+        }
         if self.images.len() >= MAX_IMAGES_PER_PAGE {
             return Err(PdfCoreError::ResourceLimit(format!(
                 "page {page_index}: more than {MAX_IMAGES_PER_PAGE} images"
@@ -3424,6 +3480,25 @@ fn holds_text(document: &Document, object: &Object, markup: bool) -> bool {
             )
         }),
         _ => false,
+    }
+}
+
+/// Whether a picture names a filter with more than [`MAX_FILTER_NAME_BYTES`].
+/// A picture with more than 8 filters lists none, so no more are looked at.
+fn has_long_filter_name(document: &Document, dict: &Dictionary) -> bool {
+    let too_long = |object: &Object| {
+        document
+            .dereference(object)
+            .ok()
+            .and_then(|(_, object)| object.as_name().ok())
+            .is_some_and(|name| name.len() > MAX_FILTER_NAME_BYTES)
+    };
+    let Ok(filter) = dict.get(b"Filter").or_else(|_| dict.get(b"F")) else {
+        return false;
+    };
+    match document.dereference(filter) {
+        Ok((_, Object::Array(items))) => items.iter().take(8).any(too_long),
+        _ => too_long(filter),
     }
 }
 

@@ -83,6 +83,9 @@ const MAX_MASK_SAMPLES_PER_PAGE: u64 = 64_000_000;
 const MAX_LETTER_WORK: u64 = 200_000_000;
 /// The same for the pictures of one page. Past it they are unclear.
 const MAX_PICTURE_WORK: u64 = 200_000_000;
+/// Steps that count for each group around a paint: putting groups together
+/// takes longer than one paint alone.
+const GROUP_WORK: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Areas
@@ -1142,15 +1145,20 @@ fn sweep(
             }
         }
     }
-    let cuts = |from: f64, to: f64, step: f64| {
-        let count = if step > 0.0 {
+    let cells = |from: f64, to: f64, step: f64| {
+        if step > 0.0 {
             ((to - from) / step).ceil().max(1.0) as usize
         } else {
             1
-        };
+        }
+    };
+    let cuts = |from: f64, to: f64, count: usize| {
         (1..count).map(move |index| from + (to - from) * index as f64 / count as f64)
     };
-    heights.extend(cuts(bottom, top, cell.1));
+    let (columns, rows) = (cells(left, right, cell.0), cells(bottom, top, cell.1));
+    // Paid for before the list of them is made.
+    work.spend(rows)?;
+    heights.extend(cuts(bottom, top, rows));
     heights.retain(|height| *height >= bottom && *height <= top);
     heights.sort_by(f64::total_cmp);
     heights.dedup();
@@ -1198,7 +1206,8 @@ fn sweep(
                 });
             }
         }
-        crossings.extend(cuts(left, right, cell.0).map(|x| Crossing {
+        work.spend(columns)?;
+        crossings.extend(cuts(left, right, columns).map(|x| Crossing {
             bottom: x,
             middle: x,
             top: x,
@@ -1923,6 +1932,7 @@ impl<'a> Judge<'a> {
         let mut group_alpha = 1.0;
         let mut current = paint.group;
         while !around.contains(&current) {
+            work.spend(GROUP_WORK)?;
             let group = &self.groups[current];
             group_alpha *= group.alpha;
             if group.isolated {
@@ -1959,42 +1969,30 @@ impl<'a> Judge<'a> {
         layers: impl Iterator<Item = (&'l Layer, f64)>,
         around: &[usize],
     ) -> (f64, f64) {
-        // One entry for each group; a group is made after the one it is in,
+        let mut page = (1.0, 1.0);
+        // The other groups by number. A group is made after the one it is in,
         // so it has the higher number.
-        let mut open: Vec<(usize, (f64, f64))> = vec![(0, (1.0, 1.0))];
-        fn entry(open: &mut Vec<(usize, (f64, f64))>, group: usize) -> usize {
-            match open.iter().position(|(key, _)| *key == group) {
-                Some(index) => index,
-                None => {
-                    open.push((group, (1.0, 1.0)));
-                    open.len() - 1
-                }
-            }
-        }
+        let mut open: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
         for (layer, alpha) in layers {
             let light = layer.light(alpha);
-            let index = entry(&mut open, layer.group);
-            let passed = &mut open[index].1;
+            let passed = match layer.group {
+                0 => &mut page,
+                group => open.entry(group).or_insert((1.0, 1.0)),
+            };
             passed.0 = passed.0 * light.pass.0 + light.add.0;
             passed.1 = passed.1 * light.pass.1 + light.add.1;
         }
-        loop {
-            let Some((index, _)) = open
-                .iter()
-                .enumerate()
-                .filter(|(_, (group, _))| *group != 0)
-                .max_by_key(|(_, (group, _))| *group)
-            else {
-                return open[0].1;
-            };
-            let (group, light) = open.swap_remove(index);
+        while let Some((group, light)) = open.pop_last() {
             let Group { parent, alpha, .. } = self.groups[group];
-            let parent = if around.contains(&parent) { 0 } else { parent };
-            let index = entry(&mut open, parent);
-            let passed = &mut open[index].1;
+            let passed = if parent == 0 || around.contains(&parent) {
+                &mut page
+            } else {
+                open.entry(parent).or_insert((1.0, 1.0))
+            };
             passed.0 *= 1.0 - alpha * (1.0 - light.0);
             passed.1 *= 1.0 - alpha * (1.0 - light.1);
         }
+        page
     }
 
     /// Whether a reader sees a letter with the box `bounds`.
