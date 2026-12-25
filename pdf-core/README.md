@@ -18,8 +18,10 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
 | `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
 | `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
-| `page_text` | visible text per page (redaction's font decoding), with what was left out (invisible, clipped, covered, outside the page, unmapped), page box and rotation, recognition flags, and text inside displayed-percentage regions |
-| `page_images` | embedded pictures per page with pixel size and placement; JPEG passed through, Flate/raw samples as PNG, undecodable formats `unreadable`, limits `too_large`; region mapping between displayed-page percent, PDF points and image pixels |
+| `page_text` | visible text per page (redaction's font decoding), with what was left out (invisible, clipped, covered, outside the page, unmapped), page box and rotation, recognition flags, whether visible comments or form fields have text (`has_comment_text`), and text inside displayed-percentage regions |
+| `page_find` | where a phrase is in a page's visible text: per line, `area` (the full letters, for showing) and `redact_area` (a thin strip, for redacting) |
+| `page_reason` | one reason for each page that cannot be read, the same for `page_text` and `page_images` |
+| `page_images` | embedded pictures per page with pixel size and placement; JPEG passed through, Flate/raw samples as PNG, undecodable formats and partly hidden pictures `unreadable`, limits `too_large`; `draw_refusal` when a viewer cannot draw a picture completely; region mapping between displayed-page percent, PDF points and image pixels |
 
 **Zone 2 — Rust + pdfium (bundled BSD dylib):**
 
@@ -133,6 +135,34 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   reloaded and re-analyzed before return. Type3 and non-Identity CMaps have bounded
   validated support; unsupported variants still fail closed. The native legacy
   pdfium redactor is a separate cross-validation implementation.
+- **Page text returns only what a reader sees:** a letter is left out when less
+  than a tenth of the middle of its box can be seen, inside every clip at once
+  and under everything painted later (fills, lines, pictures, forms and
+  comments). It is also left out when it is invisible, under 1 pt, on a
+  switched-off layer, or in the colour of what is directly behind it. When the
+  engine cannot tell (patterns, shadings, unusual blend modes, unreadable
+  masks), the page gives no text and the reason `visibility_unclear`; the other
+  pages are still read.
+- **Each page that needs recognition has one reason,** the first that applies:
+
+  | Reason | When | Sentence for people |
+  |---|---|---|
+  | `damaged` | The page's data is broken or cut off | This page is damaged. |
+  | `too_complex` | Past a limit on size, memory or time | This page is too large or too complex to read. |
+  | `unsupported` | Uses something the engine does not know | This page uses a format that cannot be read. |
+  | `visibility_unclear` | The engine cannot tell what a reader sees | It is not certain what a reader sees on this page. |
+  | `scan` | Pictures cover at least a quarter of the page | This page is a scan or a picture. |
+  | `unknown_letters` | The font does not say which letters it shows | The font on this page does not say which letters it shows. |
+  | `no_text` | Shapes, small pictures or comments only | This page has no text of its own. |
+
+- **Known limits of page text and pictures:** text over a picture, pattern or
+  shading counts as shown, even in the same colour. Comment and form-field text
+  is reported (`has_comment_text`) but not read. A partly hidden picture is
+  refused, not cut; a picture's own mask is not applied. Damage that still
+  decodes cannot be noticed in fax, LZW, JBIG2 or JPEG 2000 data. A JPEG without
+  its end marker is refused, and a picture over 50 million pixels has a
+  `draw_refusal`. Options, results and the full rules are in
+  [`CONSUMING.md`](../CONSUMING.md#page-text-page-images-and-region-mapping).
 - **Redaction leak workaround:** the bundled pdfium segfaults destroying
   removed text objects, so their tiny handles are deliberately leaked
   (`mem::forget`, ~1.2KB per removed object, process-lifetime, bounded).
