@@ -2321,7 +2321,13 @@ impl<'a> Judge<'a> {
                     may_show = true;
                 }
             }
-            if hidden || work.left == 0 {
+            if hidden {
+                break;
+            }
+            if work.left == 0 {
+                // The rest of it is not looked at.
+                unclear = true;
+                may_show = true;
                 break;
             }
         }
