@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use lopdf::{Document, ObjectId};
+use lopdf::{Document, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
 use crate::page_images::{ImageOpacity, image_opacity};
@@ -76,7 +76,7 @@ const GRID: usize = 32;
 const MAX_CELLS_PER_PAINT: usize = 16;
 /// Rows and columns a letter is cut into under a picture whose mask varies.
 const MASK_CELLS: f64 = 16.0;
-/// Most mask samples one page keeps decoded.
+/// Most mask samples one page decodes.
 const MAX_MASK_SAMPLES_PER_PAGE: u64 = 64_000_000;
 /// Most steps (edges, crossings, pieces) spent on the letters of one page.
 /// Past it the page is too complex.
@@ -1831,22 +1831,25 @@ impl<'a> Judge<'a> {
         if let Some(opacity) = self.opacities.get(&key) {
             return Rc::clone(opacity);
         }
-        let opacity = match data {
-            ImageData::Owned(stream) => {
-                image_opacity(self.document, stream, self.mask_samples_left)
-            }
-            ImageData::Indirect(id) => match self
+        let stream = match data {
+            ImageData::Owned(stream) => Some(stream.as_ref()),
+            ImageData::Indirect(id) => self
                 .document
                 .get_object(*id)
                 .and_then(lopdf::Object::as_stream)
-            {
-                Ok(stream) => image_opacity(self.document, stream, self.mask_samples_left),
-                Err(_) => ImageOpacity::Unknown,
-            },
+                .ok(),
         };
-        if let ImageOpacity::Samples { alpha, .. } = &opacity {
-            self.mask_samples_left = self.mask_samples_left.saturating_sub(alpha.len() as u64);
-        }
+        let opacity = match stream {
+            Some(stream) => {
+                let limit = self.mask_samples_left;
+                // Every mask counts with the size it claims, also one that
+                // turns out to be opaque or cannot be read.
+                self.mask_samples_left =
+                    limit.saturating_sub(mask_samples(self.document, stream).max(1));
+                image_opacity(self.document, stream, limit)
+            }
+            None => ImageOpacity::Unknown,
+        };
         let opacity = Rc::new(opacity);
         self.opacities.insert(key, Rc::clone(&opacity));
         opacity
@@ -2413,6 +2416,26 @@ impl<'a> Judge<'a> {
         })?;
         Ok(answer)
     }
+}
+
+/// How many samples the mask of a picture claims to have.
+fn mask_samples(document: &Document, stream: &Stream) -> u64 {
+    let mask = [b"SMask".as_slice(), b"Mask"]
+        .iter()
+        .find_map(|key| {
+            let object = stream.dict.get(key).ok()?;
+            document.dereference(object).ok()?.1.as_stream().ok()
+        })
+        .unwrap_or(stream);
+    let side = |long: &[u8], short: &[u8]| {
+        mask.dict
+            .get(long)
+            .or_else(|_| mask.dict.get(short))
+            .and_then(|object| document.dereference(object))
+            .and_then(|(_, object)| object.as_i64())
+            .map_or(0, |value| u64::try_from(value).unwrap_or(0))
+    };
+    side(b"Width", b"W").saturating_mul(side(b"Height", b"H"))
 }
 
 /// What one part of a picture shows.

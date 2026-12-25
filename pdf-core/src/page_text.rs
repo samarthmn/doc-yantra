@@ -67,7 +67,7 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
-use crate::page_find::{self, PhraseQuery, PhraseResult};
+use crate::page_find::{self, PhraseQuery, PhraseResult, PhraseSearch};
 use crate::page_reason::{PageFacts, PageReadReason, decide};
 use crate::page_visibility::{
     Area, Blend, Cap, Clip, ClipShape, Colour, Group, Ink, Join, Judge, LetterLook,
@@ -384,11 +384,16 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
     let mut regions: Vec<Option<RegionText>> = vec![None; options.regions.len()];
     let mut total_text = 0usize;
     for page_index in pages {
-        let read = loaded.scan_page_for_text(page_index).and_then(|scan| {
-            read_page(&scan, page_index, &options.regions).map(|read| (scan, read))
-        });
+        let scan;
+        let read = match loaded.scan_page_for_text(page_index) {
+            Ok(scanned) => {
+                scan = scanned;
+                read_page(&scan, page_index, options)
+            }
+            Err(error) => Err(error),
+        };
         let page = match read {
-            Ok((scan, read)) => {
+            Ok(read) => {
                 total_text = total_text.saturating_add(read.text_bytes);
                 if total_text > MAX_TEXT_BYTES_PER_CALL {
                     return Err(PdfCoreError::ResourceLimit(format!(
@@ -405,11 +410,12 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                             index,
                             page_index,
                             reason: read.page.reason,
-                            places: page_find::find_phrase(
-                                &scan,
-                                &phrase.text,
-                                &mut phrase_lines_left,
-                            )?,
+                            places: match &read.search {
+                                Some(search) => {
+                                    search.find(&phrase.text, &mut phrase_lines_left)?
+                                }
+                                None => Vec::new(),
+                            },
                         });
                     }
                 }
@@ -467,21 +473,27 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
 }
 
 /// What one page answers.
-struct ReadPage {
+struct ReadPage<'a> {
     page: PageText,
     regions: Vec<RegionText>,
     /// Bytes of its text and of the text of its regions.
     text_bytes: usize,
+    /// Set when there are phrases to find on the page.
+    search: Option<PhraseSearch<'a>>,
 }
 
-/// The text of a page and of its regions. Together they may not pass the
-/// page's limit.
-fn read_page(scan: &PageScan, page_index: u32, areas: &[RedactArea]) -> Result<ReadPage> {
+/// The text of a page and of its regions, which together may not pass the
+/// page's limit, and the page prepared for its phrases.
+fn read_page<'a>(
+    scan: &'a PageScan,
+    page_index: u32,
+    options: &PageTextOptions,
+) -> Result<ReadPage<'a>> {
     let summary = scan.summary();
     let text = scan.visible_text()?;
     let mut text_bytes = text.len();
     let mut regions = Vec::new();
-    for (index, area) in areas.iter().enumerate() {
+    for (index, area) in options.regions.iter().enumerate() {
         if area.page_index == page_index {
             let region = scan.region_text(
                 index,
@@ -492,7 +504,15 @@ fn read_page(scan: &PageScan, page_index: u32, areas: &[RedactArea]) -> Result<R
             regions.push(region);
         }
     }
+    // Without a clear view of the page no phrase has a place.
+    let has_phrases = !scan.unclear
+        && options
+            .phrases
+            .iter()
+            .any(|phrase| phrase.page_index == page_index);
+    let search = has_phrases.then(|| PhraseSearch::new(scan)).transpose()?;
     Ok(ReadPage {
+        search,
         page: PageText {
             page_index,
             geometry: Some(scan.geometry),

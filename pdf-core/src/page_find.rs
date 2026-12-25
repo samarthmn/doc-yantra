@@ -104,18 +104,6 @@ pub(crate) fn validate_phrases(phrases: &[PhraseQuery], selected: &BTreeSet<u32>
     Ok(())
 }
 
-/// The places of `phrase` in the visible text of one page. `lines_left` is
-/// what the call may still return; going past it is a resource limit.
-///
-/// Prepares the page each time; use [`PhraseSearch`] for several phrases.
-pub(crate) fn find_phrase(
-    scan: &PageScan,
-    phrase: &str,
-    lines_left: &mut usize,
-) -> Result<Vec<PhrasePlace>> {
-    PhraseSearch::new(scan)?.find(phrase, lines_left)
-}
-
 /// One page, prepared for any number of phrases.
 pub(crate) struct PhraseSearch<'a> {
     scan: &'a PageScan,
@@ -132,6 +120,8 @@ impl<'a> PhraseSearch<'a> {
     }
 
     /// All places of `phrase`, left to right, none overlapping another.
+    /// `lines_left` is what the call may still return; going past it is a
+    /// resource limit.
     pub(crate) fn find(&self, phrase: &str, lines_left: &mut usize) -> Result<Vec<PhrasePlace>> {
         let mut places = Vec::new();
         let Some(mut matcher) = Matcher::new(FoldedText::new(phrase, &[]).chars) else {
