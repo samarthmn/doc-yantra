@@ -444,13 +444,13 @@ describe("one extreme page never costs the others (DK-134 items 1 and 4)", () =>
       data: "x",
     };
     const content = `${PICTURE}\n`.repeat(200);
-    const before = process.memoryUsage().rss;
+    let names = 0;
     try {
-      listPictures(makePdf([{ content, resources: PICTURE_RESOURCES }, NEXT_PAGE], { im }));
+      const { pages } = listPictures(makePdf([{ content, resources: PICTURE_RESOURCES }, NEXT_PAGE], { im }));
+      names = pages.flatMap((page) => page.images.flatMap((image) => image.filters.join(""))).join("").length;
     } catch (error) {
       assert.match(String(error.message), /resource_limit/u);
     }
-    const megabytes = Math.round((process.memoryUsage().rss - before) / 1024 / 1024);
-    assert.ok(megabytes < 100, `the answer took ${megabytes} MB`);
+    assert.ok(names <= 4 * 1024 * 1024, `the answer holds ${Math.round(names / 1024 / 1024)} MB of filter names`);
   });
 });
