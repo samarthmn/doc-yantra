@@ -234,6 +234,8 @@ const HYPHEN: u8 = 1 << 2;
 const OPTIONAL_HYPHEN: u8 = 1 << 3;
 /// An optional hyphen inside what looks like one word broken over two lines.
 const JOINS_WORD: u8 = 1 << 4;
+/// A single no-break space, which can group the digits of a number.
+const NO_BREAK_SPACE: u8 = 1 << 5;
 
 /// Text in the form in which page and phrase are compared.
 struct FoldedText {
@@ -254,21 +256,28 @@ impl FoldedText {
         };
         let mut at = 0;
         let mut space = false;
-        let mut line_break = false;
+        let mut space_flags = 0;
         for (offset, c) in text.char_indices() {
             if c.is_whitespace() {
+                if c == '\n' {
+                    space_flags |= LINE_BREAK;
+                }
+                if !space && matches!(c, '\u{A0}' | '\u{202F}') {
+                    space_flags |= NO_BREAK_SPACE;
+                } else {
+                    space_flags &= !NO_BREAK_SPACE;
+                }
                 space = true;
-                line_break |= c == '\n';
                 continue;
             }
             if is_ignorable(c) {
                 continue;
             }
             if space && !folded.chars.is_empty() {
-                folded.push(' ', NO_LETTER, if line_break { LINE_BREAK } else { 0 });
+                folded.push(' ', NO_LETTER, space_flags);
             }
             space = false;
-            line_break = false;
+            space_flags = 0;
             while letters
                 .get(at + 1)
                 .is_some_and(|(range, _)| range.start <= offset)
@@ -360,8 +369,26 @@ impl FoldedText {
         }
     }
 
-    /// Whether a phrase may start at `position` without cutting a word.
+    /// Whether the cut before `position` goes through a number written with
+    /// separators, such as "1,000" or "3.14", right before or after one.
+    fn cuts_number(&self, position: usize) -> bool {
+        let digit = |at: usize| self.chars.get(at).is_some_and(|&c| is_digit(c));
+        let separates = |at: usize| {
+            at > 0
+                && (self.has(at, NO_BREAK_SPACE)
+                    || matches!(self.chars.get(at), Some('.' | ',' | '\'')))
+                && digit(at - 1)
+                && digit(at + 1)
+        };
+        separates(position) || position.checked_sub(1).is_some_and(separates)
+    }
+
+    /// Whether a phrase may start at `position` without cutting a word or a
+    /// number.
     fn starts_word(&self, position: usize) -> bool {
+        if self.cuts_number(position) {
+            return false;
+        }
         let (Some(&first), Some(before)) = (self.chars.get(position), position.checked_sub(1))
         else {
             return true;
@@ -376,9 +403,12 @@ impl FoldedText {
         !(self.has(before, LINE_BREAK) && before > 0 && self.has(before - 1, JOINS_WORD))
     }
 
-    /// Whether a phrase may end before `end` without cutting a word, or an
-    /// accent from its letter.
+    /// Whether a phrase may end before `end` without cutting a word or a
+    /// number, or an accent from its letter.
     fn ends_word(&self, end: usize) -> bool {
+        if self.cuts_number(end) {
+            return false;
+        }
         let Some(&next) = self.chars.get(end) else {
             return true;
         };
@@ -434,6 +464,20 @@ fn is_ligature(c: char) -> bool {
 
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_' || is_combining_mark(c)
+}
+
+/// A digit that can be part of a longer number. Raised, circled and fraction
+/// characters are not: "2024.²" ends in a note, not in decimals.
+fn is_digit(c: char) -> bool {
+    c.is_numeric()
+        && !matches!(
+            c,
+            '\u{B2}' | '\u{B3}' | '\u{B9}' | '\u{BC}'..='\u{BE}'
+                | '\u{2070}'..='\u{209F}'
+                | '\u{2150}'..='\u{218F}'
+                | '\u{2460}'..='\u{24FF}'
+                | '\u{2776}'..='\u{2793}'
+        )
 }
 
 /// Scripts that do not put spaces between words.
