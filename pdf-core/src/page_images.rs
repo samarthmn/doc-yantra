@@ -413,7 +413,8 @@ pub struct MappedRegion {
     pub percent: PercentRegion,
     pub points: PointRect,
     /// The region's pixels in the image, clamped to it; `None` without an
-    /// image or when the region misses the image.
+    /// image, when the region misses the image, and when the region has no
+    /// width or no height.
     pub pixels: Option<PixelRect>,
 }
 
@@ -426,6 +427,13 @@ pub fn map_region(
     input: RegionInput,
 ) -> Result<MappedRegion> {
     validate_geometry(geometry)?;
+    // Decided on the region as it was given: rounding, or a turned image, can
+    // give a line a width.
+    let empty = match input {
+        RegionInput::Percent(region) => region.width <= 0.0 || region.height <= 0.0,
+        RegionInput::Points(rect) => rect.width <= 0.0 || rect.height <= 0.0,
+        RegionInput::Pixels(rect) => rect.width == 0 || rect.height == 0,
+    };
     let points = match input {
         RegionInput::Percent(region) => percent_to_points(geometry, region)?,
         RegionInput::Points(rect) => {
@@ -443,7 +451,8 @@ pub fn map_region(
     let pixels = image
         .map(|image| points_to_pixels(image, points))
         .transpose()?
-        .flatten();
+        .flatten()
+        .filter(|_| !empty);
     Ok(MappedRegion {
         percent,
         points,
@@ -625,7 +634,8 @@ fn end_edge(value: f64) -> f64 {
 /// PDF points to the image pixels they cover, clamped to the image. Each
 /// rectangle edge is mapped on its own (start edges down, end edges up, both
 /// snapped to a whole pixel within floating-point error), so a pixel region
-/// maps back to the same pixels on every page rotation.
+/// maps back to the same pixels on every page rotation. A rectangle without a
+/// width or a height covers no pixels.
 pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Option<PixelRect>> {
     let (_, inverse) = placement_matrix(image)?;
     let width = f64::from(image.pixel_width);
@@ -650,6 +660,9 @@ pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Optio
         return Err(PdfCoreError::InvalidInput(
             "region is outside supported precision".to_string(),
         ));
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Ok(None);
     }
     let x0 = start_edge(left.clamp(0.0, width));
     let x1 = end_edge(right.clamp(0.0, width));
