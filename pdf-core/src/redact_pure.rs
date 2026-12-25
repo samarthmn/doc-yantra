@@ -1823,6 +1823,68 @@ pub(crate) fn decode_content_strict(bytes: &[u8], page_index: u32, label: &str) 
     Ok(content)
 }
 
+/// Why [`decode_content_strict`] refuses some content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentRefusal {
+    /// It is past a limit on size or number of operations.
+    Limit,
+    /// It is broken or cut off.
+    Damaged,
+    /// It uses something that is not known.
+    Unsupported,
+}
+
+/// Finds out why [`decode_content_strict`] refused `bytes`, for callers that
+/// only read a page. Redaction does not need it: it refuses them all alike.
+pub(crate) fn content_refusal(bytes: &[u8]) -> ContentRefusal {
+    if bytes.len() > MAX_DECODED_CONTENT_BYTES {
+        return ContentRefusal::Limit;
+    }
+    // The same tokens as in `preflight_inline_images`.
+    let mut offset = 0;
+    let mut token_count = 0usize;
+    loop {
+        offset = skip_content_space_and_comments(bytes, offset);
+        let Some(byte) = bytes.get(offset).copied() else {
+            break;
+        };
+        token_count += 1;
+        if token_count > MAX_CONTENT_TOKENS {
+            return ContentRefusal::Limit;
+        }
+        let next = match byte {
+            b'(' => skip_literal_string(bytes, offset, 0),
+            b'<' if bytes.get(offset + 1) != Some(&b'<') => skip_hex_string(bytes, offset, 0),
+            b'/' => Ok(skip_name(bytes, offset)),
+            byte if is_pdf_regular(byte) => {
+                let end = skip_regular(bytes, offset);
+                if &bytes[offset..end] == b"BI" {
+                    match preflight_inline_image(bytes, end, 0) {
+                        Ok(next) => Ok(next),
+                        // An inline image without an end was cut off.
+                        Err(_) if !bytes[end..].windows(2).any(|pair| pair == b"EI") => {
+                            return ContentRefusal::Damaged;
+                        }
+                        Err(_) => return ContentRefusal::Unsupported,
+                    }
+                } else {
+                    Ok(end)
+                }
+            }
+            _ => Ok(offset + 1),
+        };
+        match next {
+            Ok(next) => offset = next,
+            Err(_) => return ContentRefusal::Damaged,
+        }
+    }
+    match Content::decode_strict(bytes) {
+        Err(_) => ContentRefusal::Damaged,
+        Ok(content) if content.operations.len() > MAX_CONTENT_OPERATIONS => ContentRefusal::Limit,
+        Ok(_) => ContentRefusal::Unsupported,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum InlineHeaderValue<'a> {
     Integer(i64),
