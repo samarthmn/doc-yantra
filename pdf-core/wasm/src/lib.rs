@@ -1113,6 +1113,7 @@ pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
     let core_options = pdf_core::page_text::PageTextOptions {
         pages: options.page_indexes,
         regions: options.regions.into_iter().map(Into::into).collect(),
+        phrases: Vec::new(),
     };
     let document = pdf_core::page_text::page_text(pdf, &core_options).map_err(core_err)?;
     let pages: Vec<Value> = document

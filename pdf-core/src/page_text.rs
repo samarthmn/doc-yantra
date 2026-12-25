@@ -42,6 +42,8 @@ use lopdf::content::Operation;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
+use crate::page_find::{self, PhraseQuery, PhraseResult};
+use crate::page_reason::PageReadReason;
 use crate::redact_pure::{
     self as rp, ClipRule, CodeKey, FontResolver, GraphicsState, Matrix, PathGeometry,
 };
@@ -114,6 +116,9 @@ pub struct PageTextOptions {
     /// Regions as percentages of the displayed page; each answers the text
     /// inside it. Their pages must be among the pages read.
     pub regions: Vec<RedactArea>,
+    /// Phrases to find in the visible text. Their pages must be among the
+    /// pages read.
+    pub phrases: Vec<PhraseQuery>,
 }
 
 /// A page's box and rotation.
@@ -271,6 +276,11 @@ pub struct PageText {
     /// quarter of the page (a scanned body with a native text header), or it
     /// could not be read.
     pub needs_recognition: bool,
+    /// Why the page needs recognition; set exactly when it does.
+    pub reason: Option<PageReadReason>,
+    /// A comment or form field a reader can see has text of its own, which is
+    /// not read.
+    pub has_comment_text: bool,
     /// Nothing visible is drawn on the page.
     pub empty: bool,
     /// Visible images on the page.
@@ -305,6 +315,8 @@ pub struct DocumentText {
     pub pages: Vec<PageText>,
     /// One entry per region query.
     pub regions: Vec<RegionText>,
+    /// One entry per phrase.
+    pub phrases: Vec<PhraseResult>,
 }
 
 /// Reads the visible text of the requested pages.
@@ -344,7 +356,11 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
         }
     }
 
+    page_find::validate_phrases(&options.phrases, &selected)?;
+
     let mut out_pages = Vec::with_capacity(pages.len());
+    let mut phrases: Vec<Option<PhraseResult>> = vec![None; options.phrases.len()];
+    let mut phrase_lines_left = page_find::MAX_PHRASE_LINES_PER_CALL;
     let mut regions: Vec<Option<RegionText>> = vec![None; options.regions.len()];
     let mut total_text = 0usize;
     for page_index in pages {
@@ -357,6 +373,20 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                     }
                 }
                 let summary = scan.summary();
+                for (index, phrase) in options.phrases.iter().enumerate() {
+                    if phrase.page_index == page_index {
+                        phrases[index] = Some(PhraseResult {
+                            index,
+                            page_index,
+                            reason: summary.reason,
+                            places: page_find::find_phrase(
+                                &scan,
+                                &phrase.text,
+                                &mut phrase_lines_left,
+                            )?,
+                        });
+                    }
+                }
                 let text = scan.visible_text()?;
                 total_text = total_text.saturating_add(text.len());
                 if total_text > MAX_TEXT_BYTES_PER_CALL {
@@ -372,6 +402,8 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                     has_visible_text: summary.has_visible_text,
                     image_only: !summary.has_visible_text && summary.visible_images > 0,
                     needs_recognition: summary.needs_recognition,
+                    reason: summary.reason,
+                    has_comment_text: summary.has_comment_text,
                     empty: summary.empty,
                     visible_images: summary.visible_images,
                     left_out: summary.left_out,
@@ -379,6 +411,17 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
             }
             Err(error) => {
                 let failure = PageFailure::from_error(&error);
+                let reason = PageReadReason::from_error(&error);
+                for (index, phrase) in options.phrases.iter().enumerate() {
+                    if phrase.page_index == page_index {
+                        phrases[index] = Some(PhraseResult {
+                            index,
+                            page_index,
+                            reason: Some(reason),
+                            places: Vec::new(),
+                        });
+                    }
+                }
                 for (index, region) in options.regions.iter().enumerate() {
                     if region.page_index == page_index {
                         regions[index] = Some(RegionText {
@@ -399,6 +442,8 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
                     has_visible_text: false,
                     image_only: false,
                     needs_recognition: true,
+                    reason: Some(reason),
+                    has_comment_text: false,
                     empty: false,
                     visible_images: 0,
                     left_out: LeftOutText::default(),
@@ -411,6 +456,7 @@ pub fn page_text(pdf: &[u8], options: &PageTextOptions) -> Result<DocumentText> 
         page_count: loaded.page_count(),
         pages: out_pages,
         regions: regions.into_iter().flatten().collect(),
+        phrases: phrases.into_iter().flatten().collect(),
     })
 }
 
@@ -736,6 +782,8 @@ pub(crate) enum GlyphVisibility {
     Clipped,
     OutsidePage,
     Covered,
+    /// It cannot be told whether a reader sees it.
+    Unclear,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -743,15 +791,19 @@ pub(crate) struct ScannedGlyph {
     seq: u64,
     pub(crate) bounds: BoxPts,
     pub(crate) visibility: GlyphVisibility,
-    /// Byte range in [`PageScan::glyph_text`]; `None` when unmapped.
+    /// Start and length in [`PageScan::glyph_text`]; `None` when unmapped.
     text: Option<(u32, u32)>,
     origin: (f64, f64),
     end: (f64, f64),
     em: f64,
+    /// Where the letter stands on its baseline, text rise included.
+    pub(crate) baseline: (f64, f64),
+    /// From the baseline to one font size above it, in user space.
+    pub(crate) up: (f64, f64),
 }
 
 impl ScannedGlyph {
-    fn direction(&self) -> (f64, f64) {
+    pub(crate) fn direction(&self) -> (f64, f64) {
         let dx = self.end.0 - self.origin.0;
         let dy = self.end.1 - self.origin.1;
         let length = dx.hypot(dy);
@@ -778,6 +830,17 @@ pub(crate) enum ImageKind {
     Inline,
 }
 
+/// How much of a picture a reader sees. Its own mask does not count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageVisibility {
+    /// All of it, a strip of up to 1 pt aside.
+    Shown,
+    /// Something cuts a part away or is painted over it.
+    PartlyHidden,
+    /// It cannot be told.
+    Unclear,
+}
+
 /// One visible image drawn on a page.
 #[derive(Debug, Clone)]
 pub(crate) struct ScannedImage {
@@ -790,6 +853,7 @@ pub(crate) struct ScannedImage {
     /// The part of [`Self::placed`] that can show: inside the page box and
     /// the bounds of the clipping in force. Never smaller than what shows.
     shown: BoxPts,
+    pub(crate) visibility: ImageVisibility,
 }
 
 impl ScannedImage {
@@ -811,6 +875,11 @@ pub(crate) struct PageSummary {
     /// Draws something and has no visible text, or its images cover at least
     /// [`RECOGNITION_IMAGE_SHARE`] of the page (a scan with a native header).
     pub(crate) needs_recognition: bool,
+    pub(crate) reason: Option<PageReadReason>,
+    /// Set when the page was walked but cannot be read: a letter on it is
+    /// unclear. The pictures of such a page are still listed.
+    pub(crate) failure: Option<PageFailure>,
+    pub(crate) has_comment_text: bool,
     pub(crate) empty: bool,
     pub(crate) visible_images: u64,
     pub(crate) left_out: LeftOutText,
@@ -854,6 +923,7 @@ impl PageScan {
                 GlyphVisibility::Clipped => left_out.clipped += 1,
                 GlyphVisibility::OutsidePage => left_out.outside_page += 1,
                 GlyphVisibility::Covered => left_out.covered += 1,
+                GlyphVisibility::Unclear => {}
             }
         }
         let visible_images = self.images.len() as u64;
@@ -862,6 +932,9 @@ impl PageScan {
             has_visible_text,
             needs_recognition: !empty
                 && (!has_visible_text || self.image_share() >= RECOGNITION_IMAGE_SHARE),
+            reason: None,
+            failure: None,
+            has_comment_text: false,
             empty,
             visible_images,
             left_out,
@@ -923,12 +996,31 @@ impl PageScan {
         (covered / page_area).min(1.0)
     }
 
+    /// The visible text, as [`Self::visible_text`] returns it, with the letter
+    /// behind each piece of it: `(byte range, index in Self::glyphs)`, in
+    /// order. Spaces and line breaks added between letters have no entry.
+    pub(crate) fn text_letters(&self) -> Result<TextLetters> {
+        let mut builder = TextBuilder {
+            keep_letters: true,
+            ..TextBuilder::default()
+        };
+        self.build_text(&mut builder)?;
+        let letters = std::mem::take(&mut builder.letters);
+        let text = builder.finish();
+        Ok(TextLetters { text, letters })
+    }
+
     /// The visible text in content order.
     pub(crate) fn visible_text(&self) -> Result<String> {
         let mut builder = TextBuilder::default();
-        for glyph in &self.glyphs {
+        self.build_text(&mut builder)?;
+        Ok(builder.finish())
+    }
+
+    fn build_text(&self, builder: &mut TextBuilder) -> Result<()> {
+        for (index, glyph) in self.glyphs.iter().enumerate() {
             if glyph.visibility == GlyphVisibility::Visible {
-                builder.push(glyph, self.text_of(glyph));
+                builder.push(index, glyph, self.text_of(glyph));
                 if builder.text.len() > MAX_TEXT_BYTES_PER_PAGE {
                     return Err(PdfCoreError::ResourceLimit(format!(
                         "page text exceeds the {MAX_TEXT_BYTES_PER_PAGE} byte page limit"
@@ -936,7 +1028,7 @@ impl PageScan {
                 }
             }
         }
-        Ok(builder.finish())
+        Ok(())
     }
 
     fn region_text(&self, index: usize, area: &RedactArea) -> RegionText {
@@ -952,7 +1044,7 @@ impl PageScan {
             return result;
         };
         let mut builder = TextBuilder::default();
-        for glyph in &self.glyphs {
+        for (index, glyph) in self.glyphs.iter().enumerate() {
             let bounds = glyph.bounds;
             if !region.intersects(bounds.left, bounds.right, bounds.bottom, bounds.top) {
                 continue;
@@ -960,7 +1052,7 @@ impl PageScan {
             result.glyph_count += 1;
             if glyph.visibility == GlyphVisibility::Visible {
                 if builder.text.len() <= MAX_TEXT_BYTES_PER_PAGE {
-                    builder.push(glyph, self.text_of(glyph));
+                    builder.push(index, glyph, self.text_of(glyph));
                 }
             } else {
                 result.hidden_glyph_count += 1;
@@ -971,17 +1063,27 @@ impl PageScan {
     }
 }
 
+/// A page's visible text with the letter behind each piece of it.
+pub(crate) struct TextLetters {
+    pub(crate) text: String,
+    /// Byte range in `text` and index in [`PageScan::glyphs`]. The last
+    /// ranges may lie past the end of `text`, whose trailing space is cut.
+    pub(crate) letters: Vec<(std::ops::Range<usize>, usize)>,
+}
+
 /// Joins glyphs into lines: a glyph more than half an em off the previous
 /// glyph's baseline starts a new line, and a gap wider than 0.15 em (or a jump
 /// back) adds a space.
 #[derive(Default)]
 struct TextBuilder {
     text: String,
+    keep_letters: bool,
+    letters: Vec<(std::ops::Range<usize>, usize)>,
     last: Option<(f64, f64, f64, (f64, f64))>,
 }
 
 impl TextBuilder {
-    fn push(&mut self, glyph: &ScannedGlyph, text: Option<&str>) {
+    fn push(&mut self, index: usize, glyph: &ScannedGlyph, text: Option<&str>) {
         if let Some((end_x, end_y, em, direction)) = self.last {
             let dx = glyph.origin.0 - end_x;
             let dy = glyph.origin.1 - end_y;
@@ -1007,10 +1109,14 @@ impl TextBuilder {
         if let Some(text) = text {
             let blank = text.trim().is_empty();
             if !(blank && (self.text.is_empty() || self.text.ends_with(char::is_whitespace))) {
+                let start = self.text.len();
                 if blank {
                     self.text.push(' ');
                 } else {
                     self.text.push_str(text);
+                }
+                if self.keep_letters {
+                    self.letters.push((start..self.text.len(), index));
                 }
             }
         }
@@ -1406,9 +1512,15 @@ impl PathOutline {
             }
             let bounds = BoxPts {
                 left: corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min) as f32,
-                right: corners.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max) as f32,
+                right: corners
+                    .iter()
+                    .map(|p| p.0)
+                    .fold(f64::NEG_INFINITY, f64::max) as f32,
                 bottom: corners.iter().map(|p| p.1).fold(f64::INFINITY, f64::min) as f32,
-                top: corners.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max) as f32,
+                top: corners
+                    .iter()
+                    .map(|p| p.1)
+                    .fold(f64::NEG_INFINITY, f64::max) as f32,
             };
             found = Some(bounds.is_finite_and_nonempty().then_some(bounds)?);
         }
@@ -2627,6 +2739,8 @@ impl Scanner<'_> {
             };
             let origin = transform.point(0.0, 0.0);
             let size = style.size.abs();
+            let baseline = transform.point(0.0, style.rise);
+            let above = transform.point(0.0, style.rise + style.size);
             let along = transform.point(size, 0.0);
             let up = transform.point(0.0, size);
             let em = (along.0 - origin.0)
@@ -2642,6 +2756,8 @@ impl Scanner<'_> {
                 origin,
                 end,
                 em: if em.is_finite() { em } else { 0.0 },
+                baseline,
+                up: (above.0 - baseline.0, above.1 - baseline.1),
             });
             if (4..=7).contains(&mode) {
                 text.clip_mode_used = true;
@@ -2913,6 +3029,7 @@ impl Scanner<'_> {
             matrix,
             placed,
             shown,
+            visibility: ImageVisibility::Shown,
         });
         self.add_paint(shown);
         if state.paints_opaque()

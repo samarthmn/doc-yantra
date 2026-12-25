@@ -16,10 +16,14 @@ pub mod fonts;
 #[cfg(feature = "pdfium")]
 pub mod forms;
 pub mod generate;
+pub(crate) mod image_check;
 pub mod meta;
 pub mod output_limit;
+pub mod page_find;
 pub mod page_images;
+pub mod page_reason;
 pub mod page_text;
+pub(crate) mod page_visibility;
 #[cfg(feature = "pdfium")]
 pub mod pdfium;
 pub(crate) mod prune;

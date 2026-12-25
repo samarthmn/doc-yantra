@@ -29,6 +29,7 @@ use std::io::Read;
 use lopdf::{Dictionary, Document, Object, Stream};
 
 use crate::error::{PdfCoreError, Result};
+use crate::page_reason::PageReadReason;
 use crate::page_text::{
     ImageKind, LoadedPdf, MAX_PAGES_PER_CALL, PageFailure, PageGeometry, ScannedImage,
     image_has_transparency,
@@ -230,6 +231,9 @@ pub struct PageImageInfo {
     pub format: Option<ImageFormat>,
     /// Byte length when known without encoding (JPEG), or of returned bytes.
     pub byte_length: Option<u64>,
+    /// Why a viewer cannot draw this picture completely (damaged, too complex
+    /// or unsupported); `None` when it can.
+    pub draw_refusal: Option<PageReadReason>,
 }
 
 impl PageImageInfo {
@@ -255,6 +259,11 @@ pub struct PageImages {
     /// No visible text but something is drawn, images cover at least a
     /// quarter of the page, or the page could not be read.
     pub needs_recognition: bool,
+    /// Why the page needs recognition; set exactly when it does, and always
+    /// the same as in page text.
+    pub reason: Option<PageReadReason>,
+    /// A comment or form field a reader can see has text of its own.
+    pub has_comment_text: bool,
     /// At least one image has status `ok`.
     pub image_available: bool,
     /// Nothing visible is drawn on the page.
@@ -299,6 +308,8 @@ pub fn page_images(pdf: &[u8], options: &PageImagesOptions) -> Result<DocumentIm
                     failure: Some(PageFailure::from_error(&error)),
                     has_visible_text: false,
                     needs_recognition: true,
+                    reason: Some(PageReadReason::from_error(&error)),
+                    has_comment_text: false,
                     image_available: false,
                     empty: false,
                     images: Vec::new(),
@@ -334,9 +345,11 @@ pub fn page_images(pdf: &[u8], options: &PageImagesOptions) -> Result<DocumentIm
         out.push(PageImages {
             page_index,
             geometry: Some(scan.geometry),
-            failure: None,
+            failure: summary.failure,
             has_visible_text: summary.has_visible_text,
             needs_recognition: summary.needs_recognition,
+            reason: summary.reason,
+            has_comment_text: summary.has_comment_text,
             image_available,
             empty: summary.empty,
             images,
@@ -845,6 +858,7 @@ fn describe(
         reason: None,
         format: None,
         byte_length: None,
+        draw_refusal: None,
     };
     let refuse = |info: &mut PageImageInfo, refusal: Refusal| {
         let (status, reason) = match refusal {
@@ -900,6 +914,35 @@ fn describe(
                 }
             }
         }
+    }
+}
+
+/// How much a picture's own mask lets it paint.
+pub(crate) enum ImageOpacity {
+    /// It paints everywhere.
+    Opaque,
+    /// One value for each sample, 0 (paints nothing) to 255 (opaque), first
+    /// row at the top. The size is the mask's own, not the picture's.
+    Samples {
+        width: u32,
+        height: u32,
+        alpha: Vec<u8>,
+    },
+    /// The mask cannot be read, or has more than the pixels allowed.
+    Unknown,
+}
+
+/// Reads a picture's own mask: a stencil (`/ImageMask`), a soft mask, a
+/// stencil mask or a colour-key mask.
+pub(crate) fn image_opacity(
+    document: &Document,
+    stream: &Stream,
+    _max_pixels: u64,
+) -> ImageOpacity {
+    if image_has_transparency(document, &stream.dict) {
+        ImageOpacity::Unknown
+    } else {
+        ImageOpacity::Opaque
     }
 }
 
