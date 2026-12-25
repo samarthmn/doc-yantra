@@ -230,7 +230,8 @@ const pageImageInfoSchema = z.object({
   pixelHeight: count,
   bitsPerComponent: count.nullable(),
   colorSpace: z.enum(["gray", "rgb", "cmyk", "indexed", "mask", "other"]),
-  filters: z.array(z.string().max(64)).max(32),
+  // Names come from the file; the worker limits the size of the whole answer.
+  filters: z.array(z.string()).max(32),
   hasMask: z.boolean(),
   matrix: z.tuple([finite, finite, finite, finite, finite, finite]),
   points: pointsSchema,
