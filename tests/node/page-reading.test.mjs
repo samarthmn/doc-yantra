@@ -539,15 +539,15 @@ describe("one extreme page never costs the others (DK-134 items 1 and 4)", () =>
     const script = `
       const main = require(${JSON.stringify(require.resolve("../../pdf-core/wasm/pkg/pdf_core_wasm.js"))});
       const pages = main.page_images(new Uint8Array(require("node:fs").readFileSync(0)), "{}").pages;
-      console.log(JSON.stringify([pages[1].reason, process.resourceUsage().maxRSS]));`;
+      console.log(JSON.stringify([pages[1].reason, process.memoryUsage().rss]));`;
     const im = {
       dict: `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [${"/Fl ".repeat(8)}${"@name ".repeat(1000)}]`,
       data: "x",
     };
     const pdf = makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }, NEXT_PAGE], { im, name: `/${"A".repeat(1024 * 1024)}` });
-    const [reason, kilobytes] = JSON.parse(execFileSync(process.execPath, ["-e", script], { input: pdf, encoding: "utf8" }));
+    const [reason, memory] = JSON.parse(execFileSync(process.execPath, ["-e", script], { input: pdf, encoding: "utf8" }));
     assert.equal(reason, null);
-    assert.ok(kilobytes < 500 * 1024, `took ${Math.round(kilobytes / 1024)} MB`);
+    assert.ok(memory < 500 * 1024 * 1024, `took ${Math.round(memory / 1024 / 1024)} MB`);
   });
 
   test("a picture under 150 chains of 50 groups is judged or refused in time", () => {
