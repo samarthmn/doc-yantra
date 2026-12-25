@@ -1,0 +1,456 @@
+// DK-134: the built engine returns only what a reader sees, says why a page
+// cannot be read, finds phrases, and says which pictures a viewer cannot draw.
+// Fixtures: tests/fixtures/pdf-core/page-reading (see its README.md).
+
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
+import { describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { deflateSync } from "node:zlib";
+
+const require = createRequire(import.meta.url);
+const main = require("../../pdf-core/wasm/pkg/pdf_core_wasm.js");
+const FIXTURES = join(dirname(fileURLToPath(import.meta.url)), "../fixtures/pdf-core/page-reading");
+
+const fixture = (name) => new Uint8Array(readFileSync(join(FIXTURES, name)));
+const filesIn = (folder) => readdirSync(join(FIXTURES, folder)).filter((name) => name.endsWith(".pdf"));
+
+/**
+ * Writes a PDF. `objects` maps names to a string, or to `{ dict, data }` for a
+ * stream; `@name` is a reference. Each page is `{ content, resources, extra }`.
+ */
+const makePdf = (pages, extraObjects = {}) => {
+  const objects = {
+    catalog: "<< /Type /Catalog /Pages @pages >>",
+    pages: `<< /Type /Pages /Count ${pages.length} /Kids [${pages.map((_, i) => `@page${i}`).join(" ")}] >>`,
+    F1: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+  };
+  pages.forEach(({ content, resources = "", extra = "", box = "0 0 612 792" }, index) => {
+    objects[`page${index}`] =
+      `<< /Type /Page /Parent @pages /MediaBox [${box}] ` +
+      `/Resources << /Font << /F1 @F1 >> ${resources} >> /Contents @content${index} ${extra} >>`;
+    objects[`content${index}`] = { dict: "", data: content };
+  });
+  Object.assign(objects, extraObjects);
+  const names = Object.keys(objects);
+  const resolve = (source) =>
+    source.replace(/@([A-Za-z0-9]+)/gu, (_, name) => {
+      assert.ok(names.includes(name), `no object ${name}`);
+      return `${names.indexOf(name) + 1} 0 R`;
+    });
+  const parts = [Buffer.from("%PDF-1.7\n")];
+  const offsets = [];
+  let length = parts[0].length;
+  const add = (bytes) => {
+    parts.push(bytes);
+    length += bytes.length;
+  };
+  names.forEach((name, index) => {
+    offsets.push(length);
+    const object = objects[name];
+    add(Buffer.from(`${index + 1} 0 obj\n`));
+    if (typeof object === "string") {
+      add(Buffer.from(resolve(object), "latin1"));
+    } else {
+      const data = Buffer.isBuffer(object.data) ? object.data : Buffer.from(object.data, "latin1");
+      add(Buffer.from(`<< ${resolve(object.dict)} /Length ${data.length} >>\nstream\n`, "latin1"));
+      add(data);
+      add(Buffer.from("\nendstream"));
+    }
+    add(Buffer.from("\nendobj\n"));
+  });
+  const xref = length;
+  add(
+    Buffer.from(
+      `xref\n0 ${names.length + 1}\n0000000000 65535 f \n` +
+        offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("") +
+        `trailer\n<< /Size ${names.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`,
+    ),
+  );
+  return new Uint8Array(Buffer.concat(parts));
+};
+
+const text = (words, x = 100, y = 700, size = 12) => `BT /F1 ${size} Tf ${x} ${y} Td (${words}) Tj ET`;
+const NEXT_PAGE = { content: text("NEXT PAGE") };
+
+const grayPicture = (width, height, data = Buffer.alloc(width * height, 0x80), more = "") => ({
+  dict:
+    `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} ` +
+    `/ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode ${more}`,
+  data: deflateSync(data),
+});
+const PICTURE_RESOURCES = "/XObject << /Im @im >>";
+/** 200 x 100 pt at (100, 600). */
+const PICTURE = "q 200 0 0 100 100 600 cm /Im Do Q";
+
+const readText = (pdf, options = {}) => main.page_text(pdf, JSON.stringify(options));
+const listPictures = (pdf, options = {}) => main.page_images(pdf, JSON.stringify(options));
+const readPicture = (pdf, options = {}) =>
+  main.page_image(pdf, JSON.stringify({ pageIndex: 0, imageIndex: 0, ...options }));
+
+describe("text a reader cannot see (DK-134 item 1)", () => {
+  const SHOWN = [1, 28, 29, 30, 31, 32, 33];
+  const UNCLEAR = [11, 24, 25, 26, 27];
+
+  for (const name of filesIn("hidden-text")) {
+    const number = Number(name.slice(0, 2));
+    const expected = SHOWN.includes(number) ? "shows" : UNCLEAR.includes(number) ? "unclear" : "hidden";
+    test(`${name}: ${expected}`, () => {
+      const [page] = readText(fixture(`hidden-text/${name}`)).pages;
+      assert.equal(page.text, expected === "shows" ? "SECRET" : "");
+      assert.equal(page.reason === "visibility_unclear", expected === "unclear", `reason ${page.reason}`);
+      const { invisible, clipped, covered } = page.leftOut;
+      assert.equal(invisible + clipped + covered, expected === "hidden" ? 6 : 0, "letters counted as left out");
+    });
+  }
+
+  test("a table of 10,000 shaded cells stays readable", () => {
+    const cells = Array.from({ length: 10_000 }, (_, index) => {
+      const x = (index % 50) * 12;
+      const y = Math.floor(index / 50) * 3.9;
+      return `0.95 g ${x} ${y} 12 3.9 re f 0 g ${text(String(index), x + 1, y + 1, 3)}`;
+    });
+    const [page] = readText(makePdf([{ content: cells.join("\n") }])).pages;
+    assert.equal(page.reason, null);
+    assert.equal(page.text.split(/\s+/u).length, 10_000);
+  });
+});
+
+describe("pictures a reader cannot see in full (DK-134 item 1)", () => {
+  const verdict = (content, extra = "", objects = {}) => {
+    const pdf = makePdf([{ content, resources: PICTURE_RESOURCES, extra }], { im: grayPicture(20, 10), ...objects });
+    const [page] = listPictures(pdf).pages;
+    if (page.images.length === 0) {
+      assert.equal(page.leftOutImages, 1);
+      return "left out";
+    }
+    const { image, bytes } = readPicture(pdf);
+    assert.equal(image.status, page.images[0].status);
+    assert.equal(image.reason, page.images[0].reason);
+    assert.equal(bytes !== null, image.status === "ok", "bytes only for a picture that shows in full");
+    return image.reason ?? image.status;
+  };
+  const clipped = (first, second) => `q ${first} re W n ${second} re W n ${PICTURE} Q`;
+
+  for (const [label, content, expected] of [
+    ["fully visible", PICTURE, "ok"],
+    ["behind two clips that touch", clipped("100 600 100 100", "200 600 100 100"), "left out"],
+    ["behind two clips 0.01 pt apart", clipped("100 600 100 100", "200.01 600 99 100"), "left out"],
+    ["behind two clips 0.02 pt apart", clipped("100 600 100 100", "200.02 600 99 100"), "left out"],
+    ["behind clips that touch above each other", clipped("100 600 200 50", "100 650 200 50"), "left out"],
+    ["half cropped by a clip", `q 100 600 100 100 re W n ${PICTURE} Q`, "partly_hidden"],
+    ["half off the page", "q 200 0 0 100 -100 600 cm /Im Do Q", "partly_hidden"],
+    ["under a black box over a part", `${PICTURE} 0 g 100 600 30 20 re f`, "partly_hidden"],
+    ["under a white box over a part", `${PICTURE} 1 g 150 620 30 20 re f`, "partly_hidden"],
+    ["under a line of 0.9 pt", `${PICTURE} 0 g 100 650 200 0.9 re f`, "ok"],
+    ["over a box", `0 g 100 600 30 20 re f ${PICTURE}`, "ok"],
+  ]) {
+    test(`${label}: ${expected}`, () => assert.equal(verdict(content), expected));
+  }
+
+  const comment = (more) => `/Annots [<< /Type /Annot /Subtype /Square /F 4 /Rect [100 600 200 700] ${more} >>]`;
+  test("a comment over a part hides it, and one without a drawing makes it unclear", () => {
+    const drawing = { dict: "/Type /XObject /Subtype /Form /BBox [0 0 100 100]", data: "0 g 0 0 100 100 re f" };
+    assert.equal(verdict(PICTURE, comment("/AP << /N @ap >>"), { ap: drawing }), "partly_hidden");
+    assert.equal(verdict(PICTURE, comment("/IC [0 0 0]")), "visibility_unclear");
+  });
+
+  for (const name of filesIn("covered")) {
+    test(`${name} gives no bytes`, () => {
+      const { image, bytes } = readPicture(fixture(`covered/${name}`));
+      assert.equal(bytes, null);
+      assert.equal(image.reason, name.includes("without-drawing") ? "visibility_unclear" : "partly_hidden");
+    });
+  }
+});
+
+describe("the review comments on pull request 8 (DK-134 item 1)", () => {
+  test("1: a filter name of 100 characters is listed in full", () => {
+    const im = { dict: `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /${"B".repeat(100)}`, data: "x" };
+    const [image] = listPictures(makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }], { im })).pages[0].images;
+    assert.deepEqual(image.filters, ["B".repeat(100)]);
+    assert.equal(image.drawRefusal, "unsupported");
+  });
+
+  test("2: a region without width or height maps to no pixels", () => {
+    const page = { box: { left: 0, bottom: 0, width: 612, height: 792 }, rotation: 0 };
+    const image = { matrix: [612, 0, 0, 792, 0, 0], pixelWidth: 100, pixelHeight: 100 };
+    const pixels = (region) => main.map_page_region(JSON.stringify({ page, image, from: "percent", region })).pixels;
+    assert.equal(pixels({ left: 10, top: 10, width: 0, height: 5 }), null);
+    assert.equal(pixels({ left: 10, top: 10, width: 5, height: 0 }), null);
+    assert.notEqual(pixels({ left: 10, top: 10, width: 5, height: 5 }), null);
+  });
+
+  test("3: the list and the picture agree about the byte limit", () => {
+    let seed = 1;
+    const noise = Buffer.from(Array.from({ length: 40_000 }, () => (seed = (seed * 16_807) % 2_147_483_647) & 255));
+    const pdf = makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }], { im: grayPicture(200, 200, noise) });
+    const { length } = readPicture(pdf).bytes;
+    for (const [maxImageBytes, status] of [[length - 1, "too_large"], [length, "ok"], [length + 1000, "ok"]]) {
+      const [listed] = listPictures(pdf, { maxImageBytes }).pages[0].images;
+      const read = readPicture(pdf, { maxImageBytes });
+      assert.equal(listed.status, status);
+      assert.equal(read.image.status, status);
+      assert.equal(read.bytes === null, status !== "ok");
+    }
+  });
+
+  test("4: a JPEG without picture data is corrupt and cannot be drawn", () => {
+    const [image] = listPictures(fixture("review-comments/4-jpeg-header-only.pdf")).pages[0].images;
+    assert.equal(image.status, "unreadable");
+    assert.equal(image.reason, "corrupt_data");
+    assert.equal(image.drawRefusal, "damaged");
+  });
+
+  test("5: region text counts toward the limit of its page only", () => {
+    const content = Array.from({ length: 100 }, (_, line) => text("A".repeat(1000), 0, line * 7, 1)).join("\n");
+    const regions = Array.from({ length: 300 }, () => ({ pageIndex: 0, left: 0, top: 0, width: 100, height: 100 }));
+    const { pages } = readText(makePdf([{ content }, NEXT_PAGE]), { regions });
+    assert.equal(pages[0].reason, "too_complex");
+    assert.equal(pages[1].text, "NEXT PAGE");
+  });
+
+  for (const name of ["5-and-6-page-text-of-12-mb.pdf", "9-crash-with-20-kb.pdf"]) {
+    test(`${name}: only page 1 is too complex`, () => {
+      const pdf = fixture(`review-comments/${name}`);
+      const { pages } = readText(pdf);
+      assert.deepEqual(pages.map((page) => page.reason), ["too_complex", null]);
+      assert.equal(pages[1].text, "NEXT PAGE");
+      assert.deepEqual(listPictures(pdf).pages.map((page) => page.reason), ["too_complex", null]);
+    });
+  }
+
+  test("7: cut content is damaged, content past the size limit is too complex", () => {
+    const whole = deflateSync(Buffer.from(text("WORD ").repeat(500)));
+    const reasonOf = (data) =>
+      readText(makePdf([{ content: "" }, NEXT_PAGE], { content0: { dict: "/Filter /FlateDecode", data } })).pages.map(
+        (page) => page.reason,
+      );
+    assert.deepEqual(reasonOf(whole.subarray(0, whole.length >> 1)), ["damaged", null]);
+    assert.deepEqual(reasonOf(deflateSync(Buffer.alloc(300 * 1024 * 1024, 32))), ["too_complex", null]);
+  });
+
+  test("8: white text over an erased blue box is hidden, on the blue box it shows", () => {
+    const blue = "0 0 1 rg 90 690 200 40 re f";
+    const read = (content) => readText(makePdf([{ content }])).pages[0].text;
+    assert.equal(read(`${blue} 1 g 90 690 200 40 re f 1 g ${text("GHOST")}`), "");
+    assert.equal(read(`${blue} 1 g ${text("SHOWN")}`), "SHOWN");
+  });
+
+  test("10: text in an empty clip is left out", () => {
+    for (const clip of ["100 700 0 0 re", "100 700 m 100 700 l", "100 690 200 0 re"]) {
+      const [page] = readText(makePdf([{ content: `q ${clip} W n ${text("GONE")} Q ${text("Kept", 100, 500)}` }])).pages;
+      assert.equal(page.text, "Kept", clip);
+    }
+  });
+});
+
+describe("where a phrase is (DK-134 item 2)", () => {
+  const LINES = [
+    "Above the line stands ordinary text here.",
+    "The contract with Jane Doe ends in March and",
+    "continues with the Harbour Tea Company Ltd.",
+    "Below the line stands ordinary text here.",
+  ];
+  const find = (pdf, ...phrases) =>
+    readText(pdf, { phrases: phrases.map((phrase) => ({ pageIndex: 0, text: phrase })) }).phrases;
+
+  for (const rotate of [0, 90, 180, 270]) {
+    test(`a page turned by ${rotate}: found, over two lines, and redacted alone`, () => {
+      const content = LINES.map((line, index) => text(line, 100, 700 - index * 14)).join("\n");
+      const pdf = makePdf([{ content, extra: `/Rotate ${rotate}` }]);
+      const [name, twoLines, missing, part] = find(pdf, "Jane Doe", "March and continues", "Not there", "Jan");
+      assert.equal(name.places.length, 1);
+      assert.equal(twoLines.places.length, 1);
+      assert.equal(twoLines.places[0].lines.length, 2);
+      assert.deepEqual(missing.places, []);
+      assert.deepEqual(part.places, [], "a part of a longer word was found");
+
+      // pdftotext places "Jane Doe" from 194.7 to 246.1 pt on the baseline 686.
+      const { points } = main.map_page_region(
+        JSON.stringify({ page: readText(pdf).pages[0].page, from: "percent", region: name.places[0].lines[0].area }),
+      );
+      assert.ok(Math.abs(points.left - 194.7) < 0.5 && Math.abs(points.width - 51.4) < 0.5, JSON.stringify(points));
+      assert.ok(points.bottom < 686 && points.bottom + points.height > 694, JSON.stringify(points));
+
+      const areas = [name, twoLines].flatMap(({ places }) =>
+        places.flatMap(({ lines }) => lines.map(({ redactArea }) => ({ pageIndex: 0, ...redactArea }))),
+      );
+      const redacted = readText(main.redact_pdf(pdf, JSON.stringify(areas))).pages[0].text;
+      const expected = LINES.join(" ").replace("Jane Doe", "").replace("March and continues", "");
+      assert.equal(redacted.replace(/\s+/gu, " "), expected.replace(/\s+/gu, " "));
+    });
+  }
+
+  test("a word with a hyphen at the line end is found", () => {
+    const pdf = makePdf([{ content: `${text("This is an agree-")} ${text("ment between us.", 100, 686)}` }]);
+    assert.equal(find(pdf, "agreement")[0].places[0].lines.length, 2);
+  });
+
+  test("a covered or clipped phrase returns nothing, and a scan says why", () => {
+    const covered = `${text("SECRET NAME")} 0 g 90 690 200 30 re f`;
+    const clipped = `q 100 590 40 30 re W n 140 590 200 30 re W n ${text("CLIPPED NAME", 100, 600)} Q`;
+    const pdf = makePdf([{ content: `${covered} ${clipped} ${text("Visible", 100, 500)}` }]);
+    assert.deepEqual(find(pdf, "SECRET NAME", "CLIPPED NAME", "Visible").map(({ places }) => places.length), [0, 0, 1]);
+    const [onScan] = find(fixture("scans/lzw.pdf"), "Harbour Tea");
+    assert.deepEqual([onScan.places, onScan.reason], [[], "scan"]);
+  });
+
+  test("too many places fail the call, never a shortened list", () => {
+    const content = Array.from({ length: 60 }, (_, line) => text("word ".repeat(20), 20, 780 - line * 12, 8)).join("\n");
+    assert.throws(() => find(makePdf([{ content }]), "word", "word"), /resource_limit/u);
+  });
+});
+
+describe("one reason for each page (DK-134 item 4)", () => {
+  for (const name of filesIn("reasons")) {
+    test(`${name}: page 1 says so, page 2 is read`, () => {
+      const reason = name.replace(".pdf", "");
+      const texts = readText(fixture(`reasons/${name}`)).pages;
+      const pictures = listPictures(fixture(`reasons/${name}`)).pages;
+      for (const pages of [texts, pictures]) {
+        assert.deepEqual(pages.map((page) => page.reason), [reason, null]);
+        assert.deepEqual(pages.map((page) => page.needsRecognition), [true, false]);
+        const stops = ["damaged", "too_complex", "unsupported", "visibility_unclear"].includes(reason);
+        assert.equal(pages[0].failure !== null, stops);
+      }
+      assert.equal(texts[1].text, "NEXT PAGE");
+    });
+  }
+
+  test("a redaction check still counts the letters of an unclear page", () => {
+    const regions = [{ pageIndex: 0, left: 0, top: 0, width: 100, height: 100 }];
+    const [region] = readText(fixture("reasons/visibility_unclear.pdf"), { regions }).regions;
+    assert.equal(region.failure, null);
+    assert.equal(region.text, "");
+    assert.ok(region.glyphCount > 0);
+  });
+
+  test("hasCommentText is set for text in comments and fields that a reader can see", () => {
+    const written = {
+      dict: "/Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /F1 @F1 >> >>",
+      data: "BT /F1 10 Tf 2 5 Td (Hello) Tj ET",
+    };
+    const VISIBLE = 4;
+    const HIDDEN = 2;
+    const cases = [
+      ["no comment", null, false],
+      ["comment", `/Subtype /FreeText /F ${VISIBLE} /Contents (Hello) /AP << /N @ap >>`, true],
+      ["hidden comment", `/Subtype /FreeText /F ${HIDDEN} /Contents (Hello) /AP << /N @ap >>`, false],
+      ["note", `/Subtype /Text /F ${VISIBLE} /Contents (Hello)`, true],
+      ["filled field", `/Subtype /Widget /FT /Tx /T (a) /F ${VISIBLE} /V (Hello) /AP << /N @ap >>`, true],
+      ["hidden field", `/Subtype /Widget /FT /Tx /T (a) /F ${HIDDEN} /V (Hello) /AP << /N @ap >>`, false],
+      ["link", `/Subtype /Link /F ${VISIBLE}`, false],
+    ];
+    for (const [label, annotation, expected] of cases) {
+      const extra = annotation ? `/Annots [<< /Type /Annot /Rect [300 500 400 520] ${annotation} >>]` : "";
+      const pdf = makePdf([{ content: text("Body"), extra }], { ap: written });
+      const [page] = readText(pdf).pages;
+      assert.equal(page.hasCommentText, expected, label);
+      assert.equal(listPictures(pdf).pages[0].hasCommentText, expected, label);
+      assert.equal(page.text, "Body", `${label}: its text is not read`);
+    }
+  });
+});
+
+describe("pictures a viewer cannot draw (DK-134 item 3)", () => {
+  const refusals = (name) =>
+    listPictures(fixture(name)).pages.map((page) => page.images.find((image) => image.drawRefusal)?.drawRefusal ?? null);
+
+  for (const name of filesIn("scans")) {
+    test(`${name} can be drawn`, () => assert.deepEqual(refusals(`scans/${name}`), [null]));
+  }
+
+  for (const name of filesIn("damaged")) {
+    const expected =
+      name === "ten-rows-short-is-fine.pdf" ? null : name === "unknown-format.pdf" ? "unsupported" : "damaged";
+    test(`${name}: page 1 ${expected ?? "can be drawn"}, page 2 can be drawn`, () =>
+      assert.deepEqual(refusals(`damaged/${name}`), [expected, null]));
+  }
+
+  for (const name of filesIn("hostile")) {
+    test(`${name}: page 1 is too complex, page 2 is read`, () => {
+      const pdf = fixture(`hostile/${name}`);
+      const [first] = listPictures(pdf).pages;
+      const refusal = first.reason === "too_complex" ? first.reason : first.images[0].drawRefusal;
+      assert.equal(refusal, "too_complex");
+      assert.equal(readText(pdf).pages[1].text, "SECOND PAGE");
+    });
+  }
+
+  test("a cut JPEG cannot be drawn, a whole one can", () => {
+    const whole = readFileSync(join(FIXTURES, "../../samples/jpg/file1.jpg"));
+    const [width, height, components] = jpegSize(whole);
+    const refusalOf = (data) => {
+      const dict =
+        `/Type /XObject /Subtype /Image /Width ${width} /Height ${height} /BitsPerComponent 8 /Filter /DCTDecode ` +
+        `/ColorSpace ${components === 1 ? "/DeviceGray" : "/DeviceRGB"}`;
+      return listPictures(makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }], { im: { dict, data } })).pages[0]
+        .images[0].drawRefusal;
+    };
+    assert.equal(refusalOf(whole), null);
+    assert.equal(refusalOf(whole.subarray(0, whole.length >> 1)), "damaged");
+  });
+});
+
+/** Width, height and number of components from the frame header. */
+const jpegSize = (jpeg) => {
+  for (let at = 2; at < jpeg.length; ) {
+    const marker = jpeg[at + 1];
+    if (marker >= 0xc0 && marker <= 0xc2) return [jpeg.readUInt16BE(at + 7), jpeg.readUInt16BE(at + 5), jpeg[at + 9]];
+    at += 2 + jpeg.readUInt16BE(at + 2);
+  }
+  throw new Error("no frame header");
+};
+
+describe("one extreme page never costs the others (DK-134 items 1 and 4)", () => {
+  test("a page 64 billion points tall does not crash the engine", () => {
+    const pdf = makePdf(
+      [
+        {
+          box: "0 0 100 64000000000",
+          content: "q 100 0 0 64000000000 0 0 cm /Im Do Q 0 g 10 10 50 50 re f",
+          resources: PICTURE_RESOURCES,
+        },
+        NEXT_PAGE,
+      ],
+      { im: grayPicture(10, 10) },
+    );
+    assert.equal(listPictures(pdf).pages[1].reason, null);
+  });
+
+  test("60,000 see-through groups over one word are read or refused in time", () => {
+    const group = {
+      dict:
+        "/Type /XObject /Subtype /Form /BBox [0 0 612 792] /Group << /S /Transparency /I true >> " +
+        "/Resources << /ExtGState << /Half << /ca 0.5 >> >> >>",
+      data: "/Half gs 1 0 0 rg 90 690 200 40 re f",
+    };
+    const content = `${text("WORD")}\n${"/Fm Do\n".repeat(60_000)}`;
+    const pdf = makePdf([{ content, resources: "/XObject << /Fm @fm >>" }, NEXT_PAGE], { fm: group });
+    const started = performance.now();
+    assert.equal(readText(pdf).pages[1].text, "NEXT PAGE");
+    // The build before DK-134 needed 0.2 s.
+    assert.ok(performance.now() - started < 3_000, `took ${Math.round(performance.now() - started)} ms`);
+  });
+
+  test("a long filter name is not copied for every place the picture stands", () => {
+    // 256 KB and 200 places here; 5 MB and 1,000 places end the engine for
+    // lack of memory.
+    const im = {
+      dict: `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /${"A".repeat(256 * 1024)}`,
+      data: "x",
+    };
+    const content = `${PICTURE}\n`.repeat(200);
+    const before = process.memoryUsage().rss;
+    try {
+      listPictures(makePdf([{ content, resources: PICTURE_RESOURCES }, NEXT_PAGE], { im }));
+    } catch (error) {
+      assert.match(String(error.message), /resource_limit/u);
+    }
+    const megabytes = Math.round((process.memoryUsage().rss - before) / 1024 / 1024);
+    assert.ok(megabytes < 100, `the answer took ${megabytes} MB`);
+  });
+});

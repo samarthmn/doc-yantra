@@ -148,8 +148,9 @@ describe("page text leaves hidden text out (item 16)", () => {
 
 // Owner's N2 conditions: text in plain white on the plain page is left out
 // and counted as hidden; white text with something painted behind it is
-// visible and returned; when the engine cannot tell, the text is returned;
-// and the redaction check still sees the white text.
+// visible and returned; when the engine cannot tell, the page has no text
+// (`visibility_unclear`, DK-134); and the redaction check still sees the white
+// text.
 describe("white text (owner's N2)", () => {
   const whiteText = (words, fill = "1 1 1 rg", x = 100, y = 700) => `${fill} ${text(words, x, y)}`;
 
@@ -174,11 +175,15 @@ describe("white text (owner's N2)", () => {
     }
   });
 
-  test("white text the engine cannot judge as hidden is returned (near-white, stroked)", () => {
+  test("near-white text and white outline text are left out too (DK-134 replaces the owner's N2 here)", () => {
     const nearWhite = firstPageText(makePdf([whiteText("NEARWHITE", "0.98 0.98 0.98 rg")]));
-    assert.match(nearWhite.text, /NEARWHITE/u);
+    assert.equal(nearWhite.text, "");
+    assert.equal(nearWhite.leftOut.invisible, "NEARWHITE".length);
     const stroked = firstPageText(makePdf([`1 1 1 RG 0 0 0 rg BT 1 Tr /F1 12 Tf 100 700 Td (STROKED) Tj ET`]));
-    assert.match(stroked.text, /STROKED/u);
+    assert.equal(stroked.text, "");
+    assert.equal(stroked.leftOut.invisible, "STROKED".length);
+    const lightGray = firstPageText(makePdf([whiteText("LIGHTGRAY", "0.9 0.9 0.9 rg")]));
+    assert.equal(lightGray.text, "LIGHTGRAY", "text a reader can still see was left out");
   });
 
   test("white text inside a group blended with Difference is visible (black on the page) and returned", () => {

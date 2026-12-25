@@ -22,5 +22,6 @@ import "./package-readiness.test.mjs";
 import "./release-isolation-and-publish.test.mjs";
 
 import "./page-text-images.test.mjs";
+import "./page-reading.test.mjs";
 
 import "./production-document-regressions.test.mjs";
