@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "9e21421ea8109b1e375dc20bfcfd67ef133b4df80e8a9fcf3f220294749de16a",
-  "fileCount": 52,
-  "artifactHash": "fb03ca0ad62884bac518f995ccd00b4c40ce02bd677d010af4bc839219b3bcad",
+  "sourceHash": "4528a65f5ea30c1452bdee2e595762cd13806c8012909f4cf9cf935f73f8e6b4",
+  "fileCount": 56,
+  "artifactHash": "bcecb64cdc9dcc5f79c353ec15c1cc8a89fabb337fc2f7cf709a68dd9cba1e7b",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -57,18 +57,18 @@
     },
     {
       "path": "pdf_core_wasm.d.ts",
-      "sha256": "fee6145d444d8a70e60929dba873d459cc464792697f36301517ab8682f6a124",
-      "byteLength": 7204
+      "sha256": "3616766949835d773aba1153b59fa35479ebb973b9e404d2947237f7df8c0213",
+      "byteLength": 7484
     },
     {
       "path": "pdf_core_wasm.js",
-      "sha256": "2dbe939bed2d0e9282afc0f3ead3c15954bf05214764f536f93039f8f24d69b8",
-      "byteLength": 31986
+      "sha256": "96b22cdf830aa41aa11bb993b624d3e6b26c068d4d45d1291daa9a32229e52e0",
+      "byteLength": 32266
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "7d4b031a3133b2697469044bcd1c96eef4e7a227b617ea9b593676617944f245",
-      "byteLength": 7128483
+      "sha256": "4fc95679bb43bf771d9ffcdcac8062288d5062d10ad4a98c8cec6919625f16e2",
+      "byteLength": 7379149
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
@@ -82,13 +82,13 @@
     },
     {
       "path": "web/pdf_core_wasm.d.ts",
-      "sha256": "bae84ab6399a004b6f24336755cd83e3645d89ff26ee99c3f095945f45fb1f23",
-      "byteLength": 11238
+      "sha256": "3581dd0efd62b43a6eae1c14b7b540f0ed958cb5ea7267fa20c4e54a6269b2a2",
+      "byteLength": 11518
     },
     {
       "path": "web/pdf_core_wasm.js",
-      "sha256": "fc59dae76a577a22db36e674f94e69051d3ee9e17637553054b27acb0cc01de7",
-      "byteLength": 34423
+      "sha256": "cb03544b50eeb3e5ceaaf57a78c6d8b080e8ccc3cca83bc5ea9ad23f41e384cf",
+      "byteLength": 34703
     },
     {
       "path": "web/pdf_core_wasm_bg.wasm.d.ts",
@@ -112,8 +112,8 @@
     },
     {
       "path": "worker.d.ts",
-      "sha256": "21abd03907910fdaa20e385c623b187ac62d1d1ca594be362db9e65aa4fac7c4",
-      "byteLength": 15666
+      "sha256": "4fecaa62e77b65442247938d06c3c71ceb9c348a32a0c3a8cfc7f5ac6f6dc03b",
+      "byteLength": 18715
     },
     {
       "path": "worker.js",

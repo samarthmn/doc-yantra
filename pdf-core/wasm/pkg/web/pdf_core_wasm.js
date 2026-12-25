@@ -344,9 +344,10 @@ export function page_image(pdf, options_json) {
  * `{"pageIndexes": [0], "maxPixels": 50000000, "maxImageBytes": 33554432}`
  * (zero-based pages, default all, at most 2,000 pages and 1,000 images per
  * call). Result: `{pageCount, pages: [{pageIndex, page, failure,
- * hasVisibleText, needsRecognition, imageAvailable, empty, images: [...],
- * leftOutImages}]}`; each image has `status` `ok` | `unreadable` |
- * `too_large` and, when not ok, a `reason`.
+ * hasVisibleText, needsRecognition, reason, hasCommentText, imageAvailable,
+ * empty, images: [...], leftOutImages}]}`; each image has `status` `ok` |
+ * `unreadable` | `too_large` and, when not ok, a `reason`, and a
+ * `drawRefusal` when a viewer cannot draw it completely.
  * @param {Uint8Array} pdf
  * @param {string} options_json
  * @returns {any}
@@ -367,12 +368,15 @@ export function page_images(pdf, options_json) {
 /**
  * Reads the visible text of each page. Options (each optional):
  * `{"pageIndexes": [0, 1], "regions": [{"pageIndex", "left", "top",
- * "width", "height"}]}` — zero-based pages (default all, at most 2,000 per
- * call) and up to 800 displayed-percent regions on those pages whose text is
- * also returned. Result: `{pageCount, pages: [{pageIndex, page, failure,
- * text, hasVisibleText, imageOnly, needsRecognition, empty, visibleImages,
- * leftOut: {invisible, clipped, covered, outsidePage, unmapped}}], regions:
- * [{index, pageIndex, failure, text, glyphCount, hiddenGlyphCount}]}`.
+ * "width", "height"}], "phrases": [{"pageIndex", "text"}]}` — zero-based
+ * pages (default all, at most 2,000 per call), up to 800 displayed-percent
+ * regions on those pages whose text is also returned, and up to 200 phrases
+ * to find on those pages. Result: `{pageCount, pages: [{pageIndex, page,
+ * failure, text, hasVisibleText, imageOnly, needsRecognition, reason,
+ * hasCommentText, empty, visibleImages, leftOut: {invisible, clipped,
+ * covered, outsidePage, unmapped}}], regions: [{index, pageIndex, failure,
+ * text, glyphCount, hiddenGlyphCount}], phrases: [{index, pageIndex, reason,
+ * places: [{lines: [{area, redactArea}]}]}]}`.
  * @param {Uint8Array} pdf
  * @param {string} options_json
  * @returns {any}
