@@ -12,27 +12,51 @@
 //! returned as PNG. CMYK becomes RGB by the plain formula, without colour
 //! management, and masks and soft masks are not applied.
 //!
+//! An image is handed over only when a reader sees all of it. One that is
+//! partly cut away or painted over is `unreadable` with the reason
+//! `partly_hidden`, and one where that cannot be told with the reason
+//! `visibility_unclear`. The parts cannot be cut out, because JPEG data is
+//! passed through. The image's own mask does not count here: `has_mask` says
+//! that there is one.
+//!
 //! JBIG2, JPEG 2000 (`JPXDecode`), CCITT fax, LZW and Crypt-filtered images,
 //! Lab, Separation, DeviceN and Pattern colour spaces, JPEG data with a
-//! non-default `/Decode`, and data that does not decode report `unreadable`.
-//! An image over the pixel or byte limit reports `too_large`. Neither carries
-//! bytes.
+//! non-default `/Decode`, JPEG data without picture data or without its end
+//! marker, and data that does not decode report `unreadable`. An image over
+//! the pixel or byte limit reports `too_large`. Neither carries bytes. The
+//! list and the single image always give the same status.
+//!
+//! Apart from that, each image says whether a viewer can draw it completely
+//! (`draw_refusal`; see `image_check.rs`). That covers more formats than can
+//! be handed over here, such as fax and JBIG2 scans.
+//!
+//! Each image object is read once per call, however often it is drawn. A call
+//! that would work on more than 400 million pixels, masks included, fails with
+//! a resource limit; ask for fewer pages then.
 //!
 //! Each page also says whether it needs recognition: it has no visible text but
 //! draws something (images, vector drawings such as outlined text, annotation
 //! appearances), its visible images cover at least a quarter of the page (a
-//! scanned body with a native text header), or it could not be read. `image_available` is false when no image
-//! on such a page can be returned, so the page never looks blank or finished.
+//! scanned body with a native text header), or it could not be read.
+//! `image_available` is false when no image on such a page can be returned, so
+//! the page never looks blank or finished.
+//!
+//! For page text, `image_opacity` reads how much an image's own mask lets it
+//! cover.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 
-use lopdf::{Dictionary, Document, Object, Stream};
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
+use crate::image_check::{
+    MAX_DRAWN_PIXELS, MAX_PIXELS_PER_CALL, PictureChecks, PixelBudget, jpeg_facts,
+};
 use crate::page_reason::PageReadReason;
 use crate::page_text::{
-    ImageKind, LoadedPdf, MAX_PAGES_PER_CALL, PageFailure, PageGeometry, ScannedImage,
-    image_has_transparency,
+    ImageData, ImageKind, ImageVisibility, LoadedPdf, MAX_PAGES_PER_CALL, PageFailure,
+    PageGeometry, ScannedImage, image_has_transparency,
 };
 use crate::redact_pure::Matrix;
 use crate::redact_types::{BoxPts, PageRotation};
@@ -100,7 +124,8 @@ pub struct PageImagesOptions {
 pub enum ImageStatus {
     /// The image can be returned.
     Ok,
-    /// The image's format, colour space or data cannot be decoded.
+    /// The image's format, colour space or data cannot be decoded, or a reader
+    /// does not see all of the image for certain.
     Unreadable,
     /// The image is over the pixel or byte limit.
     TooLarge,
@@ -298,6 +323,7 @@ pub fn page_images(pdf: &[u8], options: &PageImagesOptions) -> Result<DocumentIm
     debug_assert!(pages.len() <= MAX_PAGES_PER_CALL);
     let mut out = Vec::with_capacity(pages.len());
     let mut listed = 0usize;
+    let mut reader = ImageReader::new(&loaded.document, limits);
     for page_index in pages {
         let scan = match loaded.scan_page(page_index) {
             Ok(scan) => scan,
@@ -325,22 +351,15 @@ pub fn page_images(pdf: &[u8], options: &PageImagesOptions) -> Result<DocumentIm
             )));
         }
         let summary = scan.summary();
-        let images: Vec<PageImageInfo> = scan
+        let images = scan
             .images
             .iter()
             .enumerate()
             .map(|(index, image)| {
-                describe(
-                    &loaded.document,
-                    &scan.geometry,
-                    index,
-                    image,
-                    limits,
-                    false,
-                )
-                .0
+                let (facts, _) = reader.read(image, false)?;
+                Ok(describe(&scan.geometry, index, image, facts))
             })
-            .collect();
+            .collect::<Result<Vec<PageImageInfo>>>()?;
         let image_available = images.iter().any(|image| image.status == ImageStatus::Ok);
         out.push(PageImages {
             page_index,
@@ -379,14 +398,9 @@ pub fn page_image(
             scan.images.len()
         ))
     })?;
-    let (info, bytes) = describe(
-        &loaded.document,
-        &scan.geometry,
-        image_index as usize,
-        image,
-        limits,
-        true,
-    );
+    let produce = image.visibility == ImageVisibility::Shown;
+    let (facts, bytes) = ImageReader::new(&loaded.document, limits).read(image, produce)?;
+    let info = describe(&scan.geometry, image_index as usize, image, facts);
     Ok(ExtractedImage {
         page_index,
         geometry: scan.geometry,
@@ -413,7 +427,8 @@ pub struct MappedRegion {
     pub percent: PercentRegion,
     pub points: PointRect,
     /// The region's pixels in the image, clamped to it; `None` without an
-    /// image or when the region misses the image.
+    /// image, when the region misses the image, and when the region has no
+    /// width or no height.
     pub pixels: Option<PixelRect>,
 }
 
@@ -426,6 +441,13 @@ pub fn map_region(
     input: RegionInput,
 ) -> Result<MappedRegion> {
     validate_geometry(geometry)?;
+    // Decided on the region as it was given: rounding, or a turned image, can
+    // give a line a width.
+    let empty = match input {
+        RegionInput::Percent(region) => region.width <= 0.0 || region.height <= 0.0,
+        RegionInput::Points(rect) => rect.width <= 0.0 || rect.height <= 0.0,
+        RegionInput::Pixels(rect) => rect.width == 0 || rect.height == 0,
+    };
     let points = match input {
         RegionInput::Percent(region) => percent_to_points(geometry, region)?,
         RegionInput::Points(rect) => {
@@ -443,7 +465,8 @@ pub fn map_region(
     let pixels = image
         .map(|image| points_to_pixels(image, points))
         .transpose()?
-        .flatten();
+        .flatten()
+        .filter(|_| !empty);
     Ok(MappedRegion {
         percent,
         points,
@@ -625,7 +648,8 @@ fn end_edge(value: f64) -> f64 {
 /// PDF points to the image pixels they cover, clamped to the image. Each
 /// rectangle edge is mapped on its own (start edges down, end edges up, both
 /// snapped to a whole pixel within floating-point error), so a pixel region
-/// maps back to the same pixels on every page rotation.
+/// maps back to the same pixels on every page rotation. A rectangle without a
+/// width or a height covers no pixels.
 pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Option<PixelRect>> {
     let (_, inverse) = placement_matrix(image)?;
     let width = f64::from(image.pixel_width);
@@ -650,6 +674,9 @@ pub fn points_to_pixels(image: &ImagePlacement, rect: PointRect) -> Result<Optio
         return Err(PdfCoreError::InvalidInput(
             "region is outside supported precision".to_string(),
         ));
+    }
+    if rect.width <= 0.0 || rect.height <= 0.0 {
+        return Ok(None);
     }
     let x0 = start_edge(left.clamp(0.0, width));
     let x1 = end_edge(right.clamp(0.0, width));
@@ -698,10 +725,13 @@ fn box_rect(bounds: BoxPts) -> PointRect {
 
 /// Why an image cannot be returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
+pub(crate) enum Refusal {
     Unreadable(&'static str),
     TooLarge(&'static str),
 }
+
+/// The call fails as a whole then, so nobody sees this answer.
+const OUT_OF_BUDGET: Refusal = Refusal::TooLarge("pixel_limit");
 
 #[derive(Debug, Clone)]
 enum Space {
@@ -745,7 +775,7 @@ impl Space {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Filter {
+pub(crate) enum Filter {
     Flate,
     AsciiHex,
     Ascii85,
@@ -790,7 +820,7 @@ enum Payload {
     },
 }
 
-fn get<'a>(
+pub(crate) fn get<'a>(
     document: &'a Document,
     dict: &'a Dictionary,
     long: &[u8],
@@ -803,22 +833,184 @@ fn get<'a>(
         .map(|(_, object)| object)
 }
 
+pub(crate) fn is_image_mask(document: &Document, dict: &Dictionary) -> bool {
+    matches!(
+        get(document, dict, b"ImageMask", b"IM"),
+        Some(Object::Boolean(true))
+    )
+}
+
+/// What an image's own data and dictionary say, wherever a page draws it.
+#[derive(Clone)]
+struct ImageFacts {
+    width: u32,
+    height: u32,
+    bits: Option<u8>,
+    color_space: &'static str,
+    filters: Vec<String>,
+    has_mask: bool,
+    /// The format it can be returned in, and the byte length when known.
+    outcome: std::result::Result<(ImageFormat, Option<u64>), Refusal>,
+    draw_refusal: Option<PageReadReason>,
+}
+
+/// Reads the images of one call: each image object once, and together within
+/// the pixels one call may work on.
+struct ImageReader<'a> {
+    document: &'a Document,
+    limits: ImageLimits,
+    checks: PictureChecks<'a>,
+    known: BTreeMap<ObjectId, ImageFacts>,
+}
+
+impl<'a> ImageReader<'a> {
+    fn new(document: &'a Document, limits: ImageLimits) -> Self {
+        Self {
+            document,
+            limits,
+            checks: PictureChecks::new(document),
+            known: BTreeMap::new(),
+        }
+    }
+
+    /// Reads one image, with its bytes when `produce` is set and it can be
+    /// returned.
+    fn read(
+        &mut self,
+        image: &ScannedImage,
+        produce: bool,
+    ) -> Result<(ImageFacts, Option<Vec<u8>>)> {
+        let id = match &image.data {
+            ImageData::Indirect(id) => Some(*id),
+            ImageData::Owned(_) => None,
+        };
+        if !produce && let Some(facts) = id.and_then(|id| self.known.get(&id)) {
+            return Ok((facts.clone(), None));
+        }
+        let (facts, bytes) = match image.stream(self.document) {
+            Ok(stream) => {
+                self.take_pixels(&stream.dict)?;
+                self.examine(stream, produce)
+            }
+            Err(_) => (
+                ImageFacts {
+                    width: 0,
+                    height: 0,
+                    bits: None,
+                    color_space: "other",
+                    filters: Vec::new(),
+                    has_mask: false,
+                    outcome: Err(Refusal::Unreadable("missing_data")),
+                    draw_refusal: Some(PageReadReason::Damaged),
+                },
+                None,
+            ),
+        };
+        self.within_budget()?;
+        if let Some(id) = id {
+            self.known.insert(id, facts.clone());
+        }
+        Ok((facts, bytes))
+    }
+
+    /// Takes an image's pixels from the budget before any work on them. One
+    /// too large to be returned or drawn is refused by its size alone.
+    fn take_pixels(&mut self, dict: &Dictionary) -> Result<()> {
+        let side = |long: &[u8], short: &[u8]| {
+            u64::from(positive_u32(get(self.document, dict, long, short)).unwrap_or(0))
+        };
+        let pixels = side(b"Width", b"W").saturating_mul(side(b"Height", b"H"));
+        if pixels <= self.limits.max_pixels.max(MAX_DRAWN_PIXELS) {
+            self.checks.budget.take(pixels);
+        }
+        self.within_budget()
+    }
+
+    fn within_budget(&self) -> Result<()> {
+        if self.checks.budget.exceeded() {
+            return Err(PdfCoreError::ResourceLimit(format!(
+                "the images of the requested pages have more than {MAX_PIXELS_PER_CALL} pixels; \
+                 request fewer pages"
+            )));
+        }
+        Ok(())
+    }
+
+    fn examine(&mut self, stream: &Stream, produce: bool) -> (ImageFacts, Option<Vec<u8>>) {
+        let decoded = decode_image(self.document, stream, self.limits, &mut self.checks.budget);
+        let samples_complete = matches!(decoded.outcome, Ok(Payload::Raw { .. }));
+        let (width, height) = (decoded.width, decoded.height);
+        let max_bytes = self.limits.max_image_bytes;
+        let mut bytes = None;
+        let outcome = match decoded.outcome {
+            Err(refusal) => Err(refusal),
+            Ok(Payload::Jpeg(jpeg)) => {
+                let length = jpeg.len() as u64;
+                bytes = produce.then_some(jpeg);
+                Ok((ImageFormat::Jpeg, Some(length)))
+            }
+            // Encoding only for the list is slow, and needed only when the PNG
+            // could turn out too large.
+            Ok(Payload::Raw { space, .. })
+                if !produce && most_png_bytes(width, height, &space) <= max_bytes as u64 =>
+            {
+                Ok((ImageFormat::Png, None))
+            }
+            Ok(Payload::Raw {
+                space,
+                bits,
+                decode,
+                data,
+            }) => {
+                let pixels = to_pixels(
+                    &space,
+                    bits,
+                    decode.as_deref(),
+                    width as usize,
+                    height as usize,
+                    &data,
+                );
+                drop(data);
+                encode_png(&pixels, width, height, &space).and_then(|png| {
+                    if png.len() > max_bytes {
+                        return Err(Refusal::TooLarge("byte_limit"));
+                    }
+                    let length = produce.then_some(png.len() as u64);
+                    bytes = produce.then_some(png);
+                    Ok((ImageFormat::Png, length))
+                })
+            }
+        };
+        let facts = ImageFacts {
+            width,
+            height,
+            bits: decoded.bits,
+            color_space: decoded.color_space,
+            filters: decoded.filters,
+            has_mask: decoded.has_mask,
+            outcome,
+            draw_refusal: self.checks.draw_refusal(stream, samples_complete),
+        };
+        (facts, bytes)
+    }
+}
+
+/// The most bytes [`encode_png`] can give: at worst the encoder stores the
+/// rows as they are, each after one filter byte, in blocks of a few bytes'
+/// overhead. The rest is room for the headers.
+fn most_png_bytes(width: u32, height: u32, space: &Space) -> u64 {
+    let row = u64::from(width) * space.output_channels() as u64 + 1;
+    let rows = row * u64::from(height);
+    rows + rows / 1000 + 1024
+}
+
+/// One image as a page draws it.
 fn describe(
-    document: &Document,
     geometry: &PageGeometry,
     index: usize,
     image: &ScannedImage,
-    limits: ImageLimits,
-    produce: bool,
-) -> (PageImageInfo, Option<Vec<u8>>) {
-    let matrix = [
-        image.matrix.a,
-        image.matrix.b,
-        image.matrix.c,
-        image.matrix.d,
-        image.matrix.e,
-        image.matrix.f,
-    ];
+    facts: ImageFacts,
+) -> PageImageInfo {
     let points = box_rect(image.placed);
     let percent = points_to_percent(geometry, points).unwrap_or(PercentRegion {
         left: 0.0,
@@ -826,94 +1018,43 @@ fn describe(
         width: 0.0,
         height: 0.0,
     });
-    let origin = match image.kind {
-        ImageKind::XObject => ImageOrigin::XObject,
-        ImageKind::Inline => ImageOrigin::Inline,
+    let outcome = match image.visibility {
+        ImageVisibility::Shown => facts.outcome,
+        ImageVisibility::PartlyHidden => Err(Refusal::Unreadable("partly_hidden")),
+        ImageVisibility::Unclear => Err(Refusal::Unreadable("visibility_unclear")),
     };
-    let decoded = match image.stream(document) {
-        Ok(stream) => decode_image(document, stream, limits),
-        Err(_) => Decoded {
-            width: 0,
-            height: 0,
-            bits: None,
-            color_space: "other",
-            filters: Vec::new(),
-            has_mask: false,
-            outcome: Err(Refusal::Unreadable("missing_data")),
-        },
+    let (status, reason, format, byte_length) = match outcome {
+        Ok((format, length)) => (ImageStatus::Ok, None, Some(format), length),
+        Err(Refusal::Unreadable(reason)) => (ImageStatus::Unreadable, Some(reason), None, None),
+        Err(Refusal::TooLarge(reason)) => (ImageStatus::TooLarge, Some(reason), None, None),
     };
-    let mut info = PageImageInfo {
+    PageImageInfo {
         image_index: index as u32,
-        origin,
-        pixel_width: decoded.width,
-        pixel_height: decoded.height,
-        bits_per_component: decoded.bits,
-        color_space: decoded.color_space,
-        filters: decoded.filters,
-        has_mask: decoded.has_mask,
-        matrix,
+        origin: match image.kind {
+            ImageKind::XObject => ImageOrigin::XObject,
+            ImageKind::Inline => ImageOrigin::Inline,
+        },
+        pixel_width: facts.width,
+        pixel_height: facts.height,
+        bits_per_component: facts.bits,
+        color_space: facts.color_space,
+        filters: facts.filters,
+        has_mask: facts.has_mask,
+        matrix: [
+            image.matrix.a,
+            image.matrix.b,
+            image.matrix.c,
+            image.matrix.d,
+            image.matrix.e,
+            image.matrix.f,
+        ],
         points,
         percent,
-        status: ImageStatus::Ok,
-        reason: None,
-        format: None,
-        byte_length: None,
-        draw_refusal: None,
-    };
-    let refuse = |info: &mut PageImageInfo, refusal: Refusal| {
-        let (status, reason) = match refusal {
-            Refusal::Unreadable(reason) => (ImageStatus::Unreadable, reason),
-            Refusal::TooLarge(reason) => (ImageStatus::TooLarge, reason),
-        };
-        info.status = status;
-        info.reason = Some(reason);
-        info.format = None;
-        info.byte_length = None;
-    };
-    match decoded.outcome {
-        Err(refusal) => {
-            refuse(&mut info, refusal);
-            (info, None)
-        }
-        Ok(Payload::Jpeg(bytes)) => {
-            info.format = Some(ImageFormat::Jpeg);
-            info.byte_length = Some(bytes.len() as u64);
-            (info, produce.then_some(bytes))
-        }
-        Ok(Payload::Raw {
-            space,
-            bits,
-            decode,
-            data,
-        }) => {
-            info.format = Some(ImageFormat::Png);
-            if !produce {
-                return (info, None);
-            }
-            let pixels = to_pixels(
-                &space,
-                bits,
-                decode.as_deref(),
-                info.pixel_width as usize,
-                info.pixel_height as usize,
-                &data,
-            );
-            drop(data);
-            match encode_png(&pixels, info.pixel_width, info.pixel_height, &space) {
-                Ok(png) if png.len() <= limits.max_image_bytes => {
-                    info.byte_length = Some(png.len() as u64);
-                    (info, Some(png))
-                }
-                Ok(_) => {
-                    refuse(&mut info, Refusal::TooLarge("byte_limit"));
-                    (info, None)
-                }
-                Err(refusal) => {
-                    refuse(&mut info, refusal);
-                    (info, None)
-                }
-            }
-        }
+        status,
+        reason,
+        format,
+        byte_length,
+        draw_refusal: facts.draw_refusal,
     }
 }
 
@@ -934,44 +1075,187 @@ pub(crate) enum ImageOpacity {
 
 /// Reads a picture's own mask: a stencil (`/ImageMask`), a soft mask, a
 /// stencil mask or a colour-key mask.
-pub(crate) fn image_opacity(
-    document: &Document,
-    stream: &Stream,
-    _max_pixels: u64,
-) -> ImageOpacity {
-    if image_has_transparency(document, &stream.dict) {
-        ImageOpacity::Unknown
-    } else {
-        ImageOpacity::Opaque
+///
+/// Only masks in the formats that [`page_image`] returns as PNG can be read. A
+/// mask in JPEG, JPEG 2000, JBIG2, fax or LZW data, a broken one, and one of
+/// more than `max_pixels` pixels are [`ImageOpacity::Unknown`].
+pub(crate) fn image_opacity(document: &Document, stream: &Stream, max_pixels: u64) -> ImageOpacity {
+    let dict = &stream.dict;
+    let entry =
+        |key: &[u8]| get(document, dict, key, key).filter(|object| !matches!(object, Object::Null));
+    if is_image_mask(document, dict) {
+        return mask_alpha(document, stream, max_pixels, true);
+    }
+    // Transparency inside the picture's own data exists only in JPEG 2000.
+    let in_data = entry(b"SMaskInData")
+        .and_then(|object| object.as_i64().ok())
+        .is_some_and(|value| value != 0);
+    if in_data
+        && filter_list(document, dict).map_or(true, |filters| {
+            filters
+                .iter()
+                .any(|(_, filter, _)| *filter == Filter::Unsupported("jpx"))
+        })
+    {
+        return ImageOpacity::Unknown;
+    }
+    // A soft mask replaces /Mask. Its /Matte changes colours, not opacity.
+    match entry(b"SMask") {
+        None => {}
+        Some(Object::Name(name)) if name == b"None" => {}
+        Some(Object::Stream(mask)) => return mask_alpha(document, mask, max_pixels, false),
+        Some(_) => return ImageOpacity::Unknown,
+    }
+    match entry(b"Mask") {
+        None => ImageOpacity::Opaque,
+        // The picture paints where this stencil would paint.
+        Some(Object::Stream(mask)) if is_image_mask(document, &mask.dict) => {
+            mask_alpha(document, mask, max_pixels, true)
+        }
+        Some(Object::Array(ranges)) => color_key_alpha(document, stream, ranges, max_pixels),
+        Some(_) => ImageOpacity::Unknown,
     }
 }
 
-fn positive_u32(object: Option<&Object>) -> Option<u32> {
+/// Decodes a picture for its opacity, when it has raw samples and at most
+/// `max_pixels` pixels.
+fn decode_for_opacity(document: &Document, stream: &Stream, max_pixels: u64) -> Decoded {
+    let limits = ImageLimits {
+        max_pixels,
+        max_image_bytes: usize::try_from(max_pixels.saturating_mul(3))
+            .unwrap_or(usize::MAX)
+            .min(2 * MAX_IMAGE_BYTES_CEILING),
+    };
+    decode_image(document, stream, limits, &mut PixelBudget::new())
+}
+
+fn opacity_of(width: u32, height: u32, alpha: Vec<u8>) -> ImageOpacity {
+    if alpha.iter().all(|value| *value == 255) {
+        ImageOpacity::Opaque
+    } else {
+        ImageOpacity::Samples {
+            width,
+            height,
+            alpha,
+        }
+    }
+}
+
+/// The opacity a mask stream gives: a stencil, or the gray of a soft mask.
+fn mask_alpha(document: &Document, mask: &Stream, max_pixels: u64, stencil: bool) -> ImageOpacity {
+    let decoded = decode_for_opacity(document, mask, max_pixels);
+    let Ok(Payload::Raw {
+        space,
+        bits,
+        decode,
+        data,
+    }) = decoded.outcome
+    else {
+        return ImageOpacity::Unknown;
+    };
+    if !matches!(
+        (&space, stencil),
+        (Space::Mask, true) | (Space::Gray, false)
+    ) {
+        return ImageOpacity::Unknown;
+    }
+    let mut alpha = to_pixels(
+        &space,
+        bits,
+        decode.as_deref(),
+        decoded.width as usize,
+        decoded.height as usize,
+        &data,
+    );
+    if stencil {
+        // Drawn as a picture, a stencil is black (0) where it paints.
+        for value in &mut alpha {
+            *value = 255 - *value;
+        }
+    }
+    opacity_of(decoded.width, decoded.height, alpha)
+}
+
+/// The opacity a colour-key mask gives: pixels whose stored samples all lie in
+/// `ranges` (a lowest and a highest value for each component) paint nothing.
+fn color_key_alpha(
+    document: &Document,
+    stream: &Stream,
+    ranges: &[Object],
+    max_pixels: u64,
+) -> ImageOpacity {
+    let decoded = decode_for_opacity(document, stream, max_pixels);
+    let Ok(Payload::Raw {
+        space, bits, data, ..
+    }) = decoded.outcome
+    else {
+        return ImageOpacity::Unknown;
+    };
+    let components = space.components();
+    let ranges: Option<Vec<i64>> = ranges
+        .iter()
+        .map(|item| document.dereference(item).ok()?.1.as_i64().ok())
+        .collect();
+    let Some(ranges) = ranges.filter(|ranges| ranges.len() == 2 * components) else {
+        return ImageOpacity::Unknown;
+    };
+    let width = decoded.width as usize;
+    let bits = usize::from(bits);
+    let row_bytes = (width * components * bits).div_ceil(8);
+    let mut alpha = Vec::with_capacity(width * decoded.height as usize);
+    for row in data.chunks_exact(row_bytes) {
+        for column in 0..width {
+            let hidden = ranges
+                .chunks_exact(2)
+                .enumerate()
+                .all(|(component, range)| {
+                    let value = i64::from(sample_at(row, bits, column * components + component));
+                    (range[0]..=range[1]).contains(&value)
+                });
+            alpha.push(if hidden { 0 } else { 255 });
+        }
+    }
+    opacity_of(decoded.width, decoded.height, alpha)
+}
+
+/// One stored sample of a row; the row must hold it.
+fn sample_at(row: &[u8], bits: usize, index: usize) -> u32 {
+    match bits {
+        8 => u32::from(row[index]),
+        16 => u32::from(u16::from_be_bytes([row[index * 2], row[index * 2 + 1]])),
+        _ => {
+            let bit = index * bits;
+            let byte = row[bit / 8];
+            let shift = 8 - bits - (bit % 8);
+            u32::from((byte >> shift) & ((1u8 << bits) - 1))
+        }
+    }
+}
+
+pub(crate) fn positive_u32(object: Option<&Object>) -> Option<u32> {
     object
         .and_then(|object| object.as_i64().ok())
         .filter(|value| *value > 0)
         .and_then(|value| u32::try_from(value).ok())
 }
 
-fn decode_image(document: &Document, stream: &Stream, limits: ImageLimits) -> Decoded {
+fn decode_image(
+    document: &Document,
+    stream: &Stream,
+    limits: ImageLimits,
+    budget: &mut PixelBudget,
+) -> Decoded {
     let dict = &stream.dict;
+    let image_mask = is_image_mask(document, dict);
     let mut decoded = Decoded {
         width: positive_u32(get(document, dict, b"Width", b"W")).unwrap_or(0),
         height: positive_u32(get(document, dict, b"Height", b"H")).unwrap_or(0),
         bits: None,
         color_space: "other",
         filters: Vec::new(),
-        has_mask: image_has_transparency(document, dict)
-            && !matches!(
-                get(document, dict, b"ImageMask", b"IM"),
-                Some(Object::Boolean(true))
-            ),
+        has_mask: image_has_transparency(document, dict) && !image_mask,
         outcome: Err(Refusal::Unreadable("dimensions")),
     };
-    let image_mask = matches!(
-        get(document, dict, b"ImageMask", b"IM"),
-        Some(Object::Boolean(true))
-    );
     let filters = match filter_list(document, dict) {
         Ok(filters) => filters,
         Err(refusal) => {
@@ -1032,19 +1316,21 @@ fn decode_image(document: &Document, stream: &Stream, limits: ImageLimits) -> De
                 return Err(Refusal::Unreadable("decode_array"));
             }
             let cap = limits.max_image_bytes;
-            let jpeg = run_filters(&stream.content, &filters[..position], cap, false)?;
+            let jpeg = run_filters(&stream.content, &filters[..position], cap, false, budget)?;
             if jpeg.len() > limits.max_image_bytes {
                 return Err(Refusal::TooLarge("byte_limit"));
             }
-            let (width, height) =
-                jpeg_dimensions(&jpeg).ok_or(Refusal::Unreadable("corrupt_data"))?;
-            decoded.width = width;
-            if height > 0 {
-                decoded.height = height;
+            let facts = jpeg_facts(&jpeg).ok_or(Refusal::Unreadable("corrupt_data"))?;
+            decoded.width = facts.width;
+            if facts.height > 0 {
+                decoded.height = facts.height;
             }
             let pixels = u64::from(decoded.width) * u64::from(decoded.height);
             if pixels > limits.max_pixels {
                 return Err(Refusal::TooLarge("pixel_limit"));
+            }
+            if !facts.has_picture() {
+                return Err(Refusal::Unreadable("corrupt_data"));
             }
             return Ok(Payload::Jpeg(jpeg));
         }
@@ -1083,8 +1369,12 @@ fn decode_image(document: &Document, stream: &Stream, limits: ImageLimits) -> De
                 .saturating_add(height)
                 .saturating_add(1024)
                 .max(limits.max_image_bytes);
-            run_filters(&stream.content, &filters, cap, true)?
+            run_filters(&stream.content, &filters, cap, true, budget)?
         };
+        // Data that unpacks to far more than the picture needs costs time too.
+        if !budget.take(data.len().saturating_sub(expected) as u64) {
+            return Err(OUT_OF_BUDGET);
+        }
         let data = match filters
             .last()
             .and_then(|(_, filter, parms)| (*filter == Filter::Flate).then_some(*parms).flatten())
@@ -1107,9 +1397,9 @@ fn decode_image(document: &Document, stream: &Stream, limits: ImageLimits) -> De
     decoded
 }
 
-type FilterEntry<'a> = (Vec<u8>, Filter, Option<&'a Dictionary>);
+pub(crate) type FilterEntry<'a> = (Vec<u8>, Filter, Option<&'a Dictionary>);
 
-fn filter_list<'a>(
+pub(crate) fn filter_list<'a>(
     document: &'a Document,
     dict: &'a Dictionary,
 ) -> std::result::Result<Vec<FilterEntry<'a>>, Refusal> {
@@ -1165,12 +1455,14 @@ fn filter_list<'a>(
 
 /// Runs the filters in order. Each output is limited to `cap` bytes; the
 /// last stage of raw samples may stop there (extra data is ignored), any
-/// other overflow is `too_large`.
+/// other overflow is `too_large`. The output of every other stage is taken
+/// from the budget.
 fn run_filters(
     input: &[u8],
     filters: &[FilterEntry<'_>],
     cap: usize,
     last_may_truncate: bool,
+    budget: &mut PixelBudget,
 ) -> std::result::Result<Vec<u8>, Refusal> {
     let mut data: Vec<u8> = input.to_vec();
     for (position, (_, filter, parms)) in filters.iter().enumerate() {
@@ -1188,6 +1480,9 @@ fn run_filters(
             Filter::RunLength => run_length(&data, cap)?,
             Filter::Dct | Filter::Unsupported(_) => return Err(Refusal::Unreadable("filter")),
         };
+        if !(last && last_may_truncate) && !budget.take(output.len() as u64) {
+            return Err(OUT_OF_BUDGET);
+        }
         if output.len() > cap {
             if !(last && last_may_truncate) {
                 return Err(Refusal::TooLarge("byte_limit"));
@@ -1227,7 +1522,7 @@ fn is_pdf_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0')
 }
 
-fn ascii_hex(input: &[u8], cap: usize) -> std::result::Result<Vec<u8>, Refusal> {
+pub(crate) fn ascii_hex(input: &[u8], cap: usize) -> std::result::Result<Vec<u8>, Refusal> {
     let mut output = Vec::with_capacity((input.len() / 2).min(cap + 1));
     let mut high: Option<u8> = None;
     for byte in input {
@@ -1254,7 +1549,7 @@ fn ascii_hex(input: &[u8], cap: usize) -> std::result::Result<Vec<u8>, Refusal> 
     Ok(output)
 }
 
-fn ascii_85(input: &[u8], cap: usize) -> std::result::Result<Vec<u8>, Refusal> {
+pub(crate) fn ascii_85(input: &[u8], cap: usize) -> std::result::Result<Vec<u8>, Refusal> {
     let mut output = Vec::with_capacity((input.len() * 4 / 5).min(cap + 1));
     let mut group = [0u8; 5];
     let mut count = 0usize;
@@ -1351,7 +1646,7 @@ fn predictor_of(parms: &Dictionary) -> Option<i64> {
     parm_integer(parms, b"Predictor")
 }
 
-fn apply_predictor(
+pub(crate) fn apply_predictor(
     _document: &Document,
     data: Vec<u8>,
     parms: &Dictionary,
@@ -1520,7 +1815,13 @@ fn resolve_space(
                             }) {
                                 return Err(Refusal::Unreadable("color_space"));
                             }
-                            run_filters(&stream.content, &filters, MAX_LOOKUP_BYTES, true)?
+                            run_filters(
+                                &stream.content,
+                                &filters,
+                                MAX_LOOKUP_BYTES,
+                                true,
+                                &mut PixelBudget::new(),
+                            )?
                         }
                         _ => return Err(Refusal::Unreadable("color_space")),
                     };
@@ -1594,18 +1895,7 @@ fn to_pixels(
         output.extend_from_slice(&data[..row_bytes * height]);
         return output;
     }
-    let sample = |row: &[u8], index: usize| -> u32 {
-        match bits {
-            8 => u32::from(row[index]),
-            16 => u32::from(u16::from_be_bytes([row[index * 2], row[index * 2 + 1]])),
-            _ => {
-                let bit = index * bits;
-                let byte = row[bit / 8];
-                let shift = 8 - bits - (bit % 8);
-                u32::from((byte >> shift) & ((1u8 << bits) - 1))
-            }
-        }
-    };
+    let sample = |row: &[u8], index: usize| sample_at(row, bits, index);
     let level = |value: u32, component: usize| -> f64 {
         let normalized = f64::from(value) / max_value;
         match decode {
@@ -1702,46 +1992,4 @@ fn encode_png(
         .write_image(pixels, width, height, color)
         .map_err(|_| Refusal::Unreadable("encode_failed"))?;
     Ok(output)
-}
-
-/// Width and height from a JPEG's frame header; the height may be 0 when it
-/// is given later by a DNL marker.
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.get(..2) != Some(&[0xFF, 0xD8]) {
-        return None;
-    }
-    let mut offset = 2usize;
-    loop {
-        while bytes.get(offset) == Some(&0xFF) {
-            offset += 1;
-        }
-        let marker = *bytes.get(offset)?;
-        if offset == 0 || bytes[offset - 1] != 0xFF {
-            return None;
-        }
-        offset += 1;
-        match marker {
-            0x01 | 0xD0..=0xD7 => continue,
-            0xD9 | 0xDA => return None,
-            _ => {}
-        }
-        let length = usize::from(u16::from_be_bytes([
-            *bytes.get(offset)?,
-            *bytes.get(offset + 1)?,
-        ]));
-        if length < 2 {
-            return None;
-        }
-        let is_frame = matches!(marker, 0xC0..=0xCF) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
-        if is_frame {
-            let segment = bytes.get(offset + 2..offset + length)?;
-            if segment.len() < 6 {
-                return None;
-            }
-            let height = u32::from(u16::from_be_bytes([segment[1], segment[2]]));
-            let width = u32::from(u16::from_be_bytes([segment[3], segment[4]]));
-            return (width > 0).then_some((width, height));
-        }
-        offset += length;
-    }
 }
