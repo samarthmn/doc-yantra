@@ -2572,7 +2572,7 @@ impl Scanner<'_> {
             let glyph_string = glyph_text.get(&key).map(String::as_str).filter(|text| {
                 !text.is_empty() && !text.chars().any(|c| c == '\0' || c == '\u{FFFD}')
             });
-            let seq = self.next_seq();
+            let mut seq = self.next_seq();
             let shown = !invisible_style && !too_small;
             if shown && glyph_string.is_some_and(is_block_letter) {
                 // It may cover what is under it, as a rectangle does.
@@ -2591,6 +2591,9 @@ impl Scanner<'_> {
                         mask: None,
                     },
                 )?;
+                // The letter and what it paints are one: it does not cover
+                // itself.
+                seq = self.seq;
             }
             if (4..=7).contains(&mode) {
                 let first = self.glyphs.len();
