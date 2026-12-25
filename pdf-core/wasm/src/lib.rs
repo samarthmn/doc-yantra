@@ -10,10 +10,12 @@ use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
+use pdf_core::page_find::{PhraseLine, PhraseQuery, PhraseResult};
 use pdf_core::page_images::{
     ImageLimits, ImagePlacement, MappedRegion, PageImageInfo, PageImages, PercentRegion, PixelRect,
     PointRect, RegionInput,
 };
+use pdf_core::page_reason::PageReadReason;
 use pdf_core::page_text::{PageFailure, PageGeometry};
 use pdf_core::redact_types::PageRotation;
 use pdf_core::watermark::{Pattern, StampPosition, WatermarkImage, WatermarkSpec};
@@ -950,6 +952,24 @@ struct PageTextOptionsPayload {
     page_indexes: Option<Vec<u32>>,
     #[serde(default)]
     regions: Vec<RedactAreaPayload>,
+    #[serde(default)]
+    phrases: Vec<PhraseQueryPayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PhraseQueryPayload {
+    page_index: u32,
+    text: String,
+}
+
+impl From<PhraseQueryPayload> for PhraseQuery {
+    fn from(phrase: PhraseQueryPayload) -> Self {
+        Self {
+            page_index: phrase.page_index,
+            text: phrase.text,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -1021,6 +1041,10 @@ fn failure_json(failure: Option<&PageFailure>) -> Value {
     })
 }
 
+fn reason_json(reason: Option<PageReadReason>) -> Value {
+    reason.map_or(Value::Null, |reason| Value::from(reason.as_str()))
+}
+
 fn percent_json(region: &PercentRegion) -> Value {
     json!({
         "left": region.left,
@@ -1050,6 +1074,27 @@ fn pixels_json(rect: Option<&PixelRect>) -> Value {
     })
 }
 
+fn phrase_line_json(line: &PhraseLine) -> Value {
+    json!({
+        "area": percent_json(&line.area),
+        "redactArea": percent_json(&line.redact_area),
+    })
+}
+
+fn phrase_json(phrase: &PhraseResult) -> Value {
+    let places: Vec<Value> = phrase
+        .places
+        .iter()
+        .map(|place| json!({ "lines": place.lines.iter().map(phrase_line_json).collect::<Vec<_>>() }))
+        .collect();
+    json!({
+        "index": phrase.index,
+        "pageIndex": phrase.page_index,
+        "reason": reason_json(phrase.reason),
+        "places": places,
+    })
+}
+
 fn image_info_json(image: &PageImageInfo) -> Value {
     json!({
         "imageIndex": image.image_index,
@@ -1068,6 +1113,7 @@ fn image_info_json(image: &PageImageInfo) -> Value {
         "format": image.format.map(|format| format.as_str()),
         "mimeType": image.format.map(|format| format.mime_type()),
         "byteLength": image.byte_length,
+        "drawRefusal": reason_json(image.draw_refusal),
     })
 }
 
@@ -1078,6 +1124,8 @@ fn page_images_json(page: &PageImages) -> Value {
         "failure": failure_json(page.failure.as_ref()),
         "hasVisibleText": page.has_visible_text,
         "needsRecognition": page.needs_recognition,
+        "reason": reason_json(page.reason),
+        "hasCommentText": page.has_comment_text,
         "imageAvailable": page.image_available,
         "empty": page.empty,
         "images": page.images.iter().map(image_info_json).collect::<Vec<_>>(),
@@ -1087,12 +1135,15 @@ fn page_images_json(page: &PageImages) -> Value {
 
 /// Reads the visible text of each page. Options (each optional):
 /// `{"pageIndexes": [0, 1], "regions": [{"pageIndex", "left", "top",
-/// "width", "height"}]}` — zero-based pages (default all, at most 2,000 per
-/// call) and up to 800 displayed-percent regions on those pages whose text is
-/// also returned. Result: `{pageCount, pages: [{pageIndex, page, failure,
-/// text, hasVisibleText, imageOnly, needsRecognition, empty, visibleImages,
-/// leftOut: {invisible, clipped, covered, outsidePage, unmapped}}], regions:
-/// [{index, pageIndex, failure, text, glyphCount, hiddenGlyphCount}]}`.
+/// "width", "height"}], "phrases": [{"pageIndex", "text"}]}` — zero-based
+/// pages (default all, at most 2,000 per call), up to 800 displayed-percent
+/// regions on those pages whose text is also returned, and up to 200 phrases
+/// to find on those pages. Result: `{pageCount, pages: [{pageIndex, page,
+/// failure, text, hasVisibleText, imageOnly, needsRecognition, reason,
+/// hasCommentText, empty, visibleImages, leftOut: {invisible, clipped,
+/// covered, outsidePage, unmapped}}], regions: [{index, pageIndex, failure,
+/// text, glyphCount, hiddenGlyphCount}], phrases: [{index, pageIndex, reason,
+/// places: [{lines: [{area, redactArea}]}]}]}`.
 #[wasm_bindgen]
 pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
     let options: PageTextOptionsPayload = parse_options(pdf.len(), options_json, "page text")?;
@@ -1110,10 +1161,21 @@ pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
             None,
         ));
     }
+    if options.phrases.len() > pdf_core::page_find::MAX_PHRASES_PER_CALL {
+        return Err(envelope(
+            "resource_limit",
+            &format!(
+                "{} phrases, over the {} phrase limit",
+                options.phrases.len(),
+                pdf_core::page_find::MAX_PHRASES_PER_CALL
+            ),
+            None,
+        ));
+    }
     let core_options = pdf_core::page_text::PageTextOptions {
         pages: options.page_indexes,
         regions: options.regions.into_iter().map(Into::into).collect(),
-        phrases: Vec::new(),
+        phrases: options.phrases.into_iter().map(Into::into).collect(),
     };
     let document = pdf_core::page_text::page_text(pdf, &core_options).map_err(core_err)?;
     let pages: Vec<Value> = document
@@ -1128,6 +1190,8 @@ pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
                 "hasVisibleText": page.has_visible_text,
                 "imageOnly": page.image_only,
                 "needsRecognition": page.needs_recognition,
+                "reason": reason_json(page.reason),
+                "hasCommentText": page.has_comment_text,
                 "empty": page.empty,
                 "visibleImages": page.visible_images,
                 "leftOut": {
@@ -1158,6 +1222,7 @@ pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
         "pageCount": document.page_count,
         "pages": pages,
         "regions": regions,
+        "phrases": document.phrases.iter().map(phrase_json).collect::<Vec<_>>(),
     }))
 }
 
@@ -1165,9 +1230,10 @@ pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
 /// `{"pageIndexes": [0], "maxPixels": 50000000, "maxImageBytes": 33554432}`
 /// (zero-based pages, default all, at most 2,000 pages and 1,000 images per
 /// call). Result: `{pageCount, pages: [{pageIndex, page, failure,
-/// hasVisibleText, needsRecognition, imageAvailable, empty, images: [...],
-/// leftOutImages}]}`; each image has `status` `ok` | `unreadable` |
-/// `too_large` and, when not ok, a `reason`.
+/// hasVisibleText, needsRecognition, reason, hasCommentText, imageAvailable,
+/// empty, images: [...], leftOutImages}]}`; each image has `status` `ok` |
+/// `unreadable` | `too_large` and, when not ok, a `reason`, and a
+/// `drawRefusal` when a viewer cannot draw it completely.
 #[wasm_bindgen]
 pub fn page_images(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
     let options: PageImagesOptionsPayload = parse_options(pdf.len(), options_json, "page images")?;
