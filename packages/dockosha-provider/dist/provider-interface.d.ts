@@ -93,7 +93,8 @@ export interface PageFailure {
  * - `unsupported`: uses something the engine does not know
  * - `visibility_unclear`: the engine cannot tell what a reader sees
  * - `scan`: pictures cover at least a quarter of the page
- * - `unknown_letters`: the font does not say which letters it shows
+ * - `unknown_letters`: the font does not say which letters it shows, for all
+ *   of the text or for a good part of it; `text` then has the rest
  * - `no_text`: shapes, small pictures or comments only
  *
  * The first four also set the page's `failure`.
@@ -148,7 +149,8 @@ export interface PageText {
     /**
      * `text` is not all there is to read: no visible text although the page
      * draws something, pictures over at least a quarter of the page (a scan with
-     * a typed header), or a page that could not be read.
+     * a typed header), a good part of the letters unknown, or a page that could
+     * not be read.
      */
     needsRecognition: boolean;
     /** Why the page needs recognition; set exactly when `needsRecognition` is. */
@@ -263,11 +265,17 @@ export interface PageImages {
     failure: PageFailure | null;
     hasVisibleText: boolean;
     needsRecognition: boolean;
-    /** Always the same as in page text. */
+    /**
+     * The same as in page text, unless the text of the regions requested there
+     * took the page over its text limit: only page text then says `too_complex`.
+     */
     reason: PageReadReason | null;
-    /** Always the same as in page text. */
+    /** The same as in page text, with the same exception as `reason`. */
     hasCommentText: boolean;
-    /** False on a page that needs recognition: no picture of it can be returned. */
+    /**
+     * At least one listed image has the status `ok`, so that its bytes can be
+     * returned. Independent of `needsRecognition`: a scan can have both.
+     */
     imageAvailable: boolean;
     empty: boolean;
     images: PageImageInfo[];

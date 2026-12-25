@@ -242,7 +242,9 @@ export interface PageFailure {
  * - `unsupported`: uses something the engine does not know
  * - `visibility_unclear`: the engine cannot tell what a reader sees
  * - `scan`: pictures cover at least a quarter of the page
- * - `unknown_letters`: the font does not say which letters it shows
+ * - `unknown_letters`: the font does not say which letters it shows, for all
+ *   of the text or for a good part of it (at least 20 letters and a fifth of
+ *   them); `text` then has the rest
  * - `no_text`: shapes, small pictures or comments only
  *
  * The first four also set the page's `failure`. */
@@ -304,7 +306,8 @@ export interface PageTextPage {
   imageOnly: boolean;
   /** `text` is not all there is to read: no visible text although the page
    * draws something, pictures over at least a quarter of the page (a scan with
-   * a typed header), or a page that could not be read. */
+   * a typed header), a good part of the letters unknown, or a page that could
+   * not be read. */
   needsRecognition: boolean;
   /** Why the page needs recognition; set exactly when `needsRecognition` is. */
   reason: PageReadReason | null;
@@ -444,18 +447,21 @@ export interface PageImagesPage {
   failure: PageFailure | null;
   hasVisibleText: boolean;
   needsRecognition: boolean;
-  /** Always the same as in `pageText`. */
+  /** The same as in `pageText`, unless the text of the regions requested there
+   * took the page over its text limit: only `pageText` then says
+   * `too_complex`. */
   reason: PageReadReason | null;
-  /** Always the same as in `pageText`. */
+  /** The same as in `pageText`, with the same exception as `reason`. */
   hasCommentText: boolean;
-  /** At least one image can be returned; false on a page that needs
-   * recognition means no usable picture (for example outlined text). */
+  /** At least one listed image has the status `ok`, so that its bytes can be
+   * returned. Independent of `needsRecognition`: a scan can have both. */
   imageAvailable: boolean;
   empty: boolean;
   /** Empty on a `damaged`, `too_complex` or `unsupported` page; still listed
    * on a `visibility_unclear` page. */
   images: PageImageInfo[];
-  /** Images drawn wholly off the page or clipped away. */
+  /** Images drawn wholly off the page, clipped away, on a switched-off layer
+   * or almost transparent. */
   leftOutImages: number;
 }
 
