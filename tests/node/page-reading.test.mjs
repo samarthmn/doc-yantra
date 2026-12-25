@@ -3,6 +3,7 @@
 // Fixtures: tests/fixtures/pdf-core/page-reading (see its README.md).
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -519,5 +520,66 @@ describe("one extreme page never costs the others (DK-134 items 1 and 4)", () =>
       assert.match(String(error.message), /resource_limit/u);
     }
     assert.ok(names <= 4 * 1024 * 1024, `the answer holds ${Math.round(names / 1024 / 1024)} MB of filter names`);
+  });
+
+  const FORM = "/Type /XObject /Subtype /Form /BBox [0 0 612 792]";
+  /** Reads both ways and returns the time in milliseconds; page 2 must be read. */
+  const timeOf = (pdf) => {
+    const started = performance.now();
+    assert.equal(readText(pdf).pages[1].text, "NEXT PAGE");
+    assert.equal(listPictures(pdf).pages[1].reason, null);
+    return Math.round(performance.now() - started);
+  };
+  const drawForm = (times, objects) =>
+    makePdf([{ content: "/Fm Do\n".repeat(times), resources: "/XObject << /Fm @fm >>" }, NEXT_PAGE], objects);
+
+  test("a long filter name after the eighth is not copied for every mention", () => {
+    // 1 MB and 1,000 mentions here; 5 MB end the engine for lack of memory.
+    // A process of its own, because the memory of the engine never shrinks.
+    const script = `
+      const main = require(${JSON.stringify(require.resolve("../../pdf-core/wasm/pkg/pdf_core_wasm.js"))});
+      const pages = main.page_images(new Uint8Array(require("node:fs").readFileSync(0)), "{}").pages;
+      console.log(JSON.stringify([pages[1].reason, process.resourceUsage().maxRSS]));`;
+    const im = {
+      dict: `/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter [${"/Fl ".repeat(8)}${"@name ".repeat(1000)}]`,
+      data: "x",
+    };
+    const pdf = makePdf([{ content: PICTURE, resources: PICTURE_RESOURCES }, NEXT_PAGE], { im, name: `/${"A".repeat(1024 * 1024)}` });
+    const [reason, kilobytes] = JSON.parse(execFileSync(process.execPath, ["-e", script], { input: pdf, encoding: "utf8" }));
+    assert.equal(reason, null);
+    assert.ok(kilobytes < 500 * 1024, `took ${Math.round(kilobytes / 1024)} MB`);
+  });
+
+  test("a picture under 150 chains of 50 groups is judged or refused in time", () => {
+    const DEPTH = 50;
+    const objects = { im: grayPicture(1, 1) };
+    for (let level = 0; level < DEPTH; level++) {
+      const last = level === DEPTH - 1;
+      objects[`form${level}`] = {
+        dict:
+          `${FORM} /Group << /S /Transparency /I true >> /Resources << ` +
+          (last ? "/ExtGState << /Faint << /ca 0.0001 >> >> >>" : `/XObject << /Next @form${level + 1} >> >>`),
+        data: last ? "/Faint gs 0 0 432 432 re f" : "/Next Do",
+      };
+    }
+    const content = `q 432 0 0 432 0 0 cm /Im Do Q\n${"/Fm Do\n".repeat(150)}`;
+    const page = { box: "0 0 432 432", content, resources: "/XObject << /Im @im /Fm @form0 >>" };
+    // The build before DK-134 needed 0.1 s.
+    const milliseconds = timeOf(makePdf([page, NEXT_PAGE], objects));
+    assert.ok(milliseconds < 3_000, `took ${milliseconds} ms`);
+  });
+
+  test("a form as ReportLab writes it, drawn 20,000 times, is read or refused in time", () => {
+    const data = " ".repeat(1024 * 1024) + ascii85(deflateSync(Buffer.from("q Q")));
+    const fm = { dict: `${FORM} /Filter [/ASCII85Decode /FlateDecode]`, data };
+    const milliseconds = timeOf(drawForm(20_000, { fm }));
+    assert.ok(milliseconds < 3_000, `took ${milliseconds} ms`);
+  });
+
+  test("a form with 20,000 fonts, drawn 5,000 times, is read or refused in time", () => {
+    const fonts = Array.from({ length: 20_000 }, (_, index) => `/Z${index} @F1`).join(" ");
+    const fm = { dict: `${FORM} /Resources << /Font << ${fonts} >> >>`, data: "q Q" };
+    const milliseconds = timeOf(drawForm(5_000, { fm }));
+    assert.ok(milliseconds < 3_000, `took ${milliseconds} ms`);
   });
 });
