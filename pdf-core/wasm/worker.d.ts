@@ -324,9 +324,9 @@ export interface PageTextPage {
     /** Invisible render mode, transparent paint, under 1 pt in size, on a
      * layer that is switched off, or in the colour of what is behind it. */
     invisible: number;
-    /** Less than a tenth of it lies inside all clipping paths at once. */
+    /** Too little of its ink lies inside all clipping paths at once. */
     clipped: number;
-    /** Less than a tenth of it can be seen under everything painted later
+    /** Too little of its ink can be seen under everything painted later
      * (fills, lines, pictures, forms and comments), judged together. */
     covered: number;
     outsidePage: number;

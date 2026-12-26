@@ -135,10 +135,12 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   reloaded and re-analyzed before return. Type3 and non-Identity CMaps have bounded
   validated support; unsupported variants still fail closed. The native legacy
   pdfium redactor is a separate cross-validation implementation.
-- **Page text returns only what a reader sees:** a letter is left out when less
-  than a tenth of the middle of its box can be seen, inside every clip at once
-  and under everything painted later (fills, lines, pictures, forms and
-  comments). It is also left out when it is invisible, under 1 pt, on a
+- **Page text returns only what a reader sees:** a letter is judged by the strip
+  above its baseline in which every letter has ink (0 to 0.4 font sizes), or by
+  the middle of its outline's box when the font gives the outline. It is left out
+  when less than a fifth of that strip, or a tenth of that middle, can be seen,
+  inside every clip at once and under everything painted later (fills, lines,
+  pictures, forms and comments). It is also left out when it is invisible, under 1 pt, on a
   switched-off layer, or in the colour of what is directly behind it. When the
   engine cannot tell (patterns, shadings, unusual blend modes, unreadable
   masks, layers whose state is not clear), the page gives no text and the reason `visibility_unclear`; the other

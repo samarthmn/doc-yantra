@@ -3,8 +3,9 @@
 //!
 //! Everything a page paints is kept as a [`Paint`]: its real outline, the
 //! clipping it was painted under and how much light it lets through. A letter
-//! is judged by the middle of its box. The outlines that cross that middle
-//! are swept together: it is cut into horizontal bands at every height where
+//! is judged by the strip above its baseline in which every letter has ink, or
+//! by the middle of its own outline's box when the font gives one
+//! ([`InkPlace`]). The outlines that cross that area are swept together: it is cut into horizontal bands at every height where
 //! an edge starts, ends or crosses another edge, so that within a band no two
 //! edges change order. Each piece between two edges is then wholly inside or
 //! outside every outline, and the visible pieces are added up.
@@ -34,11 +35,18 @@ pub(crate) type Area = [f64; 4];
 /// Red, green and blue from 0 to 1; `None` when the colour is not known.
 pub(crate) type Colour = Option<[f64; 3]>;
 
-/// A letter's box is shrunk by this share on each side before it is judged,
-/// since ink rarely reaches the edges of the box.
-const MIDDLE_INSET: f64 = 0.1;
-/// A letter shows when at least this share of its middle can be seen.
-const SHOWING_SHARE: f64 = 0.1;
+/// A letter with a known outline shows when at least this share of the middle of
+/// that outline's box can be seen.
+const SHOWING_OUTLINE: f64 = 0.1;
+/// Any other letter shows when at least this share of the strip can be seen in
+/// which every letter has ink.
+const SHOWING_STRIP: f64 = 0.2;
+/// How far above that strip a capital still has ink, in heights of the strip,
+/// also in fonts with low capitals.
+const HIGHER_INK: f64 = 0.5;
+/// A reader may still tell a letter by its upper part when at least this share
+/// of the part above the strip can be seen.
+const SHOWING_HIGHER: f64 = 0.25;
 /// Layers that together pass at most this much light hide what is under them.
 const HIDING_LIGHT: f64 = 0.1;
 /// Layers that together pass more light than this let it show. Between the
@@ -51,11 +59,11 @@ const SAME_COLOUR: f64 = 0.03;
 const ROUNDING: f64 = 1e-6;
 /// A hidden strip of a picture up to this wide, in points, is let pass.
 const PICTURE_STRIP: f64 = 1.02;
-/// Light on a small part of a picture, on average, up to which more than half
-/// of that part is taken as covered when the edge of a mask runs through it.
-const MOSTLY_COVERED_LIGHT: f64 = 0.45;
 /// Height of the bands a picture is searched in for hidden parts.
 const PICTURE_BAND: f64 = 0.25;
+/// Largest side of the parts of a picture under which the average of a mask is
+/// taken, so that a fine pattern that hides nearly everything is found.
+const PATTERN_CELL: f64 = 0.5;
 /// Largest side of the parts a picture is judged in.
 const PICTURE_TILE: f64 = 24.0;
 
@@ -82,6 +90,12 @@ const MASK_CELLS: f64 = 16.0;
 /// Mask samples are kept apart by this share of a sample, so that rounding does
 /// not take in the one next to an edge.
 const SAMPLE_EDGE: f64 = 1e-6;
+/// A mask counts as upright when its rows and columns drift by less than this
+/// many samples across the area looked at.
+const SAMPLE_DRIFT: f64 = 0.01;
+/// Most colours that may be behind a letter, one or the other depending on
+/// layers whose state cannot be told. With more it cannot be told either.
+const MAX_COLOURS_BEHIND: usize = 16;
 /// Most mask samples one page decodes.
 const MAX_MASK_SAMPLES_PER_PAGE: u64 = 64_000_000;
 /// Most steps (edges, crossings, pieces) spent on the letters of one page.
@@ -1123,11 +1137,13 @@ enum Swept<'a> {
 
 /// Cuts `area` into pieces that are wholly inside or outside each of `paths`
 /// and hands them to `visit` until it answers `false`. `cell` also cuts the
-/// pieces to that width and height; 0 leaves them as they are.
+/// pieces to that width and height; 0 leaves them as they are. They are cut at
+/// the heights in `levels` too.
 fn sweep(
     area: Area,
     paths: &[PathPart],
     cell: (f64, f64),
+    levels: &[f64],
     work: &mut Work,
     mut visit: impl FnMut(Swept, &mut Work) -> Result<bool>,
 ) -> Result<()> {
@@ -1168,8 +1184,9 @@ fn sweep(
     };
     let (columns, rows) = (cells(left, right, cell.0), cells(bottom, top, cell.1));
     // Paid for before the list of them is made.
-    work.spend(rows)?;
+    work.spend(rows.saturating_add(levels.len()))?;
     heights.extend(cuts(bottom, top, rows));
+    heights.extend(levels);
     heights.retain(|height| *height >= bottom && *height <= top);
     heights.sort_by(f64::total_cmp);
     heights.dedup();
@@ -1455,6 +1472,9 @@ pub(crate) struct Paint {
     /// `false` when it may leave parts of its outline free: a pattern, a
     /// shading, a soft mask, a dashed line.
     pub(crate) solid: bool,
+    /// It is in a layer whose state cannot be told: it is painted as a whole or
+    /// not at all.
+    pub(crate) unsure: bool,
     pub(crate) colour: Colour,
     pub(crate) mask: Option<usize>,
     /// The group it is painted in.
@@ -1554,6 +1574,47 @@ pub(crate) struct LetterLook {
     pub(crate) unclear: bool,
 }
 
+/// Where on the page a letter is judged.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InkPlace {
+    /// The unit square to the area looked at, its lower side along the baseline.
+    matrix: Matrix,
+    kind: InkKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum InkKind {
+    /// The middle of the letter's own box.
+    Outline,
+    /// The strip above the baseline in which every letter has ink.
+    Strip {
+        /// The letter can have ink above it that a reader could tell it by.
+        reaches_higher: bool,
+    },
+}
+
+impl InkPlace {
+    pub(crate) fn outline(matrix: Matrix) -> Self {
+        Self {
+            matrix,
+            kind: InkKind::Outline,
+        }
+    }
+
+    pub(crate) fn strip(matrix: Matrix, reaches_higher: bool) -> Self {
+        Self {
+            matrix,
+            kind: InkKind::Strip { reaches_higher },
+        }
+    }
+
+    /// The corners of the area between two heights, 0 being its lower side and
+    /// 1 its upper one.
+    fn corners(&self, low: f64, high: f64) -> [Point; 4] {
+        [(0.0, low), (1.0, low), (1.0, high), (0.0, high)].map(|(x, y)| self.matrix.point(x, y))
+    }
+}
+
 /// One layer over or under what is judged.
 struct Layer {
     /// The outlines, by index, that a piece must be inside of.
@@ -1561,6 +1622,8 @@ struct Layer {
     alpha: f64,
     blend: Blend,
     solid: bool,
+    /// It may not be there at all.
+    unsure: bool,
     colour: Colour,
     mask: Option<MaskView>,
     /// The group it is in, 0 when what is judged is in the same one.
@@ -1617,6 +1680,11 @@ impl Layer {
         Ok(mask.times(self.alpha))
     }
 
+    /// Its opacity at one point.
+    fn opacity_at(&self, x: f64, y: f64) -> f64 {
+        self.alpha * self.mask.as_ref().map_or(1.0, |mask| mask.at(x, y))
+    }
+
     fn covers(&self, inside: &[bool]) -> bool {
         self.parts.iter().all(|part| inside[*part])
     }
@@ -1630,7 +1698,7 @@ impl Layer {
             pass,
             add: (0.0, 0.0),
         };
-        if !self.solid {
+        if !self.solid || self.unsure {
             return plain((1.0 - most, 1.0));
         }
         match self.blend {
@@ -1651,7 +1719,7 @@ impl Layer {
         }
     }
 
-    /// The colour of this layer painted on `behind`.
+    /// The colour of this layer painted on `behind`, when it is there.
     fn painted_on(&self, behind: Colour, alpha: f64) -> Colour {
         let alpha = alpha * self.group_alpha;
         if alpha <= 0.0 {
@@ -1675,46 +1743,81 @@ impl Layer {
     }
 }
 
+/// The colours that may be behind a letter: `base` with `layers` (each with its
+/// opacity) painted on it, with and without those that may not be there.
+/// `false` when there are too many.
+fn colours_behind<'l>(
+    base: Colour,
+    layers: impl Iterator<Item = (&'l Layer, f64)>,
+    colours: &mut Vec<Colour>,
+) -> bool {
+    colours.clear();
+    colours.push(base);
+    for (layer, alpha) in layers {
+        for index in 0..colours.len() {
+            let painted = layer.painted_on(colours[index], alpha);
+            if !layer.unsure {
+                colours[index] = painted;
+            } else if !colours.contains(&painted) {
+                colours.push(painted);
+            }
+        }
+        if colours.len() > MAX_COLOURS_BEHIND {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether a letter stands out from what is behind it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Contrast {
+    None,
+    /// It depends on a layer whose state cannot be told.
+    Unsure,
+    Certain,
+}
+
+/// What a reader sees of a small part of a letter or picture.
+#[derive(Debug, Clone, Copy)]
+struct Seen {
+    /// The share of it that stands out, or may do so.
+    share: f64,
+    /// The light on that share, at least and at most.
+    light: (f64, f64),
+}
+
+impl Seen {
+    const NOTHING: Self = Self {
+        share: 0.0,
+        light: (0.0, 0.0),
+    };
+}
+
 /// Finds the layers that cover a piece, with their opacity there. The answer
-/// says whether a mask varies within the piece.
+/// says how many masks vary within the piece.
 fn layers_over<'l>(
     layers: &'l [Layer],
     inside: &[bool],
     piece: &Piece,
     work: &mut Work,
     found: &mut Vec<(&'l Layer, Opacity)>,
-) -> Result<bool> {
+) -> Result<usize> {
     found.clear();
-    let mut varies = false;
+    let mut varying = 0;
     for layer in layers.iter().filter(|layer| layer.covers(inside)) {
         let opacity = layer.opacity(piece.area, work)?;
-        varies |= opacity.spread() > 0.0;
+        varying += usize::from(opacity.spread() > 0.0);
         found.push((layer, opacity));
     }
-    Ok(varies)
+    Ok(varying)
 }
 
-/// The opacities, at least and at most, that give the average light under all
-/// of `found`. The average of one mask is exact as long as the others are even.
-/// How two patterns lie on each other is not known, so of all masks but the one
-/// that varies most the whole range counts.
+/// The average opacity of each layer, at least and at most.
 fn on_average<'l>(found: &[(&'l Layer, Opacity)]) -> impl Iterator<Item = (&'l Layer, (f64, f64))> {
-    let widest = found
-        .iter()
-        .enumerate()
-        .max_by(|(_, (_, a)), (_, (_, b))| a.spread().total_cmp(&b.spread()))
-        .map(|(index, _)| index);
     found
         .iter()
-        .enumerate()
-        .map(move |(index, (layer, opacity))| {
-            let range = if Some(index) == widest {
-                (opacity.average, opacity.average)
-            } else {
-                (opacity.least, opacity.most)
-            };
-            (*layer, range)
-        })
+        .map(|(layer, opacity)| (*layer, (opacity.average, opacity.average)))
 }
 
 /// Decoded mask samples and how to find those under an area.
@@ -1724,6 +1827,70 @@ struct MaskView {
 }
 
 impl MaskView {
+    /// The opacity of the sample at one point of the page.
+    fn at(&self, x: f64, y: f64) -> f64 {
+        let ImageOpacity::Samples {
+            width,
+            height,
+            alpha,
+        } = self.samples.as_ref()
+        else {
+            return 1.0;
+        };
+        let (across, up) = self.from_page.point(x, y);
+        let nearest = |share: f64, count: u32| {
+            // Casting takes care of anything outside the mask.
+            ((share * f64::from(count)).floor() as usize).min(count.max(1) as usize - 1)
+        };
+        let index = nearest(1.0 - up, *height) * *width as usize + nearest(across, *width);
+        alpha
+            .get(index)
+            .map_or(0.0, |value| f64::from(*value) / 255.0)
+    }
+
+    /// Adds the places where `area` is to be cut from left to right and from
+    /// bottom to top, so that each part lies in one sample. A mask at an angle
+    /// is cut into parts of about half a sample instead.
+    fn add_cuts(
+        &self,
+        area: Area,
+        columns: &mut Vec<f64>,
+        rows: &mut Vec<f64>,
+        work: &mut Work,
+    ) -> Result<()> {
+        let ImageOpacity::Samples { width, height, .. } = self.samples.as_ref() else {
+            return Ok(());
+        };
+        let [left, right, bottom, top] = area;
+        let (wide, high) = (f64::from(*width), f64::from(*height));
+        let Matrix { a, b, c, d, .. } = self.from_page;
+        let start = self.from_page.point(left, bottom);
+        // How many samples along the mask's width and height one passes on the
+        // way to the right and to the top of the area.
+        let to_right = (a * wide * (right - left), b * high * (right - left));
+        let to_top = (c * wide * (top - bottom), d * high * (top - bottom));
+        let level = |samples: f64| samples.abs() <= SAMPLE_DRIFT;
+        if level(to_right.1) && level(to_top.0) {
+            add_sample_edges(columns, (left, right), start.0, to_right.0, wide, work)?;
+            add_sample_edges(rows, (bottom, top), start.1, to_top.1, high, work)
+        } else if level(to_right.0) && level(to_top.1) {
+            add_sample_edges(columns, (left, right), start.1, to_right.1, high, work)?;
+            add_sample_edges(rows, (bottom, top), start.0, to_top.0, wide, work)
+        } else {
+            let halves = |(x, y): (f64, f64)| (2.0 * x.abs().max(y.abs())).ceil().max(1.0) as usize;
+            for (cuts, (from, to), count) in [
+                (columns, (left, right), halves(to_right)),
+                (rows, (bottom, top), halves(to_top)),
+            ] {
+                work.spend(count)?;
+                cuts.extend(
+                    (1..count).map(|index| from + (to - from) * index as f64 / count as f64),
+                );
+            }
+            Ok(())
+        }
+    }
+
     /// The opacity in an area of the page, from every sample in it. A sample
     /// that is only partly in the area counts for that part of the average.
     fn opacity(&self, area: Area, work: &mut Work) -> Result<Opacity> {
@@ -1779,6 +1946,52 @@ impl MaskView {
     }
 }
 
+/// Adds the edges between the samples of a mask that lie between `from` and `to`.
+/// `start` is where `from` is on that side of the mask, as a share of its
+/// `count` samples, and `passed` how many samples it is from there to `to`.
+fn add_sample_edges(
+    cuts: &mut Vec<f64>,
+    (from, to): (f64, f64),
+    start: f64,
+    passed: f64,
+    count: f64,
+    work: &mut Work,
+) -> Result<()> {
+    let start = start * count;
+    let first = start.min(start + passed).max(0.0).ceil();
+    let last = start.max(start + passed).min(count).floor();
+    if passed.abs() <= SAMPLE_EDGE || first > last {
+        return Ok(());
+    }
+    let edges = (last - first) as usize + 1;
+    work.spend(edges)?;
+    cuts.extend(
+        (0..edges).map(|index| from + (first + index as f64 - start) / passed * (to - from)),
+    );
+    Ok(())
+}
+
+/// Where to cut `area` so that all of `masks` are even in each part: from left
+/// to right and from bottom to top, both ends included.
+fn sample_cuts<'m>(
+    masks: impl Iterator<Item = &'m MaskView>,
+    area: Area,
+    work: &mut Work,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let [left, right, bottom, top] = area;
+    let (mut columns, mut rows) = (vec![left, right], vec![bottom, top]);
+    for mask in masks {
+        mask.add_cuts(area, &mut columns, &mut rows, work)?;
+    }
+    for (cuts, from, to) in [(&mut columns, left, right), (&mut rows, bottom, top)] {
+        cuts.retain(|cut| *cut >= from && *cut <= to);
+        cuts.sort_by(f64::total_cmp);
+        // Two masks with the same samples can differ by a rounding error.
+        cuts.dedup_by(|next, cut| *next - *cut <= SLIVER);
+    }
+    Ok((columns, rows))
+}
+
 /// The samples along one side of a mask that an area reaches.
 struct SampleSpan {
     low: f64,
@@ -1830,20 +2043,19 @@ impl SampleSpan {
 #[derive(Default)]
 struct LastPiece {
     inside: Vec<bool>,
-    /// `None` before the first piece. The light on a piece is `None` when it
-    /// does not stand out from what is behind it.
-    light: Option<Option<(f64, f64)>>,
+    /// `None` before the first piece.
+    seen: Option<Seen>,
 }
 
 impl LastPiece {
-    fn answer(&self, inside: &[bool]) -> Option<Option<(f64, f64)>> {
-        self.light.filter(|_| self.inside == inside)
+    fn answer(&self, inside: &[bool]) -> Option<Seen> {
+        self.seen.filter(|_| self.inside == inside)
     }
 
-    fn keep(&mut self, inside: &[bool], light: Option<(f64, f64)>) {
+    fn keep(&mut self, inside: &[bool], seen: Seen) {
         self.inside.clear();
         self.inside.extend_from_slice(inside);
-        self.light = Some(light);
+        self.seen = Some(seen);
     }
 }
 
@@ -2109,6 +2321,7 @@ impl<'a> Judge<'a> {
             alpha,
             blend,
             solid,
+            unsure: paint.unsure,
             colour: paint.colour,
             mask,
             group: if around.contains(&paint.group) {
@@ -2156,10 +2369,88 @@ impl<'a> Judge<'a> {
         Ok(page)
     }
 
-    /// Whether a reader sees a letter with the box `bounds`.
+    /// What a reader sees of the small parts of `area`, worked out at each
+    /// sample of the masks and then averaged. Patterns that lie on each other are
+    /// seen as they fall together this way.
+    fn seen_by_sample(
+        &self,
+        behind: &[(&Layer, Opacity)],
+        over: &[(&Layer, Opacity)],
+        mut contrast: impl FnMut(&[(&Layer, Opacity)], &[f64]) -> Contrast,
+        area: Area,
+        around: &[usize],
+        work: &mut Work,
+    ) -> Result<Seen> {
+        let varying: Vec<(usize, &MaskView, f64)> = behind
+            .iter()
+            .chain(over)
+            .enumerate()
+            .filter(|(_, (_, opacity))| opacity.spread() > 0.0)
+            .filter_map(|(index, (layer, _))| Some((index, layer.mask.as_ref()?, layer.alpha)))
+            .collect();
+        let (columns, rows) = sample_cuts(varying.iter().map(|(_, mask, _)| *mask), area, work)?;
+        work.spend(
+            (columns.len() * varying.len())
+                .saturating_mul(rows.len())
+                .saturating_add(behind.len() + over.len()),
+        )?;
+        let mut opacities: Vec<f64> = behind
+            .iter()
+            .chain(over)
+            .map(|(_, opacity)| opacity.average)
+            .collect();
+        let mut last: Option<(Contrast, (f64, f64))> = None;
+        let (mut share, mut light) = (0.0, (0.0, 0.0));
+        for row in rows.windows(2) {
+            for column in columns.windows(2) {
+                let (x, y) = (0.5 * (column[0] + column[1]), 0.5 * (row[0] + row[1]));
+                let mut changed = false;
+                for (index, mask, alpha) in &varying {
+                    let opacity = mask.at(x, y) * alpha;
+                    changed |= opacities[*index] != opacity;
+                    opacities[*index] = opacity;
+                }
+                let (contrast, passed) = match last.filter(|_| !changed) {
+                    Some(last) => last,
+                    None => {
+                        work.spend(opacities.len())?;
+                        let contrast = contrast(behind, &opacities);
+                        let passed = if contrast == Contrast::None {
+                            (0.0, 0.0)
+                        } else {
+                            let layers = over
+                                .iter()
+                                .zip(&opacities[behind.len()..])
+                                .map(|((layer, _), own)| (*layer, (*own, *own)));
+                            self.light_through(layers, around, work)?
+                        };
+                        *last.insert((contrast, passed))
+                    }
+                };
+                if contrast == Contrast::None {
+                    continue;
+                }
+                let weight = (column[1] - column[0]) * (row[1] - row[0]);
+                share += weight;
+                light.1 += weight * passed.1;
+                if contrast == Contrast::Certain {
+                    light.0 += weight * passed.0;
+                }
+            }
+        }
+        if share <= 0.0 {
+            return Ok(Seen::NOTHING);
+        }
+        Ok(Seen {
+            share: (share / size(area)).min(1.0),
+            light: (light.0 / share, light.1 / share),
+        })
+    }
+
+    /// Whether a reader sees a letter.
     pub(crate) fn letter(
         &mut self,
-        bounds: BoxPts,
+        place: &InkPlace,
         seq: u64,
         look: &LetterLook,
     ) -> Result<GlyphVisibility> {
@@ -2170,26 +2461,57 @@ impl<'a> Judge<'a> {
                 page_index: 0,
             },
         );
-        let result = self.judge_letter(area_of(bounds), seq, look, &mut work);
+        let result = self.judge_place(place, seq, look, &mut work);
         self.letter_work = work;
         result
     }
 
+    fn judge_place(
+        &mut self,
+        place: &InkPlace,
+        seq: u64,
+        look: &LetterLook,
+        work: &mut Work,
+    ) -> Result<GlyphVisibility> {
+        use GlyphVisibility::{Clipped, OutsidePage, Unclear, Visible};
+        let whole = place.corners(0.0, 1.0);
+        let InkKind::Strip { reaches_higher } = place.kind else {
+            return self.judge_letter(whole, SHOWING_OUTLINE, seq, look, work);
+        };
+        let strip = self.judge_letter(whole, SHOWING_STRIP, seq, look, work)?;
+        let cut = matches!(strip, Clipped | OutsidePage);
+        if matches!(strip, Visible | Unclear) || !(cut || reaches_higher) {
+            return Ok(strip);
+        }
+        // The upper part of a letter may still show. When the rest is cut away,
+        // as in the last line of a table cell, what is left is read. When it is
+        // covered, that may be a bar that only leaves out where this font has no
+        // ink, so it cannot be told.
+        let higher = place.corners(1.0, 1.0 + HIGHER_INK);
+        Ok(
+            match self.judge_letter(higher, SHOWING_HIGHER, seq, look, work)? {
+                Visible if cut => Visible,
+                Visible | Unclear => Unclear,
+                _ => strip,
+            },
+        )
+    }
+
+    /// Judges the area between four `corners`. It shows when at least the share
+    /// `least` of it can be seen.
     fn judge_letter(
         &mut self,
-        bounds: Area,
+        corners: [Point; 4],
+        least: f64,
         seq: u64,
         look: &LetterLook,
         work: &mut Work,
     ) -> Result<GlyphVisibility> {
         work.spend(1)?;
-        let area = grown(
-            bounds,
-            -MIDDLE_INSET * (bounds[1] - bounds[0]),
-            -MIDDLE_INSET * (bounds[3] - bounds[2]),
-        );
+        let area = bounds_of(corners);
+        let whole = polygon_size(&corners);
         // The least that must be seen.
-        let enough = SHOWING_SHARE * size(area) * (1.0 - ROUNDING);
+        let enough = least * whole * (1.0 - ROUNDING);
         if common(area, self.page).is_none_or(|part| size(part) < enough) {
             return Ok(GlyphVisibility::OutsidePage);
         }
@@ -2231,8 +2553,14 @@ impl<'a> Judge<'a> {
             })
         };
 
-        // Its clipping, the page box included.
         let mut parts = Parts::new(area);
+        // The edges of the area itself, unless it is upright.
+        let mut edge = None;
+        if whole < size(area) * (1.0 - ROUNDING) {
+            let shape = Outline::new(ClipRule::NonZero, vec![corners.to_vec()]);
+            edge = parts.add(shape.part(area, work)?).flatten();
+        }
+        // Its clipping, the page box included.
         let mut clip = Vec::new();
         match parts.add(box_part(self.page, area)) {
             None => return Ok(GlyphVisibility::OutsidePage),
@@ -2273,6 +2601,7 @@ impl<'a> Judge<'a> {
                 };
                 let hides_the_rest = layer.parts.is_empty()
                     && layer.solid
+                    && !layer.unsure
                     && layer.mask.is_none()
                     && layer.blend == Blend::Normal
                     && layer.alpha * layer.group_alpha >= 1.0 - ROUNDING;
@@ -2298,7 +2627,7 @@ impl<'a> Judge<'a> {
             let bounds = paint(index).bounds;
             most_covered += common(bounds, area).map_or(0.0, size);
         }
-        if clip.is_empty() && !judge_colour && !unclear && most_covered <= size(area) - enough {
+        if clip.is_empty() && !judge_colour && !unclear && most_covered <= whole - enough {
             // Too little is covered to hide it, whatever the shapes are.
             return Ok(GlyphVisibility::Visible);
         }
@@ -2333,58 +2662,97 @@ impl<'a> Judge<'a> {
             (0.0, 0.0)
         };
         let layers = over.len() + behind.len() + 1;
+        let mut colours = Vec::new();
+        // Whether it stands out when the layers behind it have `opacities`.
+        let mut contrast = |behind: &[(&Layer, Opacity)], opacities: &[f64]| {
+            if !judge_colour {
+                return Contrast::Certain;
+            }
+            let painted = behind
+                .iter()
+                .zip(opacities)
+                .map(|((layer, _), own)| (*layer, *own));
+            if !colours_behind(base, painted, &mut colours) {
+                return Contrast::Unsure;
+            }
+            match colours.iter().filter(|colour| shows_on(**colour)).count() {
+                0 => Contrast::None,
+                count if count == colours.len() => Contrast::Certain,
+                _ => Contrast::Unsure,
+            }
+        };
         // The size of what is inside the clipping, of that what stands out
         // from its background, and of that what may show and does show.
         let (mut clipped_in, mut coloured, mut may_show, mut shows) = (0.0, 0.0, 0.0, 0.0);
-        // Whether a piece stands out, and the light on it.
         let mut known = LastPiece::default();
-        let mut found = Vec::new();
-        sweep(area, &parts.paths, cell, work, |swept, work| {
+        let (mut under, mut on_top) = (Vec::new(), Vec::new());
+        sweep(area, &parts.paths, cell, &[], work, |swept, work| {
             let Swept::Piece(piece, inside) = swept else {
                 return Ok(true);
             };
             work.spend(1 + inside.len() / 16)?;
-            if !clip.iter().all(|index| inside[*index]) {
+            if edge.is_some_and(|index| !inside[index]) || !clip.iter().all(|index| inside[*index])
+            {
                 return Ok(true);
             }
             clipped_in += piece.size;
-            let light = match known.answer(inside).filter(|_| !masked) {
-                Some(light) => light,
+            let seen = match known.answer(inside).filter(|_| !masked) {
+                Some(seen) => seen,
                 None => {
                     work.spend(layers)?;
-                    let mut stands_out = true;
+                    let mut varying = layers_over(&over, inside, piece, work, &mut on_top)?;
+                    let mut varying_behind = 0;
                     if judge_colour {
-                        let varies = layers_over(&behind, inside, piece, work, &mut found)?;
-                        let stands_out_on = |opacity: fn(&Opacity) -> f64| {
-                            shows_on(found.iter().fold(base, |colour, (layer, own)| {
-                                layer.painted_on(colour, opacity(own))
-                            }))
-                        };
-                        // On a pattern it need only stand out from a part.
-                        stands_out = stands_out_on(|own| own.average)
-                            || (varies
-                                && (stands_out_on(|own| own.least)
-                                    || stands_out_on(|own| own.most)));
+                        varying_behind = layers_over(&behind, inside, piece, work, &mut under)?;
+                        varying += varying_behind;
                     }
-                    let light = if stands_out {
-                        layers_over(&over, inside, piece, work, &mut found)?;
-                        Some(self.light_through(on_average(&found), &around, work)?)
+                    let seen = if varying > 1 {
+                        self.seen_by_sample(
+                            &under,
+                            &on_top,
+                            &mut contrast,
+                            piece.area,
+                            &around,
+                            work,
+                        )?
                     } else {
-                        None
+                        // The average of a single mask is exact.
+                        let mut of = |own: fn(&Opacity) -> f64| {
+                            let opacities: Vec<f64> =
+                                under.iter().map(|(_, opacity)| own(opacity)).collect();
+                            contrast(&under, &opacities)
+                        };
+                        let mut stands_out = of(|own| own.average);
+                        if varying_behind > 0 && stands_out != Contrast::Certain {
+                            // On a pattern it need only stand out from a part.
+                            for other in [of(|own| own.least), of(|own| own.most)] {
+                                if other == Contrast::Certain || stands_out == Contrast::None {
+                                    stands_out = other;
+                                }
+                            }
+                        }
+                        if stands_out == Contrast::None {
+                            Seen::NOTHING
+                        } else {
+                            let mut light =
+                                self.light_through(on_average(&on_top), &around, work)?;
+                            if stands_out == Contrast::Unsure {
+                                light.0 = 0.0;
+                            }
+                            Seen { share: 1.0, light }
+                        }
                     };
-                    known.keep(inside, light);
-                    light
+                    known.keep(inside, seen);
+                    seen
                 }
             };
-            let Some(light) = light else {
-                return Ok(true);
-            };
-            coloured += piece.size;
-            if light.1 > HIDING_LIGHT + ROUNDING {
-                may_show += piece.size;
+            let part = seen.share * piece.size;
+            coloured += part;
+            if seen.light.1 > HIDING_LIGHT + ROUNDING {
+                may_show += part;
             }
-            if light.0 > SHOWING_LIGHT + ROUNDING && !unclear {
-                shows += piece.size;
+            if seen.light.0 > SHOWING_LIGHT + ROUNDING && !unclear {
+                shows += part;
             }
             Ok(shows < enough)
         })?;
@@ -2450,7 +2818,7 @@ impl<'a> Judge<'a> {
                     return Ok(false);
                 }
                 let mut drawn = false;
-                sweep(tile, &parts.paths, (0.0, 0.0), work, |swept, _| {
+                sweep(tile, &parts.paths, (0.0, 0.0), &[], work, |swept, _| {
                     if let Swept::Piece(_, inside) = swept {
                         drawn = indexes.iter().all(|index| inside[*index]);
                     }
@@ -2556,62 +2924,113 @@ impl<'a> Judge<'a> {
         }
         let masked = over.iter().any(|layer| layer.mask.is_some());
         let cell = if masked {
-            (2.0 * PICTURE_BAND, 2.0 * PICTURE_BAND)
+            (PATTERN_CELL, PATTERN_CELL)
         } else {
             (0.0, PICTURE_BAND)
         };
-        let mut hidden = HiddenSquare::default();
-        let mut maybe_hidden = HiddenSquare::default();
+        let in_picture = |inside: &[bool]| edge.is_none_or(|index| inside[index]);
+        let cut_away = |inside: &[bool]| clipped_away || !clip.iter().all(|index| inside[*index]);
+        let mut search = HiddenSearch::default();
         let mut known = LastPiece::default();
         let mut found = Vec::new();
-        sweep(tile, &parts.paths, cell, work, |swept, work| {
+        sweep(tile, &parts.paths, cell, &[], work, |swept, work| {
             let (piece, inside) = match swept {
                 Swept::Piece(piece, inside) => (piece, inside),
-                Swept::BandEnd(low, high) => {
-                    answer.hidden |= hidden.end_band(low, high, work)?;
-                    answer.unclear |= maybe_hidden.end_band(low, high, work)?;
-                    return Ok(!answer.hidden);
-                }
+                Swept::BandEnd(low, high) => return search.end_band(low, high, &mut answer, work),
             };
             work.spend(1 + inside.len() / 16)?;
-            if edge.is_some_and(|index| !inside[index]) {
+            if !in_picture(inside) {
                 return Ok(true);
             }
-            if clipped_away || !clip.iter().all(|index| inside[*index]) {
-                hidden.add(piece);
-                maybe_hidden.add(piece);
-                return Ok(true);
-            }
-            let light = match known.answer(inside).flatten().filter(|_| !masked) {
-                Some(light) => light,
-                None => {
-                    work.spend(over.len())?;
-                    let varies = layers_over(&over, inside, piece, work, &mut found)?;
-                    let mut light = self.light_through(on_average(&found), around, work)?;
-                    if varies && light.1 <= MOSTLY_COVERED_LIGHT {
-                        // The edge of something that hides all under it runs
-                        // through this piece: more than half of it is covered.
-                        let darkest = found
-                            .iter()
-                            .map(|(layer, own)| (*layer, (own.most, own.most)));
-                        if self.light_through(darkest, around, work)?.1 <= HIDING_LIGHT + ROUNDING {
-                            light = (0.0, 0.0);
-                        }
-                    }
-                    known.keep(inside, Some(light));
-                    light
-                }
-            };
-            if light.1 <= HIDING_LIGHT + ROUNDING {
-                hidden.add(piece);
-                maybe_hidden.add(piece);
-                return Ok(true);
-            }
-            answer.may_show = true;
-            if light.0 <= SHOWING_LIGHT + ROUNDING || !clip_known {
-                maybe_hidden.add(piece);
+            let light = if cut_away(inside) {
+                (0.0, 0.0)
+            } else if let Some(seen) = known.answer(inside).filter(|_| !masked) {
+                seen.light
             } else {
-                answer.any_shows = true;
+                work.spend(over.len())?;
+                let light = if layers_over(&over, inside, piece, work, &mut found)? > 1 {
+                    let contrast = |_: &[(&Layer, Opacity)], _: &[f64]| Contrast::Certain;
+                    self.seen_by_sample(&[], &found, contrast, piece.area, around, work)?
+                        .light
+                } else {
+                    self.light_through(on_average(&found), around, work)?
+                };
+                known.keep(inside, Seen { share: 1.0, light });
+                light
+            };
+            search.add(piece, light, clip_known, &mut answer);
+            Ok(true)
+        })?;
+        if !masked || answer.hidden {
+            return Ok(answer);
+        }
+
+        // Once more at each sample of the masks: a solid strip can be narrower
+        // than the parts above.
+        let masks = || over.iter().filter_map(|layer| layer.mask.as_ref());
+        let (columns, rows) = sample_cuts(masks(), tile, work)?;
+        let mut search = HiddenSearch::default();
+        let mut last: Option<(Vec<bool>, Vec<f64>, (f64, f64))> = None;
+        let bands = (0.0, PICTURE_BAND);
+        sweep(tile, &parts.paths, bands, &rows, work, |swept, work| {
+            let (piece, inside) = match swept {
+                Swept::Piece(piece, inside) => (piece, inside),
+                Swept::BandEnd(low, high) => return search.end_band(low, high, &mut answer, work),
+            };
+            work.spend(1 + inside.len() / 16)?;
+            if !in_picture(inside) {
+                return Ok(true);
+            }
+            if cut_away(inside) {
+                search.add(piece, (0.0, 0.0), clip_known, &mut answer);
+                return Ok(true);
+            }
+            work.spend(over.len())?;
+            let covering: Vec<&Layer> = over.iter().filter(|layer| layer.covers(inside)).collect();
+            let y = 0.5 * (piece.area[2] + piece.area[3]);
+            // The cuts between its left and its right edge, which can be
+            // slanted.
+            let first = columns.partition_point(|x| *x <= piece.left.0.max(piece.left.1));
+            let end = columns.partition_point(|x| *x < piece.right.0.min(piece.right.1));
+            let cuts = columns.get(first..end).unwrap_or_default();
+            let mut left = piece.left;
+            for index in 0..=cuts.len() {
+                let right = cuts.get(index).map_or(piece.right, |x| (*x, *x));
+                let x = 0.25 * (left.0 + left.1 + right.0 + right.1);
+                work.spend(covering.len())?;
+                let same = last.as_ref().is_some_and(|(outlines, opacities, _)| {
+                    outlines == inside
+                        && covering
+                            .iter()
+                            .zip(opacities)
+                            .all(|(layer, own)| layer.opacity_at(x, y) == *own)
+                });
+                if !same {
+                    let opacities: Vec<f64> = covering
+                        .iter()
+                        .map(|layer| layer.opacity_at(x, y))
+                        .collect();
+                    let layers = covering
+                        .iter()
+                        .zip(&opacities)
+                        .map(|(layer, own)| (*layer, (*own, *own)));
+                    let light = self.light_through(layers, around, work)?;
+                    last = Some((inside.to_vec(), opacities, light));
+                }
+                let light = last.as_ref().map_or((0.0, 0.0), |last| last.2);
+                let part = Piece {
+                    left,
+                    right,
+                    area: [
+                        left.0.min(left.1),
+                        right.0.max(right.1),
+                        piece.area[2],
+                        piece.area[3],
+                    ],
+                    size: 0.0,
+                };
+                search.add(&part, light, clip_known, &mut answer);
+                left = right;
             }
             Ok(true)
         })?;
@@ -2653,6 +3072,43 @@ struct TileAnswer {
     hidden: bool,
     /// More than a thin strip may be hidden.
     unclear: bool,
+}
+
+/// The parts of a picture that are hidden, and those that may be.
+#[derive(Default)]
+struct HiddenSearch {
+    hidden: HiddenSquare,
+    maybe_hidden: HiddenSquare,
+}
+
+impl HiddenSearch {
+    /// Adds a part of the picture with the light on it, at least and at most.
+    fn add(&mut self, piece: &Piece, light: (f64, f64), clip_known: bool, answer: &mut TileAnswer) {
+        if light.1 <= HIDING_LIGHT + ROUNDING {
+            self.hidden.add(piece);
+            self.maybe_hidden.add(piece);
+            return;
+        }
+        answer.may_show = true;
+        if light.0 <= SHOWING_LIGHT + ROUNDING || !clip_known {
+            self.maybe_hidden.add(piece);
+        } else {
+            answer.any_shows = true;
+        }
+    }
+
+    /// Ends a band. `false` once something is hidden: that is the answer.
+    fn end_band(
+        &mut self,
+        low: f64,
+        high: f64,
+        answer: &mut TileAnswer,
+        work: &mut Work,
+    ) -> Result<bool> {
+        answer.hidden |= self.hidden.end_band(low, high, work)?;
+        answer.unclear |= self.maybe_hidden.end_band(low, high, work)?;
+        Ok(!answer.hidden)
+    }
 }
 
 /// Looks for a square of more than 1 pt among the pieces added to it: a

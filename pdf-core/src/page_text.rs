@@ -8,13 +8,23 @@
 //!
 //! # What a reader sees
 //!
-//! Each letter is judged by the middle of its box, a tenth in from each side
-//! (`page_visibility.rs`): how much of it lies inside every clip at once, and
-//! under nothing that is painted later and hides it. When less than a tenth
-//! of the middle can be seen the letter is hidden: it is left out and counted.
-//! When at least a tenth can be seen for certain it shows. Otherwise the
-//! answer depends on something the engine does not know, and the letter is
-//! unclear. One unclear letter makes the page unreadable: it has no text and
+//! Each letter is judged by the part where every letter has ink: a strip from
+//! its baseline to 0.4 font sizes above it, a fifth in from each side, or two
+//! fifths for thin letters such as `l` or a full stop. The strip follows turned
+//! text. When the font gives the letter's own outline, the middle of the
+//! outline's box is taken instead, and in vertical writing the middle of the
+//! letter's cell. `page_visibility.rs` works out how much of that part lies
+//! inside every clip at once, and under nothing that is painted later and
+//! hides it. When less than a fifth of the strip, or a tenth of the outline's
+//! middle, can be seen the letter is hidden: it is left out and counted. When
+//! that much can be seen for certain it shows. Otherwise the answer depends on
+//! something the engine does not know, and the letter is unclear.
+//!
+//! When the strip is hidden but the part above it, up to 0.6 font sizes, can
+//! still be seen, the letter shows if the rest of it is cut away. If the rest is
+//! covered, a capital, a digit or a letter with an ascender is unclear.
+//!
+//! One unclear letter makes the page unreadable: it has no text and
 //! the reason `visibility_unclear`. Letters that show nothing, such as spaces,
 //! never do this.
 //!
@@ -28,7 +38,8 @@
 //! patterns, shadings, dashed lines, other blend modes, active soft masks,
 //! masks that cannot be read, block letters such as U+2588, outlines and clips
 //! of too many points, and comments and form fields without a drawing of their
-//! own. Highlights, underlines, strike-outs, links and note icons without a
+//! own, and layers whose state cannot be told. Such a layer is either there or
+//! not, also when it lies behind a letter. Highlights, underlines, strike-outs, links and note icons without a
 //! drawing of their own, and hidden comments, cover nothing.
 //!
 //! The letters that are left out are counted as:
@@ -37,7 +48,8 @@
 //!   is painted through the letters), an opacity of up to 3%, letters under
 //!   1 pt, a zero horizontal scale or transform, optional content that is off
 //!   in the document's default configuration or that a viewer turns off
-//!   through `/AS` (a print-only layer), and letters in the colour of what is
+//!   through `/AS` (a print-only layer; one that only `/AS` turns on is
+//!   unclear), and letters in the colour of what is
 //!   directly behind them: their opacity times the largest difference in red,
 //!   green or blue is at most 0.03. Behind them are the plain fills and lines
 //!   painted before, on a white page. Letters drawn only as outlines are
@@ -73,7 +85,7 @@ use crate::page_find::{self, PhraseQuery, PhraseResult, PhraseSearch};
 use crate::page_images::ascii_85;
 use crate::page_reason::{PageFacts, PageReadReason, decide};
 use crate::page_visibility::{
-    Area, Blend, Cap, Clip, ClipShape, Colour, Group, Ink, Join, Judge, LetterLook,
+    Area, Blend, Cap, Clip, ClipShape, Colour, Group, Ink, InkPlace, Join, Judge, LetterLook,
     MAX_PATH_POINTS, Mask, Outline, Paint, PathOutline, Pen, PictureLook, Shape, area_of, common,
     is_faint,
 };
@@ -1008,6 +1020,9 @@ struct OptionalContent {
     /// Groups a viewer turns off by itself because of what they are for
     /// (`/AS`), such as layers that are only printed.
     off_in_viewer: BTreeSet<ObjectId>,
+    /// Groups that `/AS` turns on instead. Not every viewer follows it, so one
+    /// that is off otherwise may show or not.
+    on_in_viewer: BTreeSet<ObjectId>,
     base_off: bool,
 }
 
@@ -1017,6 +1032,7 @@ impl OptionalContent {
             on: BTreeSet::new(),
             off: BTreeSet::new(),
             off_in_viewer: BTreeSet::new(),
+            on_in_viewer: BTreeSet::new(),
             base_off: false,
         };
         let Some(default) = document
@@ -1056,10 +1072,10 @@ impl OptionalContent {
         config
     }
 
-    /// Applies the usage application dictionaries (`/AS`) for viewing. A
-    /// group whose usage says OFF in one of the named categories is turned
-    /// off. A group is never turned on this way, as not all viewers do that,
-    /// and what depends on the zoom, the language or the user is left alone.
+    /// Reads the usage application dictionaries (`/AS`) for viewing: the groups
+    /// whose usage says OFF in one of the named categories, and those where one
+    /// says ON. What depends on the zoom, the language or the user is left
+    /// alone.
     fn read_usage(&mut self, document: &Document, default: &Dictionary) {
         let Some(rules) = entry(document, default, b"AS").and_then(|object| object.as_array().ok())
         else {
@@ -1108,25 +1124,30 @@ impl OptionalContent {
                     .ok()
                     .and_then(|group| entry(document, group, b"Usage"))
                     .and_then(|object| object.as_dict().ok());
-                let off = usage.is_some_and(|usage| {
-                    categories.iter().any(|(category, state)| {
-                        entry(document, usage, category)
-                            .and_then(|object| object.as_dict().ok())
-                            .and_then(|category| entry(document, category, state))
-                            .and_then(|object| object.as_name().ok())
-                            == Some(b"OFF".as_slice())
+                let says = |wanted: &[u8]| {
+                    usage.is_some_and(|usage| {
+                        categories.iter().any(|(category, state)| {
+                            entry(document, usage, category)
+                                .and_then(|object| object.as_dict().ok())
+                                .and_then(|category| entry(document, category, state))
+                                .and_then(|object| object.as_name().ok())
+                                == Some(wanted)
+                        })
                     })
-                });
-                if off {
+                };
+                if says(b"OFF") {
                     self.off_in_viewer.insert(id);
+                } else if says(b"ON") {
+                    self.on_in_viewer.insert(id);
                 }
             }
         }
     }
 
-    /// Whether the layer `object` refers to is on. `None` when it is not a
-    /// layer, so that its state cannot be told.
-    fn layer(&self, document: &Document, object: &Object) -> Option<bool> {
+    /// Whether the layer `object` refers to is on. `None` when that cannot be
+    /// told: it is not a layer, or only viewers that follow `/AS` turn it on.
+    /// With `follows` false, the viewer does not turn layers off through `/AS`.
+    fn layer(&self, document: &Document, object: &Object, follows: bool) -> Option<bool> {
         let (id, resolved) = document.dereference(object).ok()?;
         let off = id.is_some_and(|id| self.off.contains(&id));
         let on = id.is_some_and(|id| self.on.contains(&id));
@@ -1138,10 +1159,16 @@ impl OptionalContent {
         if !is_layer {
             return None;
         }
-        if off || id.is_some_and(|id| self.off_in_viewer.contains(&id)) {
+        if id.is_some_and(|id| self.off_in_viewer.contains(&id)) && follows {
             return Some(false);
         }
-        Some(on || !self.base_off)
+        if !off && (on || !self.base_off) {
+            return Some(true);
+        }
+        if id.is_some_and(|id| self.on_in_viewer.contains(&id)) {
+            return None;
+        }
+        Some(false)
     }
 
     /// Whether an optional-content group or membership dictionary is visible.
@@ -1149,6 +1176,26 @@ impl OptionalContent {
     /// Every group and expression looked at is counted in `steps`; past the
     /// page's limit the answer means nothing and the page is refused.
     fn visible(&self, document: &Document, object: &Object, steps: &Cell<u64>) -> Option<bool> {
+        let shows = self.visible_in(document, object, true, steps)?;
+        // A layer that `/AS` turns off can turn another one on, by a rule such
+        // as `/Not`. A viewer that does not follow `/AS` then hides that one.
+        if shows
+            && !self.off_in_viewer.is_empty()
+            && self.visible_in(document, object, false, steps) != Some(true)
+        {
+            return None;
+        }
+        Some(shows)
+    }
+
+    /// The same for one kind of viewer: see [`Self::layer`] for `follows`.
+    fn visible_in(
+        &self,
+        document: &Document,
+        object: &Object,
+        follows: bool,
+        steps: &Cell<u64>,
+    ) -> Option<bool> {
         let (_, resolved) = document.dereference(object).ok()?;
         if matches!(resolved, Object::Null) {
             // The same as no entry at all.
@@ -1157,13 +1204,13 @@ impl OptionalContent {
         let dict = resolved.as_dict().ok()?;
         let kind = entry(document, dict, b"Type").and_then(|kind| kind.as_name().ok());
         if kind != Some(b"OCMD".as_slice()) {
-            return self.layer(document, object);
+            return self.layer(document, object, follows);
         }
         if let Ok(expression) = dict.get(b"VE") {
             let (_, resolved) = document.dereference(expression).ok()?;
             match resolved {
                 Object::Null => {}
-                Object::Array(_) => return self.expression(document, resolved, 1, steps),
+                Object::Array(_) => return self.expression(document, resolved, 1, follows, steps),
                 _ => return None,
             }
         }
@@ -1186,7 +1233,7 @@ impl OptionalContent {
                     Ok((_, Object::Null)) | Err(lopdf::Error::ObjectNotFound(_))
                 )
             })
-            .map(|group| self.layer(document, group))
+            .map(|group| self.layer(document, group, follows))
             .peekable();
         if states.peek().is_none() {
             return Some(true);
@@ -1209,6 +1256,7 @@ impl OptionalContent {
         document: &Document,
         object: &Object,
         depth: usize,
+        follows: bool,
         steps: &Cell<u64>,
     ) -> Option<bool> {
         if depth > MAX_VISIBILITY_DEPTH || !take_steps(steps, 1) {
@@ -1216,7 +1264,7 @@ impl OptionalContent {
         }
         let (_, resolved) = document.dereference(object).ok()?;
         let Object::Array(items) = resolved else {
-            return self.layer(document, object);
+            return self.layer(document, object, follows);
         };
         let (operator, operands) = items.split_first()?;
         let operator = document.dereference(operator).ok()?.1.as_name().ok()?;
@@ -1225,7 +1273,7 @@ impl OptionalContent {
         }
         let mut values = operands
             .iter()
-            .map(|item| self.expression(document, item, depth + 1, steps));
+            .map(|item| self.expression(document, item, depth + 1, follows, steps));
         match operator {
             b"And" => all_on(values),
             b"Or" => any_on(values),
@@ -1284,6 +1332,8 @@ pub(crate) struct ScannedGlyph {
     /// painted through it.
     clip_only: bool,
     pub(crate) bounds: BoxPts,
+    /// Where it is judged.
+    ink: InkPlace,
     pub(crate) visibility: GlyphVisibility,
     /// Start and length in [`PageScan::glyph_text`]; `None` when unmapped.
     text: Option<(u32, u32)>,
@@ -2816,7 +2866,8 @@ impl<'a> Scanner<'a> {
             clip: state.clip.clone(),
             alpha: painted.alpha,
             blend: state.blend,
-            solid: painted.solid && !state.soft_mask && self.unclear_layers == 0,
+            solid: painted.solid && !state.soft_mask,
+            unsure: self.unclear_layers > 0,
             colour: painted.colour,
             mask,
             group: state.group,
@@ -3007,6 +3058,7 @@ impl<'a> Scanner<'a> {
                         step_x: spacing * style.horizontal_scale,
                         step_y: 0.0,
                         local_box: [0.0, 0.0, 0.0, 0.0],
+                        own_outline: false,
                     }
                 } else {
                     rp::glyph_cell(&code, style, page_index)?
@@ -3078,6 +3130,14 @@ impl<'a> Scanner<'a> {
             let glyph_string = glyph_text.get(&key).map(String::as_str).filter(|text| {
                 !text.is_empty() && !text.chars().any(|c| c == '\0' || c == '\u{FFFD}')
             });
+            let ink = ink_place(
+                transform,
+                &cell,
+                style,
+                type3,
+                font.metrics.writing_mode(),
+                glyph_string,
+            );
             let mut seq = self.next_seq();
             let shown = !invisible_style && !too_small;
             if shown && glyph_string.is_some_and(is_block_letter) {
@@ -3146,6 +3206,7 @@ impl<'a> Scanner<'a> {
                 look,
                 clip_only: clip_only && !too_small,
                 bounds,
+                ink,
                 // What is painted over it, and what is behind it, is judged
                 // once the whole page is known.
                 visibility: if shown {
@@ -3182,7 +3243,7 @@ impl<'a> Scanner<'a> {
             let Some(look) = self.looks.get(glyph.look as usize) else {
                 continue;
             };
-            glyph.visibility = judge.letter(glyph.bounds, glyph.seq, look)?;
+            glyph.visibility = judge.letter(&glyph.ink, glyph.seq, look)?;
             if glyph.visibility == GlyphVisibility::Unclear
                 && glyph.text.is_some_and(|(start, length)| {
                     let (start, length) = (start as usize, length as usize);
@@ -3967,6 +4028,136 @@ fn is_blank_char(c: char) -> bool {
 
 fn is_blank(text: &str) -> bool {
     text.chars().all(is_blank_char)
+}
+
+/// The height of the strip above the baseline in which every letter has ink, in
+/// font sizes: a little less than a small x.
+const INK_HEIGHT: f64 = 0.4;
+/// The strip leaves out this share of a letter's width on each side. The ink of
+/// wide letters reaches at least that far, also in fonts of one width.
+const INK_SIDE: f64 = 0.2;
+/// The same for letters whose ink can be thin and in the middle, such as `l` or
+/// a full stop.
+const THIN_INK_SIDE: f64 = 0.4;
+/// A letter whose own outline is known, and one of vertical writing, are judged
+/// by their box without this share on each side.
+const OUTLINE_INSET: f64 = 0.1;
+const VERTICAL_INSET: f64 = 0.2;
+/// Letters are judged by an area at least this wide and high, in points.
+const LEAST_INK: f64 = 0.02;
+
+/// Where a letter is judged. `transform` takes text space to user space.
+fn ink_place(
+    transform: Matrix,
+    cell: &rp::GlyphCell,
+    style: &rp::TextStyle,
+    type3: bool,
+    writing_mode: rp::WritingMode,
+    text: Option<&str>,
+) -> InkPlace {
+    let [left, bottom, right, top] = cell.local_box;
+    let inset = |from: f64, to: f64, share: f64| {
+        let gap = share * (to - from);
+        (from + gap, to - gap)
+    };
+    let whole_box = |share: f64| (inset(left, right, share), inset(bottom, top, share));
+    // The top of the font above the baseline. It is below it in a font of
+    // negative size, which stands on its head. The size of a Type 3 font says
+    // nothing without its own matrix, which the box includes.
+    let height = match (type3, style.size < 0.0) {
+        (false, _) => style.size,
+        (true, false) => top - style.rise,
+        (true, true) => bottom - style.rise,
+    };
+    let (across, up, above) = if cell.own_outline {
+        let (across, up) = whole_box(OUTLINE_INSET);
+        (across, up, None)
+    } else if writing_mode == rp::WritingMode::Vertical {
+        let (across, up) = whole_box(VERTICAL_INSET);
+        (across, up, None)
+    } else if height * style.size <= 0.0 {
+        let (across, up) = whole_box(OUTLINE_INSET);
+        (across, up, None)
+    } else {
+        // The box of a Type 3 font is as wide as its widest letter: take the
+        // way to the next letter instead.
+        let step = cell.step_x - style.char_spacing * style.horizontal_scale;
+        let (from, to) = if type3 && step != 0.0 {
+            (step.min(0.0), step.max(0.0))
+        } else {
+            (left, right)
+        };
+        let (first, last) = ink_sides(text);
+        let across = (from + first * (to - from), to - last * (to - from));
+        let up = (style.rise, style.rise + INK_HEIGHT * height);
+        (across, up, Some(ink_reaches_higher(text)))
+    };
+    // A mark without a width of its own still has a place.
+    let widened = |(from, to): (f64, f64), scale: f64| {
+        let least = LEAST_INK / scale;
+        if (to - from).abs() < least {
+            let middle = 0.5 * (from + to);
+            (middle - 0.5 * least, middle + 0.5 * least)
+        } else {
+            (from, to)
+        }
+    };
+    let across = widened(across, transform.a.hypot(transform.b));
+    let up = widened(up, transform.c.hypot(transform.d));
+    let place = transform.concat(Matrix {
+        a: across.1 - across.0,
+        b: 0.0,
+        c: 0.0,
+        d: up.1 - up.0,
+        e: across.0,
+        f: up.0,
+    });
+    match above {
+        None => InkPlace::outline(place),
+        Some(reaches_higher) => InkPlace::strip(place, reaches_higher),
+    }
+}
+
+/// The shares of a letter's width, from the left and from the right, that are
+/// left out when its outline is not known.
+fn ink_sides(text: Option<&str>) -> (f64, f64) {
+    let mut chars = text.unwrap_or_default().chars();
+    let (Some(c), None) = (chars.next(), chars.next()) else {
+        return (INK_SIDE, INK_SIDE);
+    };
+    match c {
+        // These stand in the lower left part of a square, or in its middle.
+        '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}' => (0.1, 0.7),
+        'I' | 'J' | 'i' | 'j' | 'l' | '1' | '\u{CC}'..='\u{CF}' | '\u{EC}'..='\u{EF}' => {
+            (THIN_INK_SIDE, THIN_INK_SIDE)
+        }
+        c if c.is_alphanumeric() || is_blank_char(c) => (INK_SIDE, INK_SIDE),
+        _ => (THIN_INK_SIDE, THIN_INK_SIDE),
+    }
+}
+
+/// Whether a letter can have ink above the strip that a reader could still
+/// tell it by. Not so for small letters without an ascender, low signs and
+/// spaces. `true` when the letter is not known.
+fn ink_reaches_higher(text: Option<&str>) -> bool {
+    let Some(text) = text else {
+        return true;
+    };
+    !text.chars().all(|c| {
+        is_blank_char(c)
+            || matches!(
+                c,
+                'a' | 'c' | 'e' | 'g' | 'm'..='s' | 'u'..='z' | 'æ' | 'œ' | 'ı'
+                    | '.' | ',' | ':' | ';' | '_' | '-' | '+' | '=' | '<' | '>' | '~'
+                    | '\u{AB}' | '\u{AD}' | '\u{B7}' | '\u{BB}' | '\u{D7}'
+                    | '\u{2010}'..='\u{2015}' | '\u{2022}' | '\u{2026}' | '\u{2212}'
+                    | '\u{3001}' | '\u{3002}' | '\u{FF0C}' | '\u{FF0E}'
+                    // Greek and Cyrillic.
+                    | 'α' | 'γ' | 'ε' | 'η' | 'ι' | 'κ' | 'μ' | 'ν' | 'ο' | 'π'..='υ' | 'χ' | 'ω'
+                    | '\u{430}' | '\u{432}'..='\u{438}' | '\u{43A}'..='\u{443}'
+                    | '\u{445}'..='\u{44F}'
+            )
+    })
 }
 
 /// Letters that are blocks, such as U+2588: they can cover like a rectangle.

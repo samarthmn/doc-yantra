@@ -365,6 +365,9 @@ pub(crate) struct DecodedCode {
     is_space: bool,
     vertical: Option<VerticalMetric>,
     glyph_box: [f64; 4],
+    /// `glyph_box` is the box of this letter's own outline, not one that all
+    /// letters of the font share.
+    own_outline: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -486,11 +489,11 @@ impl FontMetrics {
                             format!("font has a negative width for character code {code}"),
                         ));
                     }
-                    let glyph_box = self
+                    let known_box = self
                         .glyph_boxes
                         .as_ref()
-                        .and_then(|boxes| boxes[usize::from(*code)])
-                        .unwrap_or([0.0, self.descent, width, self.ascent]);
+                        .and_then(|boxes| boxes[usize::from(*code)]);
+                    let glyph_box = known_box.unwrap_or([0.0, self.descent, width, self.ascent]);
                     visit(DecodedCode {
                         start,
                         end: start + 1,
@@ -498,6 +501,10 @@ impl FontMetrics {
                         is_space: *code == b' ',
                         vertical: None,
                         glyph_box,
+                        // A Type 3 letter without a box of its own has that of
+                        // the whole font.
+                        own_outline: known_box
+                            .is_some_and(|own| own[1] > self.descent || own[3] < self.ascent),
                     })?;
                 }
                 Ok(())
@@ -564,18 +571,15 @@ impl FontMetrics {
                         }
                         metric
                     });
+                    let known_box = self.cid_glyph_boxes.get(&cid).copied();
                     visit(DecodedCode {
                         start: offset,
                         end: offset + consumed,
                         width,
                         is_space,
                         vertical,
-                        glyph_box: self.cid_glyph_boxes.get(&cid).copied().unwrap_or([
-                            0.0,
-                            self.descent,
-                            width,
-                            self.ascent,
-                        ]),
+                        glyph_box: known_box.unwrap_or([0.0, self.descent, width, self.ascent]),
+                        own_outline: known_box.is_some(),
                     })?;
                     offset += consumed;
                 }
@@ -3062,6 +3066,7 @@ fn show_text(
             step_x,
             step_y,
             local_box,
+            ..
         } = glyph_cell(&code, &graphics.text, page_index)?;
         let transform = graphics.ctm.concat(text.matrix);
         let mut bounds = transform_glyph_box(transform, local_box, page_index)?;
@@ -3141,6 +3146,8 @@ pub(crate) struct GlyphCell {
     pub(crate) step_y: f64,
     /// `[left, bottom, right, top]` of the glyph box.
     pub(crate) local_box: [f64; 4],
+    /// That box is the one of the letter's own outline.
+    pub(crate) own_outline: bool,
 }
 
 pub(crate) fn glyph_cell(
@@ -3207,6 +3214,7 @@ pub(crate) fn glyph_cell(
             glyph_left.max(glyph_right),
             lower.max(upper),
         ],
+        own_outline: code.own_outline,
     })
 }
 

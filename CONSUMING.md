@@ -236,24 +236,44 @@ The Node and browser builds export `page_text(pdf, options_json)`,
 #### What counts as visible
 
 Text is read with the same font decoding as redaction, and only what a reader
-sees is returned. For each letter the engine takes the middle of its box and
-works out how much of it lies inside every clipping path at once and under
-nothing painted later. "Painted later" means fills, lines, pictures, forms and
-comments, with their real outlines, all together.
+sees is returned. Each letter is judged by the part where every letter has ink:
+a strip from its baseline to 0.4 font sizes above it, without the outer fifth on
+each side (two fifths for thin letters such as `l` or a full stop). So a bar
+that just covers the ink of a word hides it. The strip follows turned text. When
+the font gives the outline of the letter, the engine takes the middle of the
+outline's own box instead, and in vertical writing the middle of the letter's
+cell.
 
-- **Hidden:** less than a tenth can be seen. The letter is left out and counted
-  in `leftOut` (`clipped`, `covered` or, off the page, `outsidePage`).
-- **Shown:** at least a tenth can be seen for certain.
+The engine works out how much of that part lies inside every clipping path at
+once and under nothing painted later. "Painted later" means fills, lines,
+pictures, forms and comments, with their real outlines, all together.
+
+- **Hidden:** less than a fifth of the strip can be seen, or less than a tenth of
+  the middle of the outline. The letter is left out and counted in `leftOut`
+  (`clipped`, `covered` or, off the page, `outsidePage`).
+- **Shown:** at least that much can be seen for certain.
 - **Unclear:** it depends on something the engine does not know exactly. One
   unclear letter makes the whole page unreadable: `text` is empty and the
   reason is `visibility_unclear`. Spaces never do this.
 
+When the strip is hidden, the engine also looks at the part above it, up to 0.6
+font sizes. If that part can still be seen and the rest of the letter is cut
+away, the letter is shown. If the rest is covered, a capital, a digit or a letter
+such as `d` or `t` is unclear: the engine does not know how high the font's
+letters are.
+
 What is painted on top may let light through. A highlighter does, a black box
 does not. At most 10% light hides a letter, more than 30% shows it, and
-anything between is unclear. Under a picture with a mask, the average of the
-mask over each small part of the letter counts. Patterns, shadings, unusual
-blend modes, masks the engine cannot read and layers whose state it cannot tell
-are unclear too.
+anything between is unclear. Under pictures with masks, the light is worked out
+at each sample of the masks, and its average over each small part of the letter
+counts. Patterns, shadings, unusual blend modes, masks the engine cannot read
+and layers whose state it cannot tell are unclear too.
+
+A layer is off when the document says so, or when a viewer turns it off by the
+document's `/AS` rules. Not every viewer follows these rules. So a layer that
+only they turn on is one whose state the engine cannot tell. When such a layer
+lies behind a letter that would stand out only with it, or only without it, the
+letter is unclear. A letter on a pattern or a picture counts as standing out.
 
 These letters are hidden as well, and counted as `invisible`: text drawn
 invisibly or fully transparent, letters under 1 pt, layers that a viewer
