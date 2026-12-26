@@ -5,10 +5,11 @@
 //! clipping it was painted under and how much light it lets through. A letter
 //! is judged by the strip above its baseline in which every letter has ink, or
 //! by the middle of its own outline's box when the font gives one
-//! ([`InkPlace`]). The outlines that cross that area are swept together: it is cut into horizontal bands at every height where
-//! an edge starts, ends or crosses another edge, so that within a band no two
-//! edges change order. Each piece between two edges is then wholly inside or
-//! outside every outline, and the visible pieces are added up.
+//! ([`InkPlace`]). The outlines that cross that area are swept together: it is
+//! cut into horizontal bands at every height where an edge starts, ends or
+//! crosses another edge, so that within a band no two edges change order. Each
+//! piece between two edges is then wholly inside or outside every outline, and
+//! the visible pieces are added up.
 //!
 //! Two areas are added up for each letter: what a reader sees *for certain*,
 //! and what a reader *may* see when everything the engine does not know turns
@@ -47,6 +48,17 @@ const HIGHER_INK: f64 = 0.5;
 /// A reader may still tell a letter by its upper part when at least this share
 /// of the part above the strip can be seen.
 const SHOWING_HIGHER: f64 = 0.25;
+/// Where a line that is cut off at the bottom still shows the tops of its small
+/// letters, in heights of the strip.
+const SMALL_TOPS: (f64, f64) = (1.0, 1.125);
+/// Such a line is read when at least this share of those tops can be seen.
+const SHOWING_TOPS: f64 = 0.5;
+/// The lowest part of a line, and the part above its small letters. When more of
+/// the first is cut away, the line is cut off at the bottom.
+const LINE_FOOT: (f64, f64) = (-0.25, 0.25);
+const LINE_HEAD: (f64, f64) = (1.125, 2.5);
+/// The share of the line's foot, next to that of its head, that may be missing.
+const FOOT_CUT: f64 = 0.1;
 /// Layers that together pass at most this much light hide what is under them.
 const HIDING_LIGHT: f64 = 0.1;
 /// Layers that together pass more light than this let it show. Between the
@@ -1577,7 +1589,7 @@ pub(crate) struct LetterLook {
 /// Where on the page a letter is judged.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct InkPlace {
-    /// The unit square to the area looked at, its lower side along the baseline.
+    /// The unit square to the area looked at.
     matrix: Matrix,
     kind: InkKind,
 }
@@ -1585,7 +1597,11 @@ pub(crate) struct InkPlace {
 #[derive(Debug, Clone, Copy)]
 enum InkKind {
     /// The middle of the letter's own box.
-    Outline,
+    Outline {
+        /// The strip of [`Self::Strip`] at this letter, which says how much of
+        /// its line is cut off. `None` in vertical writing.
+        line: Option<Matrix>,
+    },
     /// The strip above the baseline in which every letter has ink.
     Strip {
         /// The letter can have ink above it that a reader could tell it by.
@@ -1594,10 +1610,10 @@ enum InkKind {
 }
 
 impl InkPlace {
-    pub(crate) fn outline(matrix: Matrix) -> Self {
+    pub(crate) fn outline(matrix: Matrix, line: Option<Matrix>) -> Self {
         Self {
             matrix,
-            kind: InkKind::Outline,
+            kind: InkKind::Outline { line },
         }
     }
 
@@ -1607,12 +1623,23 @@ impl InkPlace {
             kind: InkKind::Strip { reaches_higher },
         }
     }
+}
 
-    /// The corners of the area between two heights, 0 being its lower side and
-    /// 1 its upper one.
-    fn corners(&self, low: f64, high: f64) -> [Point; 4] {
-        [(0.0, low), (1.0, low), (1.0, high), (0.0, high)].map(|(x, y)| self.matrix.point(x, y))
+/// The corners of the area between two heights, 0 being the lower side of the
+/// unit square under `matrix` and 1 its upper one.
+fn corners_between(matrix: Matrix, (low, high): (f64, f64)) -> [Point; 4] {
+    [(0.0, low), (1.0, low), (1.0, high), (0.0, high)].map(|(x, y)| matrix.point(x, y))
+}
+
+/// The edges of the area between four `corners`, as an index in `parts`, unless
+/// it is upright and so the area of `parts` itself.
+fn own_edges(corners: &[Point; 4], parts: &mut Parts, work: &mut Work) -> Result<Option<usize>> {
+    if polygon_size(corners) >= size(parts.area) * (1.0 - ROUNDING) {
+        return Ok(None);
     }
+    let shape = Outline::new(ClipRule::NonZero, vec![corners.to_vec()]);
+    let part = shape.part(parts.area, work)?;
+    Ok(parts.add(part).flatten())
 }
 
 /// One layer over or under what is judged.
@@ -2474,27 +2501,128 @@ impl<'a> Judge<'a> {
         work: &mut Work,
     ) -> Result<GlyphVisibility> {
         use GlyphVisibility::{Clipped, OutsidePage, Unclear, Visible};
-        let whole = place.corners(0.0, 1.0);
-        let InkKind::Strip { reaches_higher } = place.kind else {
-            return self.judge_letter(whole, SHOWING_OUTLINE, seq, look, work);
+        let whole = (0.0, 1.0);
+        let reaches_higher = match place.kind {
+            InkKind::Strip { reaches_higher } => reaches_higher,
+            InkKind::Outline { line } => {
+                if let Some(line) = line
+                    && self.is_cut_off(line, &look.clip, work)?
+                {
+                    let strip = corners_between(line, whole);
+                    let strip = self.judge_letter(strip, SHOWING_STRIP, seq, look, work)?;
+                    return self.judge_cut_off(line, strip, seq, look, work);
+                }
+                let own = corners_between(place.matrix, whole);
+                return self.judge_letter(own, SHOWING_OUTLINE, seq, look, work);
+            }
         };
-        let strip = self.judge_letter(whole, SHOWING_STRIP, seq, look, work)?;
-        let cut = matches!(strip, Clipped | OutsidePage);
-        if matches!(strip, Visible | Unclear) || !(cut || reaches_higher) {
+        let strip = corners_between(place.matrix, whole);
+        let strip = self.judge_letter(strip, SHOWING_STRIP, seq, look, work)?;
+        if strip == Visible {
             return Ok(strip);
         }
-        // The upper part of a letter may still show. When the rest is cut away,
-        // as in the last line of a table cell, what is left is read. When it is
-        // covered, that may be a bar that only leaves out where this font has no
-        // ink, so it cannot be told.
-        let higher = place.corners(1.0, 1.0 + HIGHER_INK);
+        if self.is_cut_off(place.matrix, &look.clip, work)? {
+            return self.judge_cut_off(place.matrix, strip, seq, look, work);
+        }
+        if !reaches_higher || matches!(strip, Unclear | Clipped | OutsidePage) {
+            return Ok(strip);
+        }
+        // The upper part of a letter may still show. What covers the rest may be
+        // a bar that only leaves out where this font has no ink, so it cannot be
+        // told.
+        let higher = corners_between(place.matrix, (1.0, 1.0 + HIGHER_INK));
         Ok(
             match self.judge_letter(higher, SHOWING_HIGHER, seq, look, work)? {
-                Visible if cut => Visible,
                 Visible | Unclear => Unclear,
                 _ => strip,
             },
         )
+    }
+
+    /// Judges a letter of a line that is cut off at the bottom, such as the last
+    /// one in a table cell. All letters of the line get the same answer: it is
+    /// read as long as its small letters show. What covers the rest is most often
+    /// the border of the cell, so it never makes the letter unclear. `strip` is
+    /// the answer for the strip.
+    fn judge_cut_off(
+        &mut self,
+        line: Matrix,
+        strip: GlyphVisibility,
+        seq: u64,
+        look: &LetterLook,
+        work: &mut Work,
+    ) -> Result<GlyphVisibility> {
+        use GlyphVisibility::{Clipped, Unclear, Visible};
+        if strip == Visible {
+            return Ok(strip);
+        }
+        let tops = corners_between(line, SMALL_TOPS);
+        let tops = self.judge_letter(tops, SHOWING_TOPS, seq, look, work)?;
+        if tops == Visible {
+            return Ok(tops);
+        }
+        if strip != Unclear && tops != Unclear {
+            return Ok(strip);
+        }
+        // It is still unclear when that lies in the letter itself.
+        work.spend(look.clip.depth)?;
+        let unclear = look.unclear
+            || look
+                .clip
+                .nodes()
+                .any(|node| !matches!(node.shape, ClipShape::Path(_)))
+            || self
+                .groups_around(look.group)
+                .iter()
+                .any(|group| self.groups[*group].masked);
+        Ok(match (unclear, strip) {
+            (true, _) => Unclear,
+            (false, Unclear) => Clipped,
+            (false, _) => strip,
+        })
+    }
+
+    /// Whether clipping or the edge of the page cuts off a line at the bottom.
+    /// `line` is the strip at one of its letters.
+    fn is_cut_off(&self, line: Matrix, clip: &Clip, work: &mut Work) -> Result<bool> {
+        let foot = self.share_inside(&corners_between(line, LINE_FOOT), clip, work)?;
+        if foot >= 1.0 - FOOT_CUT {
+            return Ok(false);
+        }
+        let head = self.share_inside(&corners_between(line, LINE_HEAD), clip, work)?;
+        // A letter that is cut at the side misses as much of both.
+        Ok(foot < head * (1.0 - FOOT_CUT))
+    }
+
+    /// The share of the area between four `corners` that is on the page and inside
+    /// `clip`.
+    fn share_inside(&self, corners: &[Point; 4], clip: &Clip, work: &mut Work) -> Result<f64> {
+        work.spend(1)?;
+        let area = bounds_of(*corners);
+        if clip.chain.is_none() && holds(self.page, area) && clip.cut(area) == Some(area) {
+            return Ok(1.0);
+        }
+        let mut parts = Parts::new(area);
+        let edge = own_edges(corners, &mut parts, work)?;
+        let mut indexes: Vec<usize> = edge.into_iter().collect();
+        match parts.add(box_part(self.page, area)) {
+            None => return Ok(0.0),
+            Some(index) => indexes.extend(index),
+        }
+        if parts.add_clip(clip, &mut indexes, work)?.is_none() {
+            return Ok(0.0);
+        }
+        let mut inside_all = 0.0;
+        sweep(area, &parts.paths, (0.0, 0.0), &[], work, |swept, work| {
+            if let Swept::Piece(piece, inside) = swept {
+                work.spend(1 + inside.len() / 16)?;
+                if indexes.iter().all(|index| inside[*index]) {
+                    inside_all += piece.size;
+                }
+            }
+            Ok(true)
+        })?;
+        Ok(inside_all / polygon_size(corners))
     }
 
     /// Judges the area between four `corners`. It shows when at least the share
@@ -2554,12 +2682,7 @@ impl<'a> Judge<'a> {
         };
 
         let mut parts = Parts::new(area);
-        // The edges of the area itself, unless it is upright.
-        let mut edge = None;
-        if whole < size(area) * (1.0 - ROUNDING) {
-            let shape = Outline::new(ClipRule::NonZero, vec![corners.to_vec()]);
-            edge = parts.add(shape.part(area, work)?).flatten();
-        }
+        let edge = own_edges(&corners, &mut parts, work)?;
         // Its clipping, the page box included.
         let mut clip = Vec::new();
         match parts.add(box_part(self.page, area)) {

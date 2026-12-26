@@ -140,7 +140,8 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   the middle of its outline's box when the font gives the outline. It is left out
   when less than a fifth of that strip, or a tenth of that middle, can be seen,
   inside every clip at once and under everything painted later (fills, lines,
-  pictures, forms and comments). It is also left out when it is invisible, under 1 pt, on a
+  pictures, forms and comments). A line that is cut off at the bottom is read as
+  long as its small letters show, and left out as a whole after that. A letter is also left out when it is invisible, under 1 pt, on a
   switched-off layer, or in the colour of what is directly behind it. When the
   engine cannot tell (patterns, shadings, unusual blend modes, unreadable
   masks, layers whose state is not clear), the page gives no text and the reason `visibility_unclear`; the other

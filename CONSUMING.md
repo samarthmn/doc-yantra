@@ -256,11 +256,14 @@ pictures, forms and comments, with their real outlines, all together.
   unclear letter makes the whole page unreadable: `text` is empty and the
   reason is `visibility_unclear`. Spaces never do this.
 
-When the strip is hidden, the engine also looks at the part above it, up to 0.6
-font sizes. If that part can still be seen and the rest of the letter is cut
-away, the letter is shown. If the rest is covered, a capital, a digit or a letter
-such as `d` or `t` is unclear: the engine does not know how high the font's
-letters are.
+When the strip is covered but the part above it, up to 0.6 font sizes, can still
+be seen, a capital, a digit or a letter such as `d` or `t` is unclear: the engine
+does not know how high the font's letters are.
+
+A line that is cut off at the bottom, for example in a table cell, is judged by
+its small letters. It is read as long as they show, up to about 0.45 font sizes
+above the baseline. Once they are cut away, the whole line is left out, capitals
+and digits too. The border of the cell never makes such a line unclear.
 
 What is painted on top may let light through. A highlighter does, a black box
 does not. At most 10% light hides a letter, more than 30% shows it, and

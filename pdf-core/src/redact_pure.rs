@@ -427,6 +427,12 @@ impl FontMetrics {
         )
     }
 
+    /// The height of its letters above the baseline, in thousandths of the text
+    /// size: that of the highest letter in a Type 3 font.
+    pub(crate) fn ascent(&self) -> f64 {
+        self.ascent
+    }
+
     pub(crate) fn writing_mode(&self) -> WritingMode {
         match &self.widths {
             FontWidths::Simple { .. } => WritingMode::Horizontal,

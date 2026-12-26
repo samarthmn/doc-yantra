@@ -20,9 +20,14 @@
 //! that much can be seen for certain it shows. Otherwise the answer depends on
 //! something the engine does not know, and the letter is unclear.
 //!
-//! When the strip is hidden but the part above it, up to 0.6 font sizes, can
-//! still be seen, the letter shows if the rest of it is cut away. If the rest is
-//! covered, a capital, a digit or a letter with an ascender is unclear.
+//! When the strip is covered but the part above it, up to 0.6 font sizes, can
+//! still be seen, a capital, a digit or a letter with an ascender is unclear.
+//!
+//! A line that is cut off at the bottom, as in a table cell, is judged by its
+//! small letters, also when the font gives outlines: every letter of it shows
+//! as long as the strip or the part just above it, up to 0.45 font sizes, does.
+//! Otherwise all are left out. What covers such a line, most often the border of
+//! the cell, never makes it unclear.
 //!
 //! One unclear letter makes the page unreadable: it has no text and
 //! the reason `visibility_unclear`. Letters that show nothing, such as spaces,
@@ -3130,14 +3135,7 @@ impl<'a> Scanner<'a> {
             let glyph_string = glyph_text.get(&key).map(String::as_str).filter(|text| {
                 !text.is_empty() && !text.chars().any(|c| c == '\0' || c == '\u{FFFD}')
             });
-            let ink = ink_place(
-                transform,
-                &cell,
-                style,
-                type3,
-                font.metrics.writing_mode(),
-                glyph_string,
-            );
+            let ink = ink_place(transform, &cell, style, &font.metrics, glyph_string);
             let mut seq = self.next_seq();
             let shown = !invisible_style && !too_small;
             if shown && glyph_string.is_some_and(is_block_letter) {
@@ -4051,47 +4049,25 @@ fn ink_place(
     transform: Matrix,
     cell: &rp::GlyphCell,
     style: &rp::TextStyle,
-    type3: bool,
-    writing_mode: rp::WritingMode,
+    metrics: &rp::FontMetrics,
     text: Option<&str>,
 ) -> InkPlace {
+    let type3 = metrics.is_type3();
     let [left, bottom, right, top] = cell.local_box;
     let inset = |from: f64, to: f64, share: f64| {
         let gap = share * (to - from);
         (from + gap, to - gap)
     };
-    let whole_box = |share: f64| (inset(left, right, share), inset(bottom, top, share));
-    // The top of the font above the baseline. It is below it in a font of
-    // negative size, which stands on its head. The size of a Type 3 font says
-    // nothing without its own matrix, which the box includes.
-    let height = match (type3, style.size < 0.0) {
-        (false, _) => style.size,
-        (true, false) => top - style.rise,
-        (true, true) => bottom - style.rise,
-    };
-    let (across, up, above) = if cell.own_outline {
-        let (across, up) = whole_box(OUTLINE_INSET);
-        (across, up, None)
-    } else if writing_mode == rp::WritingMode::Vertical {
-        let (across, up) = whole_box(VERTICAL_INSET);
-        (across, up, None)
-    } else if height * style.size <= 0.0 {
-        let (across, up) = whole_box(OUTLINE_INSET);
-        (across, up, None)
+    // The font size, negative in a font that stands on its head. That of a Type 3
+    // font says nothing without its own matrix: take its highest letter instead.
+    let height = if type3 {
+        metrics.ascent() / 1000.0 * style.size
     } else {
-        // The box of a Type 3 font is as wide as its widest letter: take the
-        // way to the next letter instead.
-        let step = cell.step_x - style.char_spacing * style.horizontal_scale;
-        let (from, to) = if type3 && step != 0.0 {
-            (step.min(0.0), step.max(0.0))
-        } else {
-            (left, right)
-        };
-        let (first, last) = ink_sides(text);
-        let across = (from + first * (to - from), to - last * (to - from));
-        let up = (style.rise, style.rise + INK_HEIGHT * height);
-        (across, up, Some(ink_reaches_higher(text)))
+        style.size
     };
+    let upright = metrics.writing_mode() == rp::WritingMode::Horizontal;
+    let has_line = upright && height * style.size > 0.0;
+    let strip = (style.rise, style.rise + INK_HEIGHT * height);
     // A mark without a width of its own still has a place.
     let widened = |(from, to): (f64, f64), scale: f64| {
         let least = LEAST_INK / scale;
@@ -4102,20 +4078,39 @@ fn ink_place(
             (from, to)
         }
     };
-    let across = widened(across, transform.a.hypot(transform.b));
-    let up = widened(up, transform.c.hypot(transform.d));
-    let place = transform.concat(Matrix {
-        a: across.1 - across.0,
-        b: 0.0,
-        c: 0.0,
-        d: up.1 - up.0,
-        e: across.0,
-        f: up.0,
-    });
-    match above {
-        None => InkPlace::outline(place),
-        Some(reaches_higher) => InkPlace::strip(place, reaches_higher),
+    let place = |across: (f64, f64), up: (f64, f64)| {
+        let across = widened(across, transform.a.hypot(transform.b));
+        let up = widened(up, transform.c.hypot(transform.d));
+        transform.concat(Matrix {
+            a: across.1 - across.0,
+            b: 0.0,
+            c: 0.0,
+            d: up.1 - up.0,
+            e: across.0,
+            f: up.0,
+        })
+    };
+    if cell.own_outline || !has_line {
+        let share = if upright {
+            OUTLINE_INSET
+        } else {
+            VERTICAL_INSET
+        };
+        let across = inset(left, right, share);
+        let own = place(across, inset(bottom, top, share));
+        return InkPlace::outline(own, has_line.then(|| place(across, strip)));
     }
+    // The box of a Type 3 font is as wide as its widest letter: take the way to
+    // the next letter instead.
+    let step = cell.step_x - style.char_spacing * style.horizontal_scale;
+    let (from, to) = if type3 && step != 0.0 {
+        (step.min(0.0), step.max(0.0))
+    } else {
+        (left, right)
+    };
+    let (first, last) = ink_sides(text);
+    let across = (from + first * (to - from), to - last * (to - from));
+    InkPlace::strip(place(across, strip), ink_reaches_higher(text))
 }
 
 /// The shares of a letter's width, from the left and from the right, that are
