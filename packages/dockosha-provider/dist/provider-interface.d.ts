@@ -167,9 +167,9 @@ export interface PageText {
          * that is switched off, or in the colour of what is behind it.
          */
         invisible: number;
-        /** Less than a tenth of it lies inside all clipping paths at once. */
+        /** Too little of its ink lies inside all clipping paths at once. */
         clipped: number;
-        /** Less than a tenth of it can be seen under what is painted later. */
+        /** Too little of its ink can be seen under what is painted later. */
         covered: number;
         outsidePage: number;
         unmapped: number;
