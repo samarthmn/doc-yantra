@@ -26,7 +26,9 @@
 //! A line that is cut off at the bottom, as in a table cell, is judged by its
 //! small letters, also when the font gives outlines: every letter of it shows
 //! as long as the strip or the part just above it, up to 0.45 font sizes, does.
-//! Otherwise all are left out. What covers such a line, most often the border of
+//! Otherwise all are left out. Letters of Arabic, Syriac, Mandaic, N'Ko and Thaana
+//! can be lower than that: in such a line they are left out once it is cut higher
+//! than about 0.25 font sizes. What covers such a line, most often the border of
 //! the cell, never makes it unclear.
 //!
 //! One unclear letter makes the page unreadable: it has no text and
@@ -84,6 +86,7 @@ use std::rc::Rc;
 use flate2::{Decompress, FlushDecompress, Status};
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
+use unicode_normalization::char::is_combining_mark;
 
 use crate::error::{PdfCoreError, Result};
 use crate::page_find::{self, PhraseQuery, PhraseResult, PhraseSearch};
@@ -4098,7 +4101,8 @@ fn ink_place(
         };
         let across = inset(left, right, share);
         let own = place(across, inset(bottom, top, share));
-        return InkPlace::outline(own, has_line.then(|| place(across, strip)));
+        let line = has_line.then(|| place(across, strip));
+        return InkPlace::outline(own, line, is_low_script(text));
     }
     // The box of a Type 3 font is as wide as its widest letter: take the way to
     // the next letter instead.
@@ -4110,7 +4114,30 @@ fn ink_place(
     };
     let (first, last) = ink_sides(text);
     let across = (from + first * (to - from), to - last * (to - from));
-    InkPlace::strip(place(across, strip), ink_reaches_higher(text))
+    InkPlace::strip(
+        place(across, strip),
+        ink_reaches_higher(text),
+        is_low_script(text),
+    )
+}
+
+/// Whether a letter, or a mark on one, is of a script in which many letters are
+/// lower than a small x: Arabic, Syriac, Mandaic, N'Ko or Thaana. Not so for the
+/// digits and signs of these scripts.
+fn is_low_script(text: Option<&str>) -> bool {
+    text.unwrap_or_default().chars().any(|c| {
+        matches!(
+            c,
+            // Arabic, Syriac, Arabic Supplement, Thaana, N'Ko.
+            '\u{600}'..='\u{7FF}'
+                // Mandaic, Syriac Supplement, Arabic Extended-B and -A.
+                | '\u{840}'..='\u{8FF}'
+                // The joined forms of Arabic, and Arabic Extended-C.
+                | '\u{FB50}'..='\u{FDFF}'
+                | '\u{FE70}'..='\u{FEFC}'
+                | '\u{10EC0}'..='\u{10EFF}'
+        ) && (c.is_alphabetic() || is_combining_mark(c))
+    })
 }
 
 /// The shares of a letter's width, from the left and from the right, that are

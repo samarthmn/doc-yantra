@@ -263,7 +263,9 @@ does not know how high the font's letters are.
 A line that is cut off at the bottom, for example in a table cell, is judged by
 its small letters. It is read as long as they show, up to about 0.45 font sizes
 above the baseline. Once they are cut away, the whole line is left out, capitals
-and digits too. The border of the cell never makes such a line unclear.
+and digits too. Many letters of Arabic, Syriac, Mandaic, N'Ko and Thaana are
+lower, so these scripts are read only up to about 0.25 font sizes; numbers and
+Latin words in the same line follow the first limit. The border of the cell never makes such a line unclear.
 
 What is painted on top may let light through. A highlighter does, a black box
 does not. At most 10% light hides a letter, more than 30% shows it, and

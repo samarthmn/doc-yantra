@@ -53,6 +53,12 @@ const SHOWING_HIGHER: f64 = 0.25;
 const SMALL_TOPS: (f64, f64) = (1.0, 1.125);
 /// Such a line is read when at least this share of those tops can be seen.
 const SHOWING_TOPS: f64 = 0.5;
+/// The part of a cut-off line that tells whether letters of a low script such as
+/// Arabic still show, in heights of the strip. Many of them end not far above it.
+const LOW_LETTERS: (f64, f64) = (0.0, 0.6875);
+/// They are read when at least this share of that part can be seen: when the line
+/// is cut no higher than about 0.25 font sizes above the baseline.
+const SHOWING_LOW_LETTERS: f64 = 0.09;
 /// The lowest part of a line, and the part above its small letters. When more of
 /// the first is cut away, the line is cut off at the bottom.
 const LINE_FOOT: (f64, f64) = (-0.25, 0.25);
@@ -1592,6 +1598,8 @@ pub(crate) struct InkPlace {
     /// The unit square to the area looked at.
     matrix: Matrix,
     kind: InkKind,
+    /// The letter is of a script whose letters can be lower than a small x.
+    low_script: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1610,17 +1618,19 @@ enum InkKind {
 }
 
 impl InkPlace {
-    pub(crate) fn outline(matrix: Matrix, line: Option<Matrix>) -> Self {
+    pub(crate) fn outline(matrix: Matrix, line: Option<Matrix>, low_script: bool) -> Self {
         Self {
             matrix,
             kind: InkKind::Outline { line },
+            low_script,
         }
     }
 
-    pub(crate) fn strip(matrix: Matrix, reaches_higher: bool) -> Self {
+    pub(crate) fn strip(matrix: Matrix, reaches_higher: bool, low_script: bool) -> Self {
         Self {
             matrix,
             kind: InkKind::Strip { reaches_higher },
+            low_script,
         }
     }
 }
@@ -2510,7 +2520,7 @@ impl<'a> Judge<'a> {
                 {
                     let strip = corners_between(line, whole);
                     let strip = self.judge_letter(strip, SHOWING_STRIP, seq, look, work)?;
-                    return self.judge_cut_off(line, strip, seq, look, work);
+                    return self.judge_cut_off(line, place.low_script, strip, seq, look, work);
                 }
                 let own = corners_between(place.matrix, whole);
                 return self.judge_letter(own, SHOWING_OUTLINE, seq, look, work);
@@ -2518,13 +2528,13 @@ impl<'a> Judge<'a> {
         };
         let strip = corners_between(place.matrix, whole);
         let strip = self.judge_letter(strip, SHOWING_STRIP, seq, look, work)?;
-        if strip == Visible {
+        if strip == Visible && !place.low_script {
             return Ok(strip);
         }
         if self.is_cut_off(place.matrix, &look.clip, work)? {
-            return self.judge_cut_off(place.matrix, strip, seq, look, work);
+            return self.judge_cut_off(place.matrix, place.low_script, strip, seq, look, work);
         }
-        if !reaches_higher || matches!(strip, Unclear | Clipped | OutsidePage) {
+        if !reaches_higher || matches!(strip, Visible | Unclear | Clipped | OutsidePage) {
             return Ok(strip);
         }
         // The upper part of a letter may still show. What covers the rest may be
@@ -2541,10 +2551,35 @@ impl<'a> Judge<'a> {
 
     /// Judges a letter of a line that is cut off at the bottom, such as the last
     /// one in a table cell. All letters of the line get the same answer: it is
-    /// read as long as its small letters show. What covers the rest is most often
-    /// the border of the cell, so it never makes the letter unclear. `strip` is
-    /// the answer for the strip.
+    /// read as long as its small letters show. Only letters of a low script are
+    /// left out earlier. What covers the rest is most often the border of the
+    /// cell, so it never makes the letter unclear. `strip` is the answer for the
+    /// strip.
     fn judge_cut_off(
+        &mut self,
+        line: Matrix,
+        low_script: bool,
+        strip: GlyphVisibility,
+        seq: u64,
+        look: &LetterLook,
+        work: &mut Work,
+    ) -> Result<GlyphVisibility> {
+        use GlyphVisibility::{Clipped, Unclear, Visible};
+        let found = self.judge_small_letters(line, strip, seq, look, work)?;
+        if found != Visible || !low_script {
+            return Ok(found);
+        }
+        let low = corners_between(line, LOW_LETTERS);
+        Ok(
+            match self.judge_letter(low, SHOWING_LOW_LETTERS, seq, look, work)? {
+                Unclear => Clipped,
+                low => low,
+            },
+        )
+    }
+
+    /// Judges a letter of a cut-off line by whether its small letters show.
+    fn judge_small_letters(
         &mut self,
         line: Matrix,
         strip: GlyphVisibility,
