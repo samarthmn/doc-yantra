@@ -1,4 +1,5 @@
 import { type DocumentProcessingProvider } from "./provider-interface.js";
+export type { PageImageInfo, PageImages, PageImagesResult, PageReadReason, PageText, PageTextOptions, PageTextResult, PhraseLine, PhrasePlace, PhraseQuery, PhraseResult, } from "./provider-interface.js";
 export { syncBrowserAssets } from "./sync-browser-assets.js";
 export type { SyncBrowserAssetsOptions } from "./sync-browser-assets.js";
 export { createPdfTools } from "./pdf-tools.js";

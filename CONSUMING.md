@@ -215,7 +215,216 @@ Limits and errors:
   file that opens without a password.
 - A damaged PDF gives `malformed_container`.
 
-There is no text export: read a PDF's text with pdf.js.
+### Page text, page images and region mapping
+
+The Node and browser builds export `page_text(pdf, options_json)`,
+`page_images(pdf, options_json)`, `page_image(pdf, options_json)` and
+`map_page_region(options_json)`; the worker offers the same as `pageText`,
+`pageImages`, `pageImage` (input `{ pdf, optionsJson }`) and `mapPageRegion`
+(input `{ optionsJson }`). Result shapes are typed in `worker.d.ts`
+(`PageTextResult`, `PageImagesResult`, `PageImageResult`,
+`MapPageRegionResult`). Pages here are **zero-based** (`pageIndexes`,
+`pageIndex`), like redaction areas; unknown option keys are refused.
+
+| Export | Options | Returns |
+| --- | --- | --- |
+| `page_text` | `pageIndexes` (default all, at most 2,000), `regions`: up to 800 `{ pageIndex, left, top, width, height }` in displayed-page percent on those pages, `phrases`: up to 200 `{ pageIndex, text }` to find on those pages | `{ pageCount, pages, regions, phrases }`; each page has `page` (box in points, rotation, displayed size), `failure`, `text`, `hasVisibleText`, `imageOnly`, `needsRecognition`, `reason`, `hasCommentText`, `empty`, `visibleImages` and `leftOut` counts (`invisible`, `clipped`, `covered`, `outsidePage`, `unmapped`); each region its visible `text`, `glyphCount`, `hiddenGlyphCount`; each phrase its `places` |
+| `page_images` | `pageIndexes` (default all, at most 2,000 pages and 1,000 images), `maxPixels` (default 50,000,000, at most 100,000,000), `maxImageBytes` (default 32 MiB, at most 64 MiB) | `{ pageCount, pages }`; each page has `page`, `failure`, `hasVisibleText`, `needsRecognition`, `reason`, `hasCommentText`, `imageAvailable`, `empty`, `images` and `leftOutImages`; each image its pixel size, `matrix`, `points` and `percent` placement, `status` (`ok`, `unreadable`, `too_large`), `reason`, `format`, `mimeType`, `drawRefusal` |
+| `page_image` | `pageIndex`, `imageIndex` (from `page_images`), `maxPixels`, `maxImageBytes` | `{ pageIndex, page, image, bytes }`; `bytes` is JPEG or PNG when `image.status` is `ok`, otherwise `null` |
+| `map_page_region` | `page` (`{ box, rotation }`), optional `image` (`{ matrix, pixelWidth, pixelHeight }`; the objects `page_images` returns may be passed as they are), `from`: `percent`, `points` or `pixels`, and `region` in that system | `{ percent, points, pixels }`; `pixels` is `null` without an image, or when the region misses it or has no width or height |
+
+#### What counts as visible
+
+Text is read with the same font decoding as redaction, and only what a reader
+sees is returned. Each letter is judged by the part where every letter has ink:
+a strip from its baseline to 0.4 font sizes above it, without the outer fifth on
+each side (two fifths for thin letters such as `l` or a full stop). So a bar
+that just covers the ink of a word hides it. The strip follows turned text. When
+the font gives the outline of the letter, the engine takes the middle of the
+outline's own box instead, and in vertical writing the middle of the letter's
+cell.
+
+The engine works out how much of that part lies inside every clipping path at
+once and under nothing painted later. "Painted later" means fills, lines,
+pictures, forms and comments, with their real outlines, all together.
+
+- **Hidden:** less than a fifth of the strip can be seen, or less than a tenth of
+  the middle of the outline. The letter is left out and counted in `leftOut`
+  (`clipped`, `covered` or, off the page, `outsidePage`).
+- **Shown:** at least that much can be seen for certain.
+- **Unclear:** it depends on something the engine does not know exactly. One
+  unclear letter makes the whole page unreadable: `text` is empty and the
+  reason is `visibility_unclear`. Spaces never do this.
+
+When the strip is covered but the part above it, up to 0.6 font sizes, can still
+be seen, a capital, a digit or a letter such as `d` or `t` is unclear: the engine
+does not know how high the font's letters are.
+
+A line that is cut off at the bottom, for example in a table cell, is judged by
+its small letters. It is read as long as they show, up to about 0.45 font sizes
+above the baseline. Once they are cut away, the whole line is left out, capitals
+and digits too. Many letters of Arabic, Syriac, Mandaic, N'Ko and Thaana are
+lower, so these scripts are read only up to about 0.25 font sizes; numbers and
+Latin words in the same line follow the first limit. The border of the cell never makes such a line unclear.
+
+What is painted on top may let light through. A highlighter does, a black box
+does not. At most 10% light hides a letter, more than 30% shows it, and
+anything between is unclear. Under pictures with masks, the light is worked out
+at each sample of the masks, and its average over each small part of the letter
+counts. Patterns, shadings, unusual blend modes, masks the engine cannot read
+and layers whose state it cannot tell are unclear too.
+
+A layer is off when the document says so, or when a viewer turns it off by the
+document's `/AS` rules. Not every viewer follows these rules. So a layer that
+only they turn on is one whose state the engine cannot tell. When such a layer
+lies behind a letter that would stand out only with it, or only without it, the
+letter is unclear. A letter on a pattern or a picture counts as standing out.
+
+These letters are hidden as well, and counted as `invisible`: text drawn
+invisibly or fully transparent, letters under 1 pt, layers that a viewer
+switches off, and letters in the colour of what is directly behind them, such
+as white on the white page or black on a black box.
+
+Region queries count every letter in `glyphCount`, hidden or not. They still do
+on a `visibility_unclear` page, with empty `text` and no `failure`.
+
+#### Why a page cannot be read
+
+`needsRecognition: true` means that `text` is not all there is to read. Then,
+and only then, the page has a `reason`. The first one that applies counts, and
+`page_text` and `page_images` give the same one, with one exception: when the
+text of the requested `regions` takes a page over its text limit, `page_text`
+answers `too_complex` for it and `page_images` does not. Ask again with fewer
+regions.
+
+| `reason` | When | Sentence for people |
+| --- | --- | --- |
+| `damaged` | The page's data is broken or cut off | This page is damaged. |
+| `too_complex` | Past a limit on size, memory or time | This page is too large or too complex to read. |
+| `unsupported` | Uses something the engine does not know | This page uses a format that cannot be read. |
+| `visibility_unclear` | The engine cannot tell what a reader sees | It is not certain what a reader sees on this page. |
+| `scan` | Pictures cover at least a quarter of the page | This page is a scan or a picture. |
+| `unknown_letters` | The font does not say which letters it shows, for all of the text or for a good part of it | The font on this page does not say which letters it shows. |
+| `no_text` | Shapes, small pictures or comments only | This page has no text of its own. |
+
+The first four also set `failure`, with the engine error code and a `kind`:
+`damaged` gives `unreadable`, `too_complex` gives `too_large`, and the other
+two give `unsupported`. Only that page is refused; the other pages are still
+read. Problems with the whole document (not a PDF, a password, too many pages)
+fail the call as usual.
+
+A page with the reason `scan` can still have `text`, for example a scan with a
+typed header. So can one with `unknown_letters`: a page with readable text gets
+that reason when at least 20 of its letters, and at least a fifth of them, are
+unknown. The `text` is what can be read. With `imageAvailable: false` no picture on the page can be
+returned, so never treat such a page as blank or finished. `empty` is true only
+for a page that draws nothing visible.
+
+`hasCommentText` is true when a comment or form field that a reader can see has
+text. The engine does not read that text; it only says that it is there. On a
+page that is `damaged`, `too_complex` or `unsupported` it is always false.
+
+#### Finding a phrase
+
+`phrases` takes up to 200 `{ pageIndex, text }` entries of 1 to 500 characters,
+on the pages being read. Each gets one entry in the answer's `phrases`, in the
+same order: `{ index, pageIndex, reason, places }`. `places` is empty when the
+phrase is not in the page's visible text. `reason` is the page's reason: when
+it is set, the phrase may still be on the page, in a part that was not read.
+
+```js
+const { phrases } = await worker.pageText({
+  pdf,
+  optionsJson: JSON.stringify({
+    pageIndexes: [0],
+    phrases: [{ pageIndex: 0, text: "Jane Doe" }],
+  }),
+});
+// With a reason, a part of the page was not searched: a scan, for example, can
+// show the name once more. Do not present such a page as fully redacted.
+const notFullySearched = phrases.filter(({ reason }) => reason !== null);
+if (notFullySearched.length > 0) {
+  throw new Error("Some pages could not be searched completely. Check them by eye.");
+}
+const areas = phrases.flatMap(({ pageIndex, places }) =>
+  places.flatMap(({ lines }) =>
+    lines.map(({ redactArea }) => ({ pageIndex, ...redactArea })),
+  ),
+);
+const redacted = await worker.redactPdf({ pdf, areasJson: JSON.stringify(areas) });
+```
+
+- The search uses the same case and finds whole words only. Whole words do not
+  apply to scripts without spaces.
+- Any run of spaces or line breaks equals one space, and a hyphen at the end of
+  a line may be skipped. Ligatures, curly quotes and long dashes equal their
+  plain forms.
+- Each place has one entry in `lines` for each line it runs over. `area` is the
+  box around the full letters: use it to show the phrase. `redactArea` is a thin
+  strip through the letters: use it to redact. Redacting `area` can also remove
+  letters from the lines above and below.
+- More than 2,000 lines in one answer fail the call with `resource_limit`. The
+  list is never shortened silently.
+
+#### Pictures
+
+Pictures come from image XObjects (also inside Form XObjects) and inline
+images. JPEG data is passed through unchanged; Flate, ASCII hex, ASCII 85,
+run-length and unfiltered samples in gray, RGB, CMYK, ICC-based, calibrated or
+indexed colour, and 1-bit masks, are returned as PNG. CMYK becomes RGB by the
+plain formula, and masks are not applied (`hasMask`). JBIG2, JPEG 2000, CCITT,
+LZW and Crypt data, Lab, Separation, DeviceN and Pattern colour, JPEG with a
+non-default `/Decode` and damaged data give `unreadable` with a `reason`; a
+picture over the pixel or byte limit gives `too_large`. `maxImageBytes` holds for
+the returned bytes and for the decoded samples: an A4 page at 300 dpi in raw CMYK
+has 35 MB of them, more than the default. Neither carries bytes.
+The engine has no renderer: a page whose content is not one picture cannot be
+returned as a whole-page picture.
+
+A picture that is clipped away, on a switched-off layer or almost transparent
+(3% opacity or less, together with the groups it is drawn in) is not listed, only
+counted in `leftOutImages`.
+
+A picture is handed over only when a reader can see all of it, a strip of up to
+1 pt aside. The engine cannot cut a hidden part out, so a picture that is partly
+cut away or painted over is `unreadable` with the reason `partly_hidden`, and
+one the engine cannot judge with `visibility_unclear`. A picture's own mask does
+not count: `hasMask` is set and the picture is returned without the mask. A
+`visibility_unclear` page still lists its pictures. A page that is `damaged`,
+`too_complex` or `unsupported` lists none.
+
+`drawRefusal` is for hosts that draw the page with a viewer library. Such a
+library often reports no error for a broken scan and draws a white, black or
+half page instead. `null` means that a viewer can draw the picture completely.
+Otherwise it is `damaged` (data is missing or cut off), `too_complex` (past a
+size limit, such as 50 million pixels) or `unsupported` (an unknown format): do
+not draw the page. It does not depend on `status`. A JBIG2 scan, for example,
+is `unreadable`, because the engine cannot return its bytes, but a viewer can
+draw it.
+
+#### Known limits
+
+- Text over a picture, pattern or shading counts as shown, even in the same
+  colour.
+- Damage that still decodes cannot be noticed in fax, LZW, JBIG2 or JPEG 2000
+  data. `drawRefusal` is then `null`, and the picture shows what a viewer shows.
+- A JPEG without its end marker is refused, even if little is missing. Pictures
+  over 50 million pixels get a `drawRefusal`, for example A3 at 600 dpi.
+- A font that is not inside the file is drawn by a viewer with a stand-in, which
+  the engine does not see.
+- A page with a side over 1,000,000 points, or with a font or filter name of
+  more than 1,024 bytes, is `too_complex`. So is a page that draws the same form,
+  font or layer list so often that reading it again adds up to too much work,
+  and one with very large masks over much of its text.
+- A font program that unpacks to more than 64 MiB, or that is packed in anything
+  but one Flate filter, is not opened. The letters then have the size that the
+  PDF gives them, as in fonts of other types. The same holds for the last fonts
+  of a page with more than about 250 MB of font programs.
+- Page text and pictures can be read on pages whose content is Flate data
+  written as ASCII 85 text, as ReportLab makes them. Redaction refuses such
+  pages.
+- The scan formats were checked with made-up files written by common encoders,
+  not with files from a real scanner.
 
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
 provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.29`

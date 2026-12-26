@@ -10,8 +10,17 @@ use js_sys::{Array, Object, Reflect, Uint8Array};
 use serde::Deserialize;
 use wasm_bindgen::prelude::*;
 
+use pdf_core::page_find::{PhraseLine, PhraseQuery, PhraseResult};
+use pdf_core::page_images::{
+    ImageLimits, ImagePlacement, MappedRegion, PageImageInfo, PageImages, PercentRegion, PixelRect,
+    PointRect, RegionInput,
+};
+use pdf_core::page_reason::PageReadReason;
+use pdf_core::page_text::{PageFailure, PageGeometry};
+use pdf_core::redact_types::PageRotation;
 use pdf_core::watermark::{Pattern, StampPosition, WatermarkImage, WatermarkSpec};
 use pdf_core::{PdfCoreError, redact_types::RedactArea};
+use serde_json::{Value, json};
 
 const DEFAULT_COLOR: [u8; 3] = [0x4B, 0x55, 0x63];
 const DEFAULT_ROTATION_DEG: f64 = -40.0;
@@ -927,6 +936,496 @@ pub fn images_to_pdf(
     )
     .map_err(core_err)
     .and_then(guard_output)
+}
+
+// ---------------------------------------------------------------------------
+// DK-82 items 16 and 17: page text, page images and region mapping. Pages are
+// zero-based here (`pageIndexes`, `pageIndex`), like redaction areas. Results
+// are plain objects with camelCase keys; per-page problems are reported on the
+// page (`failure`), document problems as the usual error envelope.
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PageTextOptionsPayload {
+    #[serde(default)]
+    page_indexes: Option<Vec<u32>>,
+    #[serde(default)]
+    regions: Vec<RedactAreaPayload>,
+    #[serde(default)]
+    phrases: Vec<PhraseQueryPayload>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PhraseQueryPayload {
+    page_index: u32,
+    text: String,
+}
+
+impl From<PhraseQueryPayload> for PhraseQuery {
+    fn from(phrase: PhraseQueryPayload) -> Self {
+        Self {
+            page_index: phrase.page_index,
+            text: phrase.text,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PageImagesOptionsPayload {
+    #[serde(default)]
+    page_indexes: Option<Vec<u32>>,
+    #[serde(default)]
+    max_pixels: Option<u64>,
+    #[serde(default)]
+    max_image_bytes: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PageImageOptionsPayload {
+    page_index: u32,
+    image_index: u32,
+    #[serde(default)]
+    max_pixels: Option<u64>,
+    #[serde(default)]
+    max_image_bytes: Option<usize>,
+}
+
+fn image_limits(max_pixels: Option<u64>, max_image_bytes: Option<usize>) -> ImageLimits {
+    let defaults = ImageLimits::default();
+    ImageLimits {
+        max_pixels: max_pixels.unwrap_or(defaults.max_pixels),
+        max_image_bytes: max_image_bytes.unwrap_or(defaults.max_image_bytes),
+    }
+}
+
+fn json_to_js(value: &Value) -> Result<JsValue, JsError> {
+    let text = value.to_string();
+    pdf_core::output_limit::ensure_output_within_limit(
+        text.len(),
+        pdf_core::output_limit::MAX_OUTPUT_BYTES,
+    )
+    .map_err(core_err)?;
+    js_sys::JSON::parse(&text).map_err(|_| internal_err("could not construct result object"))
+}
+
+fn geometry_json(geometry: &PageGeometry) -> Value {
+    let (width, height) = geometry.displayed_size();
+    json!({
+        "box": {
+            "left": geometry.box_left,
+            "bottom": geometry.box_bottom,
+            "width": geometry.width,
+            "height": geometry.height,
+        },
+        "rotation": geometry.rotation_degrees(),
+        "displayedWidth": width,
+        "displayedHeight": height,
+    })
+}
+
+fn optional_geometry_json(geometry: Option<&PageGeometry>) -> Value {
+    geometry.map_or(Value::Null, geometry_json)
+}
+
+fn failure_json(failure: Option<&PageFailure>) -> Value {
+    failure.map_or(Value::Null, |failure| {
+        json!({
+            "kind": failure.kind.as_str(),
+            "code": failure.code,
+            "message": failure.message,
+        })
+    })
+}
+
+fn reason_json(reason: Option<PageReadReason>) -> Value {
+    reason.map_or(Value::Null, |reason| Value::from(reason.as_str()))
+}
+
+fn percent_json(region: &PercentRegion) -> Value {
+    json!({
+        "left": region.left,
+        "top": region.top,
+        "width": region.width,
+        "height": region.height,
+    })
+}
+
+fn points_json(rect: &PointRect) -> Value {
+    json!({
+        "left": rect.left,
+        "bottom": rect.bottom,
+        "width": rect.width,
+        "height": rect.height,
+    })
+}
+
+fn pixels_json(rect: Option<&PixelRect>) -> Value {
+    rect.map_or(Value::Null, |rect| {
+        json!({
+            "x": rect.x,
+            "y": rect.y,
+            "width": rect.width,
+            "height": rect.height,
+        })
+    })
+}
+
+fn phrase_line_json(line: &PhraseLine) -> Value {
+    json!({
+        "area": percent_json(&line.area),
+        "redactArea": percent_json(&line.redact_area),
+    })
+}
+
+fn phrase_json(phrase: &PhraseResult) -> Value {
+    let places: Vec<Value> = phrase
+        .places
+        .iter()
+        .map(|place| json!({ "lines": place.lines.iter().map(phrase_line_json).collect::<Vec<_>>() }))
+        .collect();
+    json!({
+        "index": phrase.index,
+        "pageIndex": phrase.page_index,
+        "reason": reason_json(phrase.reason),
+        "places": places,
+    })
+}
+
+fn image_info_json(image: &PageImageInfo) -> Value {
+    json!({
+        "imageIndex": image.image_index,
+        "origin": image.origin.as_str(),
+        "pixelWidth": image.pixel_width,
+        "pixelHeight": image.pixel_height,
+        "bitsPerComponent": image.bits_per_component,
+        "colorSpace": image.color_space,
+        "filters": image.filters,
+        "hasMask": image.has_mask,
+        "matrix": image.matrix,
+        "points": points_json(&image.points),
+        "percent": percent_json(&image.percent),
+        "status": image.status.as_str(),
+        "reason": image.reason,
+        "format": image.format.map(|format| format.as_str()),
+        "mimeType": image.format.map(|format| format.mime_type()),
+        "byteLength": image.byte_length,
+        "drawRefusal": reason_json(image.draw_refusal),
+    })
+}
+
+fn page_images_json(page: &PageImages) -> Value {
+    json!({
+        "pageIndex": page.page_index,
+        "page": optional_geometry_json(page.geometry.as_ref()),
+        "failure": failure_json(page.failure.as_ref()),
+        "hasVisibleText": page.has_visible_text,
+        "needsRecognition": page.needs_recognition,
+        "reason": reason_json(page.reason),
+        "hasCommentText": page.has_comment_text,
+        "imageAvailable": page.image_available,
+        "empty": page.empty,
+        "images": page.images.iter().map(image_info_json).collect::<Vec<_>>(),
+        "leftOutImages": page.left_out_images,
+    })
+}
+
+/// Reads the visible text of each page. Options (each optional):
+/// `{"pageIndexes": [0, 1], "regions": [{"pageIndex", "left", "top",
+/// "width", "height"}], "phrases": [{"pageIndex", "text"}]}` — zero-based
+/// pages (default all, at most 2,000 per call), up to 800 displayed-percent
+/// regions on those pages whose text is also returned, and up to 200 phrases
+/// to find on those pages. Result: `{pageCount, pages: [{pageIndex, page,
+/// failure, text, hasVisibleText, imageOnly, needsRecognition, reason,
+/// hasCommentText, empty, visibleImages, leftOut: {invisible, clipped,
+/// covered, outsidePage, unmapped}}], regions: [{index, pageIndex, failure,
+/// text, glyphCount, hiddenGlyphCount}], phrases: [{index, pageIndex, reason,
+/// places: [{lines: [{area, redactArea}]}]}]}`.
+#[wasm_bindgen]
+pub fn page_text(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
+    let options: PageTextOptionsPayload = parse_options(pdf.len(), options_json, "page text")?;
+    if let Some(pages) = &options.page_indexes {
+        guard_page_list(pages.len())?;
+    }
+    if options.regions.len() > pdf_core::page_text::MAX_REGION_QUERIES {
+        return Err(envelope(
+            "resource_limit",
+            &format!(
+                "{} regions, over the {} region limit",
+                options.regions.len(),
+                pdf_core::page_text::MAX_REGION_QUERIES
+            ),
+            None,
+        ));
+    }
+    if options.phrases.len() > pdf_core::page_find::MAX_PHRASES_PER_CALL {
+        return Err(envelope(
+            "resource_limit",
+            &format!(
+                "{} phrases, over the {} phrase limit",
+                options.phrases.len(),
+                pdf_core::page_find::MAX_PHRASES_PER_CALL
+            ),
+            None,
+        ));
+    }
+    let core_options = pdf_core::page_text::PageTextOptions {
+        pages: options.page_indexes,
+        regions: options.regions.into_iter().map(Into::into).collect(),
+        phrases: options.phrases.into_iter().map(Into::into).collect(),
+    };
+    let document = pdf_core::page_text::page_text(pdf, &core_options).map_err(core_err)?;
+    let pages: Vec<Value> = document
+        .pages
+        .iter()
+        .map(|page| {
+            json!({
+                "pageIndex": page.page_index,
+                "page": optional_geometry_json(page.geometry.as_ref()),
+                "failure": failure_json(page.failure.as_ref()),
+                "text": page.text,
+                "hasVisibleText": page.has_visible_text,
+                "imageOnly": page.image_only,
+                "needsRecognition": page.needs_recognition,
+                "reason": reason_json(page.reason),
+                "hasCommentText": page.has_comment_text,
+                "empty": page.empty,
+                "visibleImages": page.visible_images,
+                "leftOut": {
+                    "invisible": page.left_out.invisible,
+                    "clipped": page.left_out.clipped,
+                    "covered": page.left_out.covered,
+                    "outsidePage": page.left_out.outside_page,
+                    "unmapped": page.left_out.unmapped,
+                },
+            })
+        })
+        .collect();
+    let regions: Vec<Value> = document
+        .regions
+        .iter()
+        .map(|region| {
+            json!({
+                "index": region.index,
+                "pageIndex": region.page_index,
+                "failure": failure_json(region.failure.as_ref()),
+                "text": region.text,
+                "glyphCount": region.glyph_count,
+                "hiddenGlyphCount": region.hidden_glyph_count,
+            })
+        })
+        .collect();
+    json_to_js(&json!({
+        "pageCount": document.page_count,
+        "pages": pages,
+        "regions": regions,
+        "phrases": document.phrases.iter().map(phrase_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Lists the images each page draws, without bytes. Options (each optional):
+/// `{"pageIndexes": [0], "maxPixels": 50000000, "maxImageBytes": 33554432}`
+/// (zero-based pages, default all, at most 2,000 pages and 1,000 images per
+/// call). Result: `{pageCount, pages: [{pageIndex, page, failure,
+/// hasVisibleText, needsRecognition, reason, hasCommentText, imageAvailable,
+/// empty, images: [...], leftOutImages}]}`; each image has `status` `ok` |
+/// `unreadable` | `too_large` and, when not ok, a `reason`, and a
+/// `drawRefusal` when a viewer cannot draw it completely.
+#[wasm_bindgen]
+pub fn page_images(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
+    let options: PageImagesOptionsPayload = parse_options(pdf.len(), options_json, "page images")?;
+    if let Some(pages) = &options.page_indexes {
+        guard_page_list(pages.len())?;
+    }
+    let core_options = pdf_core::page_images::PageImagesOptions {
+        pages: options.page_indexes,
+        limits: image_limits(options.max_pixels, options.max_image_bytes),
+    };
+    let document = pdf_core::page_images::page_images(pdf, &core_options).map_err(core_err)?;
+    json_to_js(&json!({
+        "pageCount": document.page_count,
+        "pages": document.pages.iter().map(page_images_json).collect::<Vec<_>>(),
+    }))
+}
+
+/// Returns one image with its bytes. Options: `{"pageIndex", "imageIndex",
+/// "maxPixels"?, "maxImageBytes"?}` (indexes as listed by `page_images`).
+/// Result: `{pageIndex, page, image, bytes}`; `bytes` is a `Uint8Array` of
+/// JPEG or PNG data when `image.status` is `ok`, otherwise `null`.
+#[wasm_bindgen]
+pub fn page_image(pdf: &[u8], options_json: &str) -> Result<JsValue, JsError> {
+    let options: PageImageOptionsPayload = parse_options(pdf.len(), options_json, "page image")?;
+    let extracted = pdf_core::page_images::page_image(
+        pdf,
+        options.page_index,
+        options.image_index,
+        image_limits(options.max_pixels, options.max_image_bytes),
+    )
+    .map_err(core_err)?;
+    let mut image = image_info_json(&extracted.image);
+    if let Some(bytes) = &extracted.bytes {
+        image["byteLength"] = Value::from(bytes.len() as u64);
+    }
+    let result = json_to_js(&json!({
+        "pageIndex": extracted.page_index,
+        "page": geometry_json(&extracted.geometry),
+        "image": image,
+    }))?;
+    let bytes = match extracted.bytes {
+        Some(bytes) => Uint8Array::from(guard_output(bytes)?.as_slice()).into(),
+        None => JsValue::NULL,
+    };
+    Reflect::set(&result, &JsValue::from_str("bytes"), &bytes)
+        .map_err(|_| internal_err("could not construct page image"))?;
+    Ok(result)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoxPayload {
+    left: f64,
+    bottom: f64,
+    width: f64,
+    height: f64,
+}
+
+// `page` and `image` accept the objects `page_images` returns unchanged, so
+// their other fields are ignored.
+#[derive(Deserialize)]
+struct PageGeometryPayload {
+    #[serde(rename = "box")]
+    page_box: BoxPayload,
+    rotation: u16,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ImagePlacementPayload {
+    matrix: [f64; 6],
+    pixel_width: u32,
+    pixel_height: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RegionFrom {
+    Percent,
+    Points,
+    Pixels,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MapRegionPayload {
+    page: PageGeometryPayload,
+    #[serde(default)]
+    image: Option<ImagePlacementPayload>,
+    from: RegionFrom,
+    region: serde_json::Map<String, Value>,
+}
+
+fn region_number(region: &serde_json::Map<String, Value>, key: &str) -> Result<f64, JsError> {
+    region
+        .get(key)
+        .and_then(Value::as_f64)
+        .ok_or_else(|| invalid(&format!("region.{key} must be a number")))
+}
+
+fn region_pixel(region: &serde_json::Map<String, Value>, key: &str) -> Result<u32, JsError> {
+    region
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| invalid(&format!("region.{key} must be a whole number of pixels")))
+}
+
+fn region_keys(region: &serde_json::Map<String, Value>, keys: [&str; 4]) -> Result<(), JsError> {
+    if region.len() != 4 || keys.iter().any(|key| !region.contains_key(*key)) {
+        return Err(invalid(&format!(
+            "region must have exactly {}",
+            keys.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Maps a region between displayed-page percent (`{left, top, width,
+/// height}`, top-left origin), PDF points (`{left, bottom, width, height}`)
+/// and image pixels (`{x, y, width, height}`, top-left origin). Options:
+/// `{"page": {"box": {left, bottom, width, height}, "rotation": 0 | 90 | 180
+/// | 270}, "image"?: {"matrix": [a, b, c, d, e, f], "pixelWidth",
+/// "pixelHeight"}, "from": "percent" | "points" | "pixels", "region": {...}}`
+/// (`page` and `image` as returned by `page_images`). Result: `{percent,
+/// points, pixels}`; `pixels` is `null` without an image or when the region
+/// misses it.
+#[wasm_bindgen]
+pub fn map_page_region(options_json: &str) -> Result<JsValue, JsError> {
+    guard_input_size(
+        options_json.len(),
+        MAX_OPTIONS_JSON_BYTES,
+        "region mapping options",
+    )?;
+    let payload: MapRegionPayload = serde_json::from_str(options_json)
+        .map_err(|e| invalid(&format!("invalid region mapping options: {e}")))?;
+    let rotation = match payload.page.rotation {
+        0 => PageRotation::None,
+        90 => PageRotation::Degrees90,
+        180 => PageRotation::Degrees180,
+        270 => PageRotation::Degrees270,
+        _ => return Err(invalid("page.rotation must be 0, 90, 180 or 270")),
+    };
+    let geometry = PageGeometry {
+        box_left: payload.page.page_box.left,
+        box_bottom: payload.page.page_box.bottom,
+        width: payload.page.page_box.width,
+        height: payload.page.page_box.height,
+        rotation,
+    };
+    let image = payload.image.map(|image| ImagePlacement {
+        matrix: image.matrix,
+        pixel_width: image.pixel_width,
+        pixel_height: image.pixel_height,
+    });
+    let region = &payload.region;
+    let input = match payload.from {
+        RegionFrom::Percent => {
+            region_keys(region, ["left", "top", "width", "height"])?;
+            RegionInput::Percent(PercentRegion {
+                left: region_number(region, "left")?,
+                top: region_number(region, "top")?,
+                width: region_number(region, "width")?,
+                height: region_number(region, "height")?,
+            })
+        }
+        RegionFrom::Points => {
+            region_keys(region, ["left", "bottom", "width", "height"])?;
+            RegionInput::Points(PointRect {
+                left: region_number(region, "left")?,
+                bottom: region_number(region, "bottom")?,
+                width: region_number(region, "width")?,
+                height: region_number(region, "height")?,
+            })
+        }
+        RegionFrom::Pixels => {
+            region_keys(region, ["x", "y", "width", "height"])?;
+            RegionInput::Pixels(PixelRect {
+                x: region_pixel(region, "x")?,
+                y: region_pixel(region, "y")?,
+                width: region_pixel(region, "width")?,
+                height: region_pixel(region, "height")?,
+            })
+        }
+    };
+    let mapped: MappedRegion =
+        pdf_core::page_images::map_region(&geometry, image.as_ref(), input).map_err(core_err)?;
+    json_to_js(&json!({
+        "percent": percent_json(&mapped.percent),
+        "points": points_json(&mapped.points),
+        "pixels": pixels_json(mapped.pixels.as_ref()),
+    }))
 }
 
 #[cfg(test)]

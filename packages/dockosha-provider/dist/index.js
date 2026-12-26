@@ -18,6 +18,10 @@ const createProvider = () => ({
     officeToPdf: office_core_js_1.officeToPdf,
     redactPdfWithReport: pdf_core_js_1.redactPdfWithReport,
     probe: pdf_core_js_1.probePdfEngine,
+    pageText: pdf_core_js_1.pageText,
+    pageImages: pdf_core_js_1.pageImages,
+    pageImage: pdf_core_js_1.pageImage,
+    mapPageRegion: pdf_core_js_1.mapPageRegion,
 });
 exports.createProvider = createProvider;
 //# sourceMappingURL=index.js.map

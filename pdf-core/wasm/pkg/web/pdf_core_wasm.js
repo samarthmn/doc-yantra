@@ -233,6 +233,30 @@ export function init() {
 }
 
 /**
+ * Maps a region between displayed-page percent (`{left, top, width,
+ * height}`, top-left origin), PDF points (`{left, bottom, width, height}`)
+ * and image pixels (`{x, y, width, height}`, top-left origin). Options:
+ * `{"page": {"box": {left, bottom, width, height}, "rotation": 0 | 90 | 180
+ * | 270}, "image"?: {"matrix": [a, b, c, d, e, f], "pixelWidth",
+ * "pixelHeight"}, "from": "percent" | "points" | "pixels", "region": {...}}`
+ * (`page` and `image` as returned by `page_images`). Result: `{percent,
+ * points, pixels}`; `pixels` is `null` without an image or when the region
+ * misses it.
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function map_page_region(options_json) {
+    guardStringInput(options_json, "options JSON");
+    const ptr0 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.map_page_region(ptr0, len0);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
  * Markdown → PDF (replaces the md→HTML→Chromium route).
  * @param {string} markdown
  * @returns {Uint8Array}
@@ -291,6 +315,83 @@ export function page_count(pdf) {
         throw takeFromExternrefTable0(ret[1]);
     }
     return ret[0] >>> 0;
+}
+
+/**
+ * Returns one image with its bytes. Options: `{"pageIndex", "imageIndex",
+ * "maxPixels"?, "maxImageBytes"?}` (indexes as listed by `page_images`).
+ * Result: `{pageIndex, page, image, bytes}`; `bytes` is a `Uint8Array` of
+ * JPEG or PNG data when `image.status` is `ok`, otherwise `null`.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function page_image(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.page_image(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Lists the images each page draws, without bytes. Options (each optional):
+ * `{"pageIndexes": [0], "maxPixels": 50000000, "maxImageBytes": 33554432}`
+ * (zero-based pages, default all, at most 2,000 pages and 1,000 images per
+ * call). Result: `{pageCount, pages: [{pageIndex, page, failure,
+ * hasVisibleText, needsRecognition, reason, hasCommentText, imageAvailable,
+ * empty, images: [...], leftOutImages}]}`; each image has `status` `ok` |
+ * `unreadable` | `too_large` and, when not ok, a `reason`, and a
+ * `drawRefusal` when a viewer cannot draw it completely.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function page_images(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.page_images(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
+}
+
+/**
+ * Reads the visible text of each page. Options (each optional):
+ * `{"pageIndexes": [0, 1], "regions": [{"pageIndex", "left", "top",
+ * "width", "height"}], "phrases": [{"pageIndex", "text"}]}` — zero-based
+ * pages (default all, at most 2,000 per call), up to 800 displayed-percent
+ * regions on those pages whose text is also returned, and up to 200 phrases
+ * to find on those pages. Result: `{pageCount, pages: [{pageIndex, page,
+ * failure, text, hasVisibleText, imageOnly, needsRecognition, reason,
+ * hasCommentText, empty, visibleImages, leftOut: {invisible, clipped,
+ * covered, outsidePage, unmapped}}], regions: [{index, pageIndex, failure,
+ * text, glyphCount, hiddenGlyphCount}], phrases: [{index, pageIndex, reason,
+ * places: [{lines: [{area, redactArea}]}]}]}`.
+ * @param {Uint8Array} pdf
+ * @param {string} options_json
+ * @returns {any}
+ */
+export function page_text(pdf, options_json) {
+    guardPdfOptionsInput(pdf, options_json);
+    const ptr0 = passArray8ToWasm0(pdf, wasm.__wbindgen_malloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ptr1 = passStringToWasm0(options_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len1 = WASM_VECTOR_LEN;
+    const ret = wasm.page_text(ptr0, len0, ptr1, len1);
+    if (ret[2]) {
+        throw takeFromExternrefTable0(ret[1]);
+    }
+    return takeFromExternrefTable0(ret[0]);
 }
 
 /**
@@ -592,6 +693,10 @@ function __wbg_get_imports() {
             const ret = new Uint8Array(getArrayU8FromWasm0(arg0, arg1));
             return ret;
         },
+        __wbg_parse_1c0d8a8656d7e016: function() { return handleError(function (arg0, arg1) {
+            const ret = JSON.parse(getStringFromWasm0(arg0, arg1));
+            return ret;
+        }, arguments); },
         __wbg_prototypesetcall_4770620bbe4688a0: function(arg0, arg1, arg2) {
             Uint8Array.prototype.set.call(getArrayU8FromWasm0(arg0, arg1), arg2);
         },

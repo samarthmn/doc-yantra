@@ -31,6 +31,8 @@ wasm = ["lopdf/wasm_js"]
 [dependencies]
 clap = { version = "4.6.1", features = ["derive"], optional = true }
 csv = "1.4.0"
+# Checks that a fax scan is complete; already in the tree via image-core.
+fax = "0.2.7"
 # Bounded inflate for page-tool content scanning; already in the tree via lopdf.
 flate2 = "1.1.9"
 image = { version = "0.25.9", default-features = false, features = [
@@ -47,13 +49,15 @@ roxmltree = "0.20"
 subsetter = "0.2"
 thiserror = "2.0.18"
 ttf-parser = "0.25"
+# Compares phrases with page text; already in the tree via lopdf.
+unicode-normalization = "0.1.25"
+# Checks that an LZW scan is complete; already in the tree via lopdf.
+weezl = "0.1.12"
 text-core = { path = "../text-core" }
 image-core = { path = "../image-core" }
 
 [dev-dependencies]
 serial_test = "3.5.0"
-# LZW test data for the stream decoder's tests; already in the tree via lopdf.
-weezl = "0.1.12"
 
 # pdfium raster work is unusably slow at opt-level 0; keep tests usable
 [profile.dev]

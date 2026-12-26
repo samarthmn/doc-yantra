@@ -14,15 +14,30 @@ import {
   toFailureResult,
   type EngineOperation,
 } from "./engine-errors.js";
-import type {
-  MergeAndWatermarkOptions,
-  PageCountResult,
-  PdfResult,
-  ProbeResult,
-  ProviderBinary,
-  ProviderFailure,
-  RedactionResult,
+import {
+  PROVIDER_ERROR_CODES,
+  type MapPageRegionInput,
+  type MapPageRegionResult,
+  type MergeAndWatermarkOptions,
+  type PageCountResult,
+  type PageImageOptions,
+  type PageImageResult,
+  type PageImagesOptions,
+  type PageImagesResult,
+  type PageTextOptions,
+  type PageTextResult,
+  type PdfResult,
+  type ProbeResult,
+  type ProviderBinary,
+  type ProviderFailure,
+  type RedactionResult,
 } from "./provider-interface.js";
+
+type PdfOptionsInput = {
+  pdf: Uint8Array;
+  optionsJson: string;
+  timeoutMs?: number;
+};
 
 type PdfWorkerClient = {
   mergePdfs(input: {
@@ -50,6 +65,13 @@ type PdfWorkerClient = {
   }): Promise<unknown>;
   pageCount(input: {
     pdf: ProviderBinary;
+    timeoutMs?: number;
+  }): Promise<unknown>;
+  pageText(input: PdfOptionsInput): Promise<unknown>;
+  pageImages(input: PdfOptionsInput): Promise<unknown>;
+  pageImage(input: PdfOptionsInput): Promise<unknown>;
+  mapPageRegion(input: {
+    optionsJson: string;
     timeoutMs?: number;
   }): Promise<unknown>;
   engineVersion(): Promise<unknown>;
@@ -86,6 +108,171 @@ const redactionReportSchema = z.object({
       ]),
     )
     .max(1_024),
+});
+
+const count = z.number().int().nonnegative();
+const finite = z.number().finite();
+const pageFailureSchema = z
+  .object({
+    kind: z.enum(["unsupported", "too_large", "unreadable"]),
+    code: z.enum(PROVIDER_ERROR_CODES),
+    message: z.string().max(1_024),
+  })
+  .nullable();
+const pageReadReasonSchema = z
+  .enum([
+    "damaged",
+    "too_complex",
+    "unsupported",
+    "visibility_unclear",
+    "scan",
+    "unknown_letters",
+    "no_text",
+  ])
+  .nullable();
+const pageGeometrySchema = z.object({
+  box: z.object({
+    left: finite,
+    bottom: finite,
+    width: finite.positive(),
+    height: finite.positive(),
+  }),
+  rotation: z.union([
+    z.literal(0),
+    z.literal(90),
+    z.literal(180),
+    z.literal(270),
+  ]),
+  displayedWidth: finite.positive(),
+  displayedHeight: finite.positive(),
+});
+const percentSchema = z.object({
+  left: finite,
+  top: finite,
+  width: finite,
+  height: finite,
+});
+const pointsSchema = z.object({
+  left: finite,
+  bottom: finite,
+  width: finite,
+  height: finite,
+});
+const pixelsSchema = z.object({
+  x: count,
+  y: count,
+  width: count,
+  height: count,
+});
+const pageTextSchema = z.object({
+  pageCount: z.number().int().positive(),
+  pages: z
+    .array(
+      z.object({
+        pageIndex: count,
+        page: pageGeometrySchema.nullable(),
+        failure: pageFailureSchema,
+        text: z.string(),
+        hasVisibleText: z.boolean(),
+        imageOnly: z.boolean(),
+        needsRecognition: z.boolean(),
+        reason: pageReadReasonSchema,
+        hasCommentText: z.boolean(),
+        empty: z.boolean(),
+        visibleImages: count,
+        leftOut: z.object({
+          invisible: count,
+          clipped: count,
+          covered: count,
+          outsidePage: count,
+          unmapped: count,
+        }),
+      }),
+    )
+    .max(2_000),
+  regions: z
+    .array(
+      z.object({
+        index: count,
+        pageIndex: count,
+        failure: pageFailureSchema,
+        text: z.string(),
+        glyphCount: count,
+        hiddenGlyphCount: count,
+      }),
+    )
+    .max(800),
+  phrases: z
+    .array(
+      z.object({
+        index: count,
+        pageIndex: count,
+        reason: pageReadReasonSchema,
+        places: z
+          .array(
+            z.object({
+              lines: z
+                .array(
+                  z.object({ area: percentSchema, redactArea: percentSchema }),
+                )
+                .max(2_000),
+            }),
+          )
+          .max(2_000),
+      }),
+    )
+    .max(200),
+});
+const pageImageInfoSchema = z.object({
+  imageIndex: count,
+  origin: z.enum(["xobject", "inline"]),
+  pixelWidth: count,
+  pixelHeight: count,
+  bitsPerComponent: count.nullable(),
+  colorSpace: z.enum(["gray", "rgb", "cmyk", "indexed", "mask", "other"]),
+  // Names come from the file; the worker limits the size of the whole answer.
+  filters: z.array(z.string()).max(32),
+  hasMask: z.boolean(),
+  matrix: z.tuple([finite, finite, finite, finite, finite, finite]),
+  points: pointsSchema,
+  percent: percentSchema,
+  status: z.enum(["ok", "unreadable", "too_large"]),
+  reason: z.string().max(64).nullable(),
+  format: z.enum(["jpeg", "png"]).nullable(),
+  mimeType: z.enum(["image/jpeg", "image/png"]).nullable(),
+  byteLength: count.nullable(),
+  drawRefusal: z.enum(["damaged", "too_complex", "unsupported"]).nullable(),
+});
+const pageImagesSchema = z.object({
+  pageCount: z.number().int().positive(),
+  pages: z
+    .array(
+      z.object({
+        pageIndex: count,
+        page: pageGeometrySchema.nullable(),
+        failure: pageFailureSchema,
+        hasVisibleText: z.boolean(),
+        needsRecognition: z.boolean(),
+        reason: pageReadReasonSchema,
+        hasCommentText: z.boolean(),
+        imageAvailable: z.boolean(),
+        empty: z.boolean(),
+        images: z.array(pageImageInfoSchema).max(1_000),
+        leftOutImages: count,
+      }),
+    )
+    .max(2_000),
+});
+const pageImageSchema = z.object({
+  pageIndex: count,
+  page: pageGeometrySchema,
+  image: pageImageInfoSchema,
+  bytes: z.instanceof(Uint8Array).nullable(),
+});
+const mappedRegionSchema = z.object({
+  percent: percentSchema,
+  points: pointsSchema,
+  pixels: pixelsSchema.nullable(),
 });
 
 const requireCjs = createRequire(__filename);
@@ -559,4 +746,221 @@ export const pageCount = async (
       fallbackMessage: "The PDF engine failed to count document pages.",
     });
   }
+};
+
+type Failure = ProviderFailure & { ok: false };
+
+const OLDER_ENGINE_MESSAGE =
+  "This PDF engine version does not offer this page operation.";
+
+/** For an engine that has the operation but not yet its reasons, phrases or
+ * picture check: the same failure as for one without the operation. */
+const olderEngineError = (): Error =>
+  Object.assign(new Error(OLDER_ENGINE_MESSAGE), {
+    code: "unsupported_feature" as const,
+  });
+
+/** True for a page list whose first page lacks `field`. */
+const firstPageLacks = (value: unknown, field: string): boolean => {
+  const pages = isRecord(value) ? value.pages : undefined;
+  const first: unknown = Array.isArray(pages) ? pages[0] : undefined;
+  return isRecord(first) && !(field in first);
+};
+
+/** Runs one page text or page images worker call with the shared input
+ * limits, deadline handling, output validation and failure normalization. */
+const runPageOperation = async <Schema extends z.ZodType, Result>(
+  operation: "page_text" | "page_images",
+  method: "pageText" | "pageImages" | "pageImage" | "mapPageRegion",
+  pdf: ProviderBinary | null,
+  timeoutMs: number | undefined,
+  messages: { deadline: string; invalid: string; failed: string },
+  call: (client: PdfWorkerClient, source: Uint8Array | null) => Promise<unknown>,
+  schema: Schema,
+  wrap: (value: z.infer<Schema>) => Result,
+): Promise<Result | Failure> => {
+  const source = pdf === null ? null : toUint8(pdf);
+  if (source && source.byteLength > PDF_PROCESSING_MAX_INPUT_BYTES) {
+    return toFailureResult(
+      createEngineFailure({
+        code: "resource_limit",
+        message: `PDF (${source.byteLength} bytes) exceeds the ${PDF_PROCESSING_MAX_INPUT_BYTES}-byte processing limit.`,
+        operation,
+        format: "pdf",
+      }),
+    );
+  }
+  const deadline = immediateDeadline(operation, "pdf", timeoutMs, messages.deadline);
+  if (deadline) return deadline;
+  const clientResult = getWorker(operation, "pdf");
+  if (!clientResult.ok) return clientResult;
+  // An engine release without this operation is not an outage.
+  if (typeof clientResult.client[method] !== "function") {
+    return toFailureResult(
+      createEngineFailure({
+        code: "unsupported_feature",
+        message: OLDER_ENGINE_MESSAGE,
+        operation,
+        format: "pdf",
+      }),
+    );
+  }
+
+  try {
+    const parsed = schema.safeParse(await call(clientResult.client, source));
+    if (!parsed.success) {
+      return toFailureResult(
+        createEngineFailure({
+          code: "invalid_output",
+          message: messages.invalid,
+          operation,
+          format: "pdf",
+          detail: z.prettifyError(parsed.error),
+        }),
+      );
+    }
+    await recordLoadedVersion(clientResult.client);
+    return wrap(parsed.data);
+  } catch (error) {
+    return normalizeFailure(error, {
+      operation,
+      format: "pdf",
+      fallbackMessage: messages.failed,
+    });
+  }
+};
+
+/** Splits the call budget from the engine options. */
+const engineOptions = (
+  options: { timeoutMs?: number } | undefined,
+): { optionsJson: string; timeoutMs?: number } => {
+  const { timeoutMs, ...rest } = options ?? {};
+  return { optionsJson: JSON.stringify(rest), timeoutMs };
+};
+
+export const pageText = (
+  pdf: ProviderBinary,
+  options?: PageTextOptions,
+): Promise<PageTextResult> => {
+  const { optionsJson, timeoutMs } = engineOptions(options);
+  return runPageOperation(
+    "page_text",
+    "pageText",
+    pdf,
+    timeoutMs,
+    {
+      deadline: "PDF page text deadline exceeded.",
+      invalid: "The PDF engine returned invalid page text.",
+      failed: "The PDF engine failed to read page text.",
+    },
+    async (client, source) => {
+      let value: unknown;
+      try {
+        value = await client.pageText({
+          pdf: source as Uint8Array,
+          optionsJson,
+          timeoutMs,
+        });
+      } catch (error) {
+        // Only an engine without the option refuses its name.
+        if (
+          options?.phrases !== undefined &&
+          error instanceof Error &&
+          error.message.includes("unknown field `phrases`")
+        ) {
+          throw olderEngineError();
+        }
+        throw error;
+      }
+      if (firstPageLacks(value, "reason")) throw olderEngineError();
+      return value;
+    },
+    pageTextSchema,
+    (value) => ({ ok: true as const, ...value }),
+  );
+};
+
+export const pageImages = (
+  pdf: ProviderBinary,
+  options?: PageImagesOptions,
+): Promise<PageImagesResult> => {
+  const { optionsJson, timeoutMs } = engineOptions(options);
+  return runPageOperation(
+    "page_images",
+    "pageImages",
+    pdf,
+    timeoutMs,
+    {
+      deadline: "PDF page images deadline exceeded.",
+      invalid: "The PDF engine returned an invalid image list.",
+      failed: "The PDF engine failed to list page images.",
+    },
+    async (client, source) => {
+      const value = await client.pageImages({
+        pdf: source as Uint8Array,
+        optionsJson,
+        timeoutMs,
+      });
+      if (firstPageLacks(value, "reason")) throw olderEngineError();
+      return value;
+    },
+    pageImagesSchema,
+    (value) => ({ ok: true as const, ...value }),
+  );
+};
+
+export const pageImage = (
+  pdf: ProviderBinary,
+  options: PageImageOptions,
+): Promise<PageImageResult> => {
+  const { optionsJson, timeoutMs } = engineOptions(options);
+  return runPageOperation(
+    "page_images",
+    "pageImage",
+    pdf,
+    timeoutMs,
+    {
+      deadline: "PDF page image deadline exceeded.",
+      invalid: "The PDF engine returned an invalid page image.",
+      failed: "The PDF engine failed to read this page image.",
+    },
+    async (client, source) => {
+      const value = await client.pageImage({
+        pdf: source as Uint8Array,
+        optionsJson,
+        timeoutMs,
+      });
+      const image = isRecord(value) ? value.image : undefined;
+      if (isRecord(image) && !("drawRefusal" in image)) {
+        throw olderEngineError();
+      }
+      return value;
+    },
+    pageImageSchema,
+    (value) => ({
+      ok: true as const,
+      ...value,
+      bytes: value.bytes === null ? null : toArrayBuffer(value.bytes),
+    }),
+  );
+};
+
+export const mapPageRegion = (
+  input: MapPageRegionInput,
+): Promise<MapPageRegionResult> => {
+  const { optionsJson, timeoutMs } = engineOptions(input);
+  return runPageOperation(
+    "page_images",
+    "mapPageRegion",
+    null,
+    timeoutMs,
+    {
+      deadline: "PDF region mapping deadline exceeded.",
+      invalid: "The PDF engine returned an invalid region.",
+      failed: "The PDF engine failed to map this region.",
+    },
+    (client) => client.mapPageRegion({ optionsJson, timeoutMs }),
+    mappedRegionSchema,
+    (value) => ({ ok: true as const, ...value }),
+  );
 };

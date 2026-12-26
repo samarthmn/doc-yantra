@@ -24,6 +24,10 @@ function createOperations(engine) {
     setMetadata: ({ pdf, optionsJson }) => engine.set_metadata(pdf, optionsJson),
     imagesToPdf: ({ images, optionsJson }) => engine.images_to_pdf(images, optionsJson),
     validatePdf: ({ pdf }) => engine.validate_pdf(pdf),
+    pageText: ({ pdf, optionsJson }) => engine.page_text(pdf, optionsJson),
+    pageImages: ({ pdf, optionsJson }) => engine.page_images(pdf, optionsJson),
+    pageImage: ({ pdf, optionsJson }) => engine.page_image(pdf, optionsJson),
+    mapPageRegion: ({ optionsJson }) => engine.map_page_region(optionsJson),
     registerFont: ({ bytes, key }) => {
       if (registeredFonts.has(key)) return null;
       engine.register_font(bytes);

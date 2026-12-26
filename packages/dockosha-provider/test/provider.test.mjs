@@ -20,6 +20,8 @@ test("createProvider exposes the complete DocYantra provider contract", async ()
     "conversion",
     "office_conversion",
     "probe",
+    "page_text",
+    "page_images",
   ]);
 
   const timedOut = await provider.mergeAndWatermark({

@@ -1,7 +1,7 @@
 //! # pdf-core — DocKosha's native PDF engine
 //!
 //! Zone 1 (pure Rust, lopdf/pdf-writer): assembly, watermarking, metadata,
-//! generation, redaction. Zone 2 (pdfium, BSD-licensed): rasterization, text
+//! generation, redaction, page text and page images. Zone 2 (pdfium, BSD-licensed): rasterization, text
 //! extraction, legacy redaction cross-validation, forms.
 //!
 //! All operations take and return `&[u8]`/`Vec<u8>` PDF bytes so the crate
@@ -16,8 +16,14 @@ pub mod fonts;
 #[cfg(feature = "pdfium")]
 pub mod forms;
 pub mod generate;
+pub(crate) mod image_check;
 pub mod meta;
 pub mod output_limit;
+pub mod page_find;
+pub mod page_images;
+pub mod page_reason;
+pub mod page_text;
+pub(crate) mod page_visibility;
 #[cfg(feature = "pdfium")]
 pub mod pdfium;
 pub(crate) mod prune;

@@ -870,6 +870,7 @@ version = "0.0.29"
 dependencies = [
  "clap",
  "csv",
+ "fax",
  "flate2",
  "image",
  "image-core",
@@ -883,6 +884,7 @@ dependencies = [
  "text-core",
  "thiserror",
  "ttf-parser",
+ "unicode-normalization",
  "weezl",
 ]
 

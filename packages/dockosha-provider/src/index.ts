@@ -6,12 +6,29 @@ import {
   csvToPdf,
   markdownToPdf,
   mergeAndWatermark,
+  mapPageRegion,
   pageCount,
+  pageImage,
+  pageImages,
+  pageText,
   probePdfEngine,
   redactPdfWithReport,
 } from "./pdf-core.js";
 import { officeToPdf } from "./office-core.js";
 
+export type {
+  PageImageInfo,
+  PageImages,
+  PageImagesResult,
+  PageReadReason,
+  PageText,
+  PageTextOptions,
+  PageTextResult,
+  PhraseLine,
+  PhrasePlace,
+  PhraseQuery,
+  PhraseResult,
+} from "./provider-interface.js";
 export { syncBrowserAssets } from "./sync-browser-assets.js";
 export type { SyncBrowserAssetsOptions } from "./sync-browser-assets.js";
 export { createPdfTools } from "./pdf-tools.js";
@@ -44,4 +61,8 @@ export const createProvider = (): DocumentProcessingProvider => ({
   officeToPdf,
   redactPdfWithReport,
   probe: probePdfEngine,
+  pageText,
+  pageImages,
+  pageImage,
+  mapPageRegion,
 });
