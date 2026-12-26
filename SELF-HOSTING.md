@@ -18,7 +18,7 @@ Consumers do not need Rust or native pdfium. Use the runtime supported by your
 host application; DocKosha pins Node.js 24.x and pnpm 11.25.0. DocYantra's own
 package test baseline requires Node.js 18 or newer.
 
-All four package versions must match; the current release is `0.0.29`:
+All four package versions must match; the current release is `0.0.30`:
 
 | Package                                  | Purpose                                              |
 | ---------------------------------------- | ---------------------------------------------------- |
@@ -32,7 +32,7 @@ The packages are public on npmjs.com, so installing them needs no token,
 scope to GitHub Packages, remove that mapping and its token first; see
 [CONSUMING.md](CONSUMING.md#install).
 
-Add only the packages your host needs, pinned to `0.0.29`, then install them
+Add only the packages your host needs, pinned to `0.0.30`, then install them
 with your package manager. DocKosha users should keep its existing manifests
 and run `pnpm install --frozen-lockfile` instead of adding dependencies manually.
 
@@ -66,7 +66,7 @@ redaction require no font I/O. Unicode text and supported Office conversion
 may need exact font faces. The font resolver can use memory/persistent caches,
 the matching offline pack, or immutable first-party HTTPS font assets.
 
-For an offline deployment, install `@samarthmn/doc-yantra-fonts` at `0.0.29`
+For an offline deployment, install `@samarthmn/doc-yantra-fonts` at `0.0.30`
 and verify your bundler ships the pack alongside the engine and worker assets.
 A custom host can instead supply a validated font provider. Fontless packages
 alone do not imply all Unicode conversion works without network access.
