@@ -857,9 +857,9 @@ describe("what the third fix round changed by mistake (DK-134)", () => {
     assert.equal(readPage(makePdf([{ content, resources: "/XObject << /M @stripes >>" }], { stripes })).text, "");
   });
 
-  test("a layer that a viewer rule switches on counts as on, also under /Not", () => {
-    const read = (layer) =>
-      readPage(
+  test("a layer that only a viewer rule switches on cannot be told, also under /Not", () => {
+    const read = (layer) => {
+      const { text: words, reason } = readPage(
         makePdf([{ content: `/OC /L BDC ${text("LAYER")} EMC`, resources: "/Properties << /L @layer >>" }], {
           catalog:
             "<< /Type /Catalog /Pages @pages /OCProperties << /OCGs [@group] /D << /BaseState /OFF " +
@@ -867,8 +867,11 @@ describe("what the third fix round changed by mistake (DK-134)", () => {
           group: "<< /Type /OCG /Name (a) /Usage << /View << /ViewState /ON >> >> >>",
           layer,
         }),
-      ).text;
-    assert.equal(read("<< /Type /OCMD /VE [/Not @group] >>"), "");
+      );
+      return [words, reason];
+    };
+    assert.deepEqual(read("<< /Type /OCMD /VE [/Not @group] >>"), ["", "visibility_unclear"]);
+    assert.deepEqual(read("<< /Type /OCMD /OCGs @group >>"), ["", "visibility_unclear"]);
   });
 
   test("white text over a box in a layer that cannot be told is not returned", () => {
@@ -878,5 +881,47 @@ describe("what the third fix round changed by mistake (DK-134)", () => {
       makePdf([{ content, resources: "/Properties << /L @layer >>" }], { layer, group: "<< /Type /OCG /Name (a) >>" }),
     );
     assert.deepEqual([words, reason], ["", "visibility_unclear"]);
+  });
+});
+
+describe("letters are judged where they have ink (DK-134 round 4)", () => {
+  const turned = (degrees, content) => {
+    const [cos, sin] = [Math.cos, Math.sin].map((of) => of((degrees * Math.PI) / 180).toFixed(5));
+    return `${KEEP} q ${cos} ${sin} ${-sin} ${cos} 300 400 cm ${content} Q`;
+  };
+
+  test("a bar that is tight on all sides hides turned and mirrored words, an underline does not", () => {
+    // "TOTAL 4417" in Helvetica 12 is 68.7 pt wide and 8.6 pt high.
+    const word = text("TOTAL 4417", 0, 0);
+    for (const degrees of [0, 30, 45, 90, 180, 270]) {
+      assert.equal(readPage(makePdf([{ content: turned(degrees, `${word} 0 g -0.5 -0.5 69.7 9.8 re f`) }])).text, "Keep", `${degrees}`);
+      assert.equal(readPage(makePdf([{ content: turned(degrees, `${word} 0 g 0 -2 68.7 0.7 re f`) }])).text, "Keep\nTOTAL 4417", `${degrees}`);
+    }
+    const mirrored = `${KEEP} q -1 0 0 1 300 400 cm ${word} 0 g -0.5 -0.5 69.7 9.8 re f Q`;
+    assert.equal(readPage(makePdf([{ content: mirrored }])).text, "Keep");
+  });
+
+  test("thin letters and signs at the end of a word are hidden with it, and read without a bar", () => {
+    for (const word of ["Bill", "Total.", "A1", "end,", "7%", "Il1", "-1.0"]) {
+      const words = text(word, 100, 700, 24);
+      assert.equal(readPage(makePdf([{ content: `${KEEP} ${words} 0 g 99.8 694.5 ${word.length * 15} 24 re f` }])).text, "Keep", word);
+      assert.equal(readPage(makePdf([{ content: words }])).text, word);
+    }
+  });
+
+  test("text that a table cell cuts off at the bottom keeps the page readable, also under its border", () => {
+    const LINE = 700;
+    for (let cut = 0; cut <= 7; cut += 0.25) {
+      for (const border of [0, 0.5, 1]) {
+        const edge = LINE + cut;
+        const content =
+          `${text("Customer name", 100, LINE + 12, 10)} q 95 ${edge} 200 40 re W n ${text("Total 4417", 100, LINE, 10)} Q ` +
+          (border ? `${border} w 95 ${edge} m 295 ${edge} l S` : "");
+        const { text: words, reason } = readPage(makePdf([{ content }]));
+        const label = `cut ${cut} pt above the baseline, border ${border} pt`;
+        assert.equal(reason, null, label);
+        assert.ok(["Customer name\nTotal 4417", "Customer name"].includes(words), `${label}: ${words}`);
+      }
+    }
   });
 });
