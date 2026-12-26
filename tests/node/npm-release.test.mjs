@@ -299,6 +299,48 @@ test("publish script publishes the four packages to npmjs.com and confirms them 
   assert.deepEqual(publishCommands(conflicting.commands), []);
 });
 
+test("the publisher waits minutes, not seconds, for npmjs.com to show a new version", async () => {
+  // npmjs.com took about four minutes to show the font pack of 0.0.30.
+  const SHOWN_AFTER_MS = 5 * 60_000;
+  const npm = fakeNpm();
+  let now = 0;
+  const publishedAt = new Map();
+  const run = (command, args, options) => {
+    const [subcommand, target] = args;
+    if (subcommand === "view") {
+      const name = target.slice(0, target.lastIndexOf("@"));
+      const since = publishedAt.get(name);
+      if (since !== undefined && now - since < SHOWN_AFTER_MS) {
+        return { status: 1, stdout: "", stderr: "npm error code E404" };
+      }
+    }
+    const result = npm.run(command, args, options);
+    if (subcommand === "publish") {
+      const name = PACKAGES.map(([, candidate]) => candidate).find((candidate) => !publishedAt.has(candidate));
+      publishedAt.set(name, now);
+    }
+    return result;
+  };
+  const wait = async (ms) => {
+    now += ms;
+  };
+  const result = await publisher.publishPackages({ root, audit() {}, run, wait });
+  assert.deepEqual(result.published.map(({ name }) => name), PACKAGES.map(([, name]) => name));
+
+  // A version that never shows ends in an error, within the job's time limit.
+  now = 0;
+  const lost = fakeNpm();
+  const neverShown = (command, args, options) =>
+    args[0] === "view" ? { status: 1, stdout: "", stderr: "npm error code E404" } : lost.run(command, args, options);
+  await assert.rejects(
+    publisher.publishPackages({ root, audit() {}, run: neverShown, wait }),
+    /the registry does not serve it yet.*re-run the failed job/u,
+  );
+  const jobs = workflowJobs(read(".github/workflows/publish-npm.yml"));
+  const limit = Number(jobs.get("publish")?.match(/timeout-minutes:\s*(\d+)/u)?.[1]) * 60_000;
+  assert.ok(limit > now * PACKAGES.length, "the publish job must outlast the wait for every package");
+});
+
 test("every package is public on npmjs.com", () => {
   for (const [path, name] of PACKAGES) {
     const manifest = readJson(`${path}/package.json`);
