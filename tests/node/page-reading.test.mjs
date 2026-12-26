@@ -1007,3 +1007,44 @@ describe("a cut-off line in a font with known outlines, as browsers write it (DK
     }
   });
 });
+
+describe("Arabic in a line that is cut off at the bottom (DK-134 round 6)", () => {
+  // The codes a, b and c stand for the Arabic letters meem, hah and dal.
+  const WORD = "\u0645\u062d\u062f";
+  const arabic = {
+    F2: "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /ToUnicode @map >>",
+    map: { dict: "", data: "3 beginbfchar <61> <0645> <62> <062D> <63> <062F> endbfchar" },
+  };
+  const show = (font, words, x) => `BT /${font} 12 Tf ${x} 700 Td (${words}) Tj ET`;
+  const read = (content) => readPage(makePdf([{ content, fonts: "/F2 @F2" }], arabic));
+  const inCell = (content, cut, border) =>
+    read(`q 95 ${700 + cut} 300 40 re W n ${content} Q ${border ? `${border} w 95 ${700 + cut} m 395 ${700 + cut} l S` : ""}`);
+
+  test("it is left out above 0.25 font sizes, and numbers and Latin words in the line stay", () => {
+    for (const border of [0, 0.5]) {
+      for (let cut = -4; cut <= 4.5; cut += 0.25) {
+        const { text: words, reason } = inCell(`${show("F2", "abc", 100)} ${show("F1", "Total 12.50", 150)}`, cut, border);
+        const label = `cut ${cut}, border ${border}`;
+        assert.equal(reason, null, label);
+        assert.ok(words.includes("Total 12.50"), label);
+        if (cut <= 2.5) assert.ok(words.includes(WORD), label);
+        if (cut >= 3.5) assert.doesNotMatch(words, /[\u0600-\u06ff]/u, label);
+      }
+    }
+  });
+
+  test("in a line that is not cut off nothing changes", () => {
+    const word = show("F2", "abc", 100);
+    for (const [label, content, expected] of [
+      ["plain", word, WORD],
+      ["underlined", `${word} 0 g 100 698 40 0.6 re f`, WORD],
+      ["struck through", `${word} 0 g 100 703 40 0.6 re f`, WORD],
+      ["in a cell with room below", `q 95 690 300 40 re W n ${word} Q`, WORD],
+      ["cut at the side", `q 90 690 60 40 re W n ${word} Q`, WORD],
+      ["under a tight bar", `${word} 0 g 99 697 24 13 re f`, ""],
+    ]) {
+      const result = read(content);
+      assert.deepEqual([result.text, result.reason === "visibility_unclear"], [expected, false], label);
+    }
+  });
+});
