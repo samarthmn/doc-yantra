@@ -925,3 +925,36 @@ describe("letters are judged where they have ink (DK-134 round 4)", () => {
     }
   });
 });
+
+describe("a line that a table cell cuts off at the bottom (DK-134 round 5)", () => {
+  // Helvetica 10: small letters are 5.2 pt high, capitals 7.2 pt.
+  const inCell = (words, cut, over = "") =>
+    readPage(makePdf([{ content: `${text("First line", 100, 712, 10)} q 95 ${700 + cut} 200 40 re W n ${text(words, 100, 700, 10)} ${over} Q` }]));
+
+  test("once nothing of its small letters shows, the whole line is left out, under every border", () => {
+    for (const words of ["once more", "Total once 4417"]) {
+      for (let cut = 5.25; cut <= 9; cut += 0.25) {
+        for (const border of ["", "[3 2] 0 d 1 w", "[0.5 0.5] 0 d 0.5 w", "2.5 w", "6 w"]) {
+          const over = border && `${border} 95 ${700 + cut} m 295 ${700 + cut} l S`;
+          const { text: read, reason } = inCell(words, cut, over);
+          assert.deepEqual([read, reason], ["First line", null], `${words}, cut ${cut}, ${border || "no border"}`);
+        }
+      }
+    }
+  });
+
+  test("while most of its small letters shows, the line is read", () => {
+    for (let cut = -4; cut <= 3; cut += 0.25) {
+      assert.equal(inCell("Total once 4417", cut).text, "First line\nTotal once 4417", `cut ${cut}`);
+    }
+  });
+
+  test("a tight bar in such a cell still hides the words", () => {
+    for (let cut = -3; cut <= 3; cut += 0.25) {
+      for (const words of ["once more", "TOTAL 4417"]) {
+        const height = words === "once more" ? 5.6 : 7.4;
+        assert.equal(inCell(words, cut, `0 g 99.5 699.6 60 ${height + 0.4} re f`).text, "First line", `${words}, cut ${cut}`);
+      }
+    }
+  });
+});
