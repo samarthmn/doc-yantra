@@ -116,7 +116,7 @@ jobs:
     needs: verify
     if: ${{ startsWith(github.ref, 'refs/tags/0.0.') && github.actor == github.repository_owner }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60 # up to 10 minutes per package until npmjs.com shows it
     permissions:
       contents: write # the GitHub release
       id-token: write # trusted publishing

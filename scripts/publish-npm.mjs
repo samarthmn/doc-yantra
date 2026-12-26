@@ -19,9 +19,11 @@ const REGISTRY = "https://registry.npmjs.org";
 const NODE_FLOOR = "22.14.0";
 // Trusted publishing (GitHub OIDC) needs npm 11.5.1 or later.
 const NPM_FLOOR = "11.5.1";
-// A just-published version can take a moment to show in the registry.
-const LIVE_CHECK_ATTEMPTS = 10;
-const LIVE_CHECK_DELAY_MS = 3000;
+// npmjs.com can take minutes to show a version it has accepted: the font pack
+// of 0.0.30 took about four. Wait up to ten minutes for each package; the
+// publish job's timeout covers all four.
+const LIVE_CHECK_ATTEMPTS = 61;
+const LIVE_CHECK_DELAY_MS = 10_000;
 const PACKAGE_ORDER = [
   ["packages/doc-yantra-fonts", "@samarthmn/doc-yantra-fonts"],
   ["pdf-core/wasm/pkg", "@samarthmn/doc-yantra"],
@@ -136,7 +138,7 @@ async function confirmLive(run, wait, tarball, publishedSoFar) {
     }
     if (attempt < LIVE_CHECK_ATTEMPTS) await wait(LIVE_CHECK_DELAY_MS);
   }
-  throw new Error(`npm publish succeeded for ${tarball.name}@${tarball.version}, but the registry does not serve it yet; check it with npm view, then rerun to publish the rest${publishedSoFar}`);
+  throw new Error(`npm publish succeeded for ${tarball.name}@${tarball.version}, but the registry does not serve it yet; wait until npm view shows it, then re-run the failed job to publish the rest${publishedSoFar}`);
 }
 
 export async function publishPackages({
