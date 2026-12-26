@@ -958,3 +958,52 @@ describe("a line that a table cell cuts off at the bottom (DK-134 round 5)", () 
     }
   });
 });
+
+describe("a cut-off line in a font with known outlines, as browsers write it (DK-134)", () => {
+  // Glyph and width of each letter in the embedded Carlito.
+  const GLYPHS = {
+    0: [394, 507], 1: [395, 507], 2: [396, 507], 5: [399, 507], T: [36, 487], o: [111, 527], t: [123, 335],
+    a: [45, 479], l: [1104, 229], n: [109, 525], c: [49, 423], e: [59, 498], m: [108, 799], r: [117, 349], ".": [310, 252],
+  };
+  const hex = (glyph) => glyph.toString(16).padStart(4, "0");
+  const program = readFileSync(join(FIXTURES, "../../../../office-core/fonts/carlito/Carlito-Regular.ttf"));
+  const embedded = {
+    F2: "<< /Type /Font /Subtype /Type0 /BaseFont /Carlito /Encoding /Identity-H /DescendantFonts [@cid] /ToUnicode @map >>",
+    cid:
+      "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /Carlito /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> " +
+      `/DW 500 /W [${Object.values(GLYPHS).map(([glyph, width]) => `${glyph} [${width}]`).join(" ")}] /CIDToGIDMap /Identity /FontDescriptor @about >>`,
+    about:
+      "<< /Type /FontDescriptor /FontName /Carlito /Flags 4 /FontBBox [0 -300 1000 1000] /ItalicAngle 0 /Ascent 952 /Descent -269 " +
+      "/CapHeight 644 /StemV 80 /FontFile2 @program >>",
+    map: {
+      dict: "",
+      data:
+        "1 begincodespacerange <0000> <ffff> endcodespacerange 15 beginbfchar " +
+        Object.entries(GLYPHS).map(([letter, [glyph]]) => `<${hex(glyph)}> <${hex(letter.charCodeAt(0))}>`).join(" ") +
+        " endbfchar",
+    },
+    program: { dict: `/Filter /FlateDecode /Length1 ${program.length}`, data: deflateSync(program) },
+  };
+  const inCell = (word, cut, border) => {
+    const show = `BT /F2 12 Tf 100 700 Td <${[...word].map((letter) => hex(GLYPHS[letter][0])).join("")}> Tj ET`;
+    const line = border ? `${border} w 95 ${700 + cut} m 295 ${700 + cut} l S` : "";
+    const content = `${text("First line", 100, 715, 10)} q 95 ${700 + cut} 200 40 re W n ${show} Q ${line}`;
+    return readPage(makePdf([{ content, fonts: "/F2 @F2" }], embedded));
+  };
+
+  test("the line is read while its small letters show, and left out as a whole after that", () => {
+    // At 12 pt the small letters of Carlito are 5.8 pt high, capitals 7.7 pt.
+    for (const word of ["Total", "once", "12.50"]) {
+      for (const border of [0, 0.5, 1.5]) {
+        for (let cut = -3; cut <= 9; cut += 0.25) {
+          const { text: read, reason } = inCell(word, cut, border);
+          const label = `${word}, cut ${cut}, border ${border}`;
+          assert.equal(reason, null, label);
+          if (cut <= 3) assert.equal(read, `First line\n${word}`, label);
+          else if (cut >= 5.75) assert.equal(read, "First line", label);
+          else assert.ok(["First line", `First line\n${word}`].includes(read), `${label}: ${read}`);
+        }
+      }
+    }
+  });
+});
