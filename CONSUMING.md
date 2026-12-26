@@ -14,14 +14,14 @@ application, follow [DocKosha self-hosting](https://github.com/samarthmn/doc-kos
 The packages are public on npmjs.com. Install them like any other npm package:
 no token, `.npmrc` entry or registry setting is needed.
 
-Pin all required packages to the same release candidate (currently `0.0.29`):
+Pin all required packages to the same release candidate (currently `0.0.30`):
 
 ```json
 {
   "dependencies": {
-    "@samarthmn/doc-yantra": "0.0.29",
-    "@samarthmn/doc-yantra-office": "0.0.29",
-    "@samarthmn/dockosha-provider-docyantra": "0.0.29"
+    "@samarthmn/doc-yantra": "0.0.30",
+    "@samarthmn/doc-yantra-office": "0.0.30",
+    "@samarthmn/dockosha-provider-docyantra": "0.0.30"
   }
 }
 ```
@@ -41,7 +41,7 @@ Fonts are optional and are never installed by default. For an offline
 deployment, add the separate font pack at the same version:
 
 ```json
-"@samarthmn/doc-yantra-fonts": "0.0.29"
+"@samarthmn/doc-yantra-fonts": "0.0.30"
 ```
 
 The default font-free path keeps font-independent operations local. Hosts that
@@ -427,7 +427,7 @@ draw it.
   not with files from a real scanner.
 
 `@samarthmn/dockosha-provider-docyantra` adapts both engines to DocKosha's
-provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.29`
+provider contract. DocKosha declares DocYantra as a mandatory direct `0.0.30`
 dependency; there is no provider-selection environment variable or fallback.
 Its `createPdfTools(engine)` wraps a PDF worker's page tools, stamps, metadata
 and images to PDF as `(input, options) => Promise<…>` functions; each returns

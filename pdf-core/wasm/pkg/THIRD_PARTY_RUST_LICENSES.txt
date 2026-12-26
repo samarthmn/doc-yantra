@@ -27,9 +27,9 @@ OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)
 
 Used by:
-- pdf-core 0.0.29
-- pdf-core 0.0.29
-- pdf-core-wasm 0.0.29
+- pdf-core 0.0.30
+- pdf-core 0.0.30
+- pdf-core-wasm 0.0.30
 
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
