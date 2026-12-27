@@ -111,6 +111,10 @@ name = "owner_locked_test"
 path = "../tests/pdf-core/owner_locked_test.rs"
 
 [[test]]
+name = "page_rewrite_test"
+path = "../tests/pdf-core/page_rewrite_test.rs"
+
+[[test]]
 name = "page_tools_test"
 path = "../tests/pdf-core/page_tools_test.rs"
 
@@ -123,8 +127,24 @@ name = "raster_test"
 path = "../tests/pdf-core/raster_test.rs"
 
 [[test]]
+name = "redact_audit_test"
+path = "../tests/pdf-core/redact_audit_test.rs"
+
+[[test]]
+name = "redact_document_test"
+path = "../tests/pdf-core/redact_document_test.rs"
+
+[[test]]
+name = "redact_fonts_test"
+path = "../tests/pdf-core/redact_fonts_test.rs"
+
+[[test]]
 name = "redact_hidden_copies_test"
 path = "../tests/pdf-core/redact_hidden_copies_test.rs"
+
+[[test]]
+name = "redact_objects_test"
+path = "../tests/pdf-core/redact_objects_test.rs"
 
 [[test]]
 name = "redact_pure_test"
@@ -133,6 +153,10 @@ path = "../tests/pdf-core/redact_pure_test.rs"
 [[test]]
 name = "redact_test"
 path = "../tests/pdf-core/redact_test.rs"
+
+[[test]]
+name = "redact_text_test"
+path = "../tests/pdf-core/redact_text_test.rs"
 
 [[test]]
 name = "stamp_test"

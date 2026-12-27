@@ -1,8 +1,8 @@
 {
   "target": "adapter",
-  "sourceHash": "4c3f77503b2d0c9b19429ec334e1a98d0414f337306ae34d56157ef1584518e5",
+  "sourceHash": "902d18b8cfe6910680b74481dad02f9fa3aad771a69185881f17c0007275a310",
   "fileCount": 19,
-  "artifactHash": "89751ead77734fd3936d4f4a9f7246a0af45714dcc35f72c7f1cfaef35d3ce17",
+  "artifactHash": "0401b9335cc403e8e3d81d1779383ddc7ee7bafbbcaa647421d1f70484721494",
   "artifactFileCount": 36,
   "artifacts": [
     {
@@ -147,13 +147,13 @@
     },
     {
       "path": "provider-interface.d.ts",
-      "sha256": "27f4c47a5657878b93ea6bdceebf86e8107446a07b90bb6a63bd5ff829489c7c",
-      "byteLength": 12571
+      "sha256": "64cf05928b82e49b0b3acd317ea669a792c58c67522447cb74bb848530066f0f",
+      "byteLength": 13356
     },
     {
       "path": "provider-interface.d.ts.map",
-      "sha256": "3b4778fc30a6935205d8b4d8380d833bbd3f41145c46880208d20e44e2a5f3c7",
-      "byteLength": 8296
+      "sha256": "df280a9e66dd68b31f6ee5003721959e4fc56780300f894df9012ab808ea2d2f",
+      "byteLength": 8318
     },
     {
       "path": "provider-interface.js",

@@ -6,7 +6,7 @@ Every test suite and fixture in the repository lives under this folder.
 | --- | --- | --- |
 | `node/` | `node --test tests/node/all.test.mjs` | The **built** npm packages (`pdf-core/wasm/pkg`, `office-core/wasm/pkg`, the adapter and the font pack), loaded by path with no install: every PDF export, redaction, Office conversion, font providers, workers, error envelopes and the release contract. |
 | `smoke/` | `node --test tests/smoke/*.test.mjs` | Self-contained package checks that need no document fixtures. `scripts/release.sh` runs these. |
-| `pdf-core/` | `cargo test` in `pdf-core/` | `pdf-core` integration tests (assembly, watermark, meta, generate, raster, extract, redaction, forms, real-file pipeline). |
+| `pdf-core/` | `cargo test` in `pdf-core/` | `pdf-core` integration tests (assembly, watermark, meta, generate, raster, extract, redaction, forms, real-file pipeline). The redaction suites are listed under [Redaction suites](#redaction-suites). |
 | `office-core/` | `cargo test` in `office-core/` | `office-core` integration tests (DOCX/PPTX/XLSX parsing, layout, fonts, PDF emission, envelope parity). |
 | `text-core/` | `cargo test` in `text-core/` | Shaping and bidi tests. |
 | `image-core/` | `cargo test` in `image-core/` | GIF and TIFF decoding (DK-22): every listed kind against its reference picture, the typed refusals, and the limits read from the header before any pixel memory is reserved. |
@@ -75,6 +75,24 @@ cd office-core && cargo test
 cd text-core && cargo test
 cd image-core && cargo test
 ```
+
+### Redaction suites
+
+| Suite | What it covers |
+| --- | --- |
+| `page_rewrite_test` | Page content read into a list and written again: text, places and drawing stay. |
+| `redact_text_test` | Which letters go, the bars, and that two sources that differ only in removed text of the same width give the same bytes. |
+| `redact_objects_test` | Paths, clips, pictures, shadings, masks and forms at an area. |
+| `redact_fonts_test` | Fonts written again from the letters still drawn: TrueType, Type 1, CFF and Type 3. |
+| `redact_document_test` | The document around the pages: what is always removed and what stays. |
+| `redact_hidden_copies_test` | Copies of removed text outside the page content: found and refused, or reported. |
+| `redact_audit_test` | The check of the output refuses each kind of mistake that a test makes on purpose. |
+| `redact_pure_test` | Requests, page boxes and rotation, comments, form fields and limits. |
+
+`fixtures/pdf-core/kept-fonts/` holds the font samples; its `README.md` says how
+they were made. `node/redact-package.test.mjs` runs the built package, and
+`node/hostile-inputs.test.mjs` makes small files that repeat, nest or point at
+themselves and expects a result or a typed error in little time.
 
 ## Fidelity harness
 

@@ -58,22 +58,25 @@ pub struct RedactOutput {
     pub pdf: Vec<u8>,
     /// Number of pages in the rewritten PDF.
     pub page_count: u32,
-    /// Notices for whole-object removals that exceeded requested rectangles,
-    /// and one notice per kind of hidden document data that was removed.
+    /// Notices for content removed beyond the requested rectangles, for hidden
+    /// text that was removed and covered text that was not (one per page), for
+    /// links, form fields and notes that may hold a copy of removed text (one
+    /// per page and kind), and one notice per kind of hidden document data that
+    /// was removed.
     /// [`crate::redact_pure::redact_pure`] returns at most
     /// [`MAX_REDACTION_WARNINGS`] of them.
     pub warnings: Vec<RedactionWarning>,
 }
 
-/// Most warnings [`crate::redact_pure::redact_pure`] returns. Every
-/// document-data warning is kept; `over_redaction` warnings past the limit
-/// are dropped in sorted order. The rewritten PDF is the same either way.
+/// Most warnings [`crate::redact_pure::redact_pure`] returns. `over_redaction`
+/// warnings past the limit are dropped first, in sorted order. The rewritten PDF is the same either way.
 pub const MAX_REDACTION_WARNINGS: usize = 1024;
 
 /// Closed machine-readable warning codes emitted by redaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RedactionWarningCode {
-    /// A whole PDF object exceeded the requested rectangle and was removed.
+    /// A letter or whole PDF object that reaches beyond the requested
+    /// rectangle was removed.
     OverRedaction,
     /// The document information dictionary (title, author, subject, keywords
     /// and other properties) was removed.
@@ -93,6 +96,21 @@ pub enum RedactionWarningCode {
     ThumbnailsRemoved,
     /// Private application data (`/PieceInfo`) was removed.
     PieceInfoRemoved,
+    /// Text on a redacted page that no reader could see was removed.
+    HiddenTextRemoved,
+    /// A black area covers text that was not removed.
+    CoveredTextKept,
+    /// The structure tree and its marks (accessibility tags) were removed.
+    TagsRemoved,
+    /// Scripts and actions that run by themselves were removed.
+    ScriptsRemoved,
+    /// XFA form data was removed. The form fields themselves stay.
+    FormDataRemoved,
+    /// Page templates and pages outside the page tree were removed.
+    HiddenPagesRemoved,
+    /// A link, form field or note that stays resembles the removed text, or
+    /// could not be compared with it.
+    PossibleCopyKept,
 }
 
 impl RedactionWarningCode {
@@ -108,6 +126,13 @@ impl RedactionWarningCode {
             Self::PageLabelsRemoved => "page_labels_removed",
             Self::ThumbnailsRemoved => "thumbnails_removed",
             Self::PieceInfoRemoved => "piece_info_removed",
+            Self::HiddenTextRemoved => "hidden_text_removed",
+            Self::CoveredTextKept => "covered_text_kept",
+            Self::TagsRemoved => "tags_removed",
+            Self::ScriptsRemoved => "scripts_removed",
+            Self::FormDataRemoved => "form_data_removed",
+            Self::HiddenPagesRemoved => "hidden_pages_removed",
+            Self::PossibleCopyKept => "possible_copy_kept",
         }
     }
 }

@@ -13,10 +13,12 @@ use serial_test::serial;
 use pdf_core::error::PdfCoreError;
 use pdf_core::extract::{extract_text, extract_text_pages, search};
 use pdf_core::meta::{self, page_count, page_sizes, validate};
+use pdf_core::page_text::{PageTextOptions, page_text};
 use pdf_core::raster::{RenderOptions, render_page};
 use pdf_core::redact::{RedactionRect, redact};
 use pdf_core::redact_pure::redact_pure;
 use pdf_core::redact_types::RedactArea;
+use pdf_core::testkit::layouts::{LayoutFont, LayoutPage, TextLayout};
 use pdf_core::testkit::sample_pdf;
 
 const PAGE_W: f64 = 612.0;
@@ -443,12 +445,34 @@ endcmap"#
     finish_doc(doc, pages_id, vec![page_id.into()])
 }
 
+/// A font program, and a map that gives characters 1 to 5 the glyphs of A to E.
+fn add_five_letters(doc: &mut Document) -> (lopdf::ObjectId, lopdf::ObjectId) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../packages/doc-yantra-fonts/fonts/LiberationSans-Regular.ttf"
+    );
+    let program = std::fs::read(path).expect("read the test font");
+    let face = ttf_parser::Face::parse(&program, 0).expect("parse the test font");
+    let mut map = vec![0, 0];
+    for letter in 'A'..='E' {
+        map.extend(face.glyph_index(letter).expect("a glyph").0.to_be_bytes());
+    }
+    let length = program.len() as i64;
+    let program = Stream::new(dictionary! { "Length1" => length }, program);
+    (
+        doc.add_object(program),
+        doc.add_object(Stream::new(dictionary! {}, map)),
+    )
+}
+
 fn fixed_two_byte_cmap_pdf() -> Vec<u8> {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
+    let (program_id, glyph_map_id) = add_five_letters(&mut doc);
     let descriptor_id = doc.add_object(dictionary! {
         "Type" => "FontDescriptor",
         "FontName" => "TwoByteCMapFixture",
+        "FontFile2" => program_id,
         "Flags" => 4,
         "FontBBox" => vec![0.into(), (-200).into(), 500.into(), 800.into()],
         "ItalicAngle" => 0,
@@ -461,6 +485,7 @@ fn fixed_two_byte_cmap_pdf() -> Vec<u8> {
         "Type" => "Font",
         "Subtype" => "CIDFontType2",
         "BaseFont" => "TwoByteCMapFixture",
+        "CIDToGIDMap" => glyph_map_id,
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::string_literal("Adobe"),
             "Ordering" => Object::string_literal("Identity"),
@@ -534,9 +559,11 @@ endcmap"#
 fn embedded_vertical_cmap_pdf(dictionary_wmode: i64, program_wmode: i64) -> Vec<u8> {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
+    let (program_id, glyph_map_id) = add_five_letters(&mut doc);
     let descriptor_id = doc.add_object(dictionary! {
         "Type" => "FontDescriptor",
         "FontName" => "VerticalCMapFixture",
+        "FontFile2" => program_id,
         "Flags" => 4,
         "FontBBox" => vec![0.into(), (-200).into(), 500.into(), 800.into()],
         "ItalicAngle" => 0,
@@ -549,6 +576,7 @@ fn embedded_vertical_cmap_pdf(dictionary_wmode: i64, program_wmode: i64) -> Vec<
         "Type" => "Font",
         "Subtype" => "CIDFontType2",
         "BaseFont" => "VerticalCMapFixture",
+        "CIDToGIDMap" => glyph_map_id,
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::string_literal("Adobe"),
             "Ordering" => Object::string_literal("Identity"),
@@ -981,6 +1009,28 @@ fn type3_encoding_pdf(encoding: Object) -> Vec<u8> {
         "Resources" => dictionary! { "Font" => dictionary! { "F3" => font_id } },
     });
     finish_doc(doc, pages_id, vec![page_id.into()])
+}
+
+/// The font has blank letters, an unused code with a letter that is wider, and
+/// letters a little wider than `/Widths` says.
+#[test]
+#[serial]
+fn type3_fonts_of_chrome_and_ghostscript_are_redacted() {
+    let page = LayoutPage {
+        font: LayoutFont::Type3,
+        ..LayoutPage::new(TextLayout::OneString, "Ann Lee")
+    };
+    let pdf = page.pdf();
+    assert!(decoded_graph_content_contains(&pdf, "Ann Lee"));
+    let area = page.area(page.word_box(0.1, 0.5));
+    let output = redact_pure(&pdf, &[area]).expect("redact a Type 3 word");
+    for part in ["Ann", "Lee"] {
+        assert!(!decoded_graph_content_contains(&output.pdf, part), "{part}");
+    }
+    let text = page_text(&output.pdf, &PageTextOptions::default()).expect("read the page");
+    let text = &text.pages[0].text;
+    assert!(text.starts_with("Buyer:"), "{text}");
+    assert!(!text.contains("Ann") && !text.contains("Lee"), "{text}");
 }
 
 fn transformed_type3_run_pdf() -> Vec<u8> {
@@ -1417,9 +1467,11 @@ fn shading_pdf() -> Vec<u8> {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
     let shading_id = doc.add_object(dictionary! {
-        "ShadingType" => 2,
+        // A function of the place: it can draw letters.
+        "ShadingType" => 1,
         "ColorSpace" => "DeviceRGB",
-        "Coords" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Domain" => vec![0.into(), 1.into(), 0.into(), 1.into()],
+        "Matrix" => vec![612.into(), 0.into(), 0.into(), 792.into(), 0.into(), 0.into()],
         "Function" => dictionary! {
             "FunctionType" => 2,
             "Domain" => vec![0.into(), 1.into()],
@@ -1428,7 +1480,6 @@ fn shading_pdf() -> Vec<u8> {
             "N" => 1,
             "AuditMarker" => Object::string_literal("SHADING-DICT-SECRET-61aa"),
         },
-        "Extend" => vec![true.into(), true.into()],
     });
     let content_id = doc.add_object(Stream::new(dictionary! {}, b"/ShadeSecret sh".to_vec()));
     let page_id = doc.add_object(dictionary! {
@@ -1541,7 +1592,8 @@ fn clipping_form_pdf() -> Vec<u8> {
                 Operation::new("re", vec![0.into(), 0.into(), 100.into(), 100.into()]),
                 Operation::new("W", vec![]),
                 Operation::new("S", vec![]),
-                Operation::new("re", vec![150.into(), 150.into(), 50.into(), 50.into()]),
+                // Partly in the clip.
+                Operation::new("re", vec![50.into(), 50.into(), 150.into(), 150.into()]),
                 Operation::new("f", vec![]),
             ],
         }
@@ -2508,7 +2560,8 @@ fn partial_multibyte_show_never_splits_a_two_byte_code() {
         .flatten()
         .collect::<Vec<_>>();
 
-    assert_eq!(remaining, vec![0, 1, 0, 2, 0, 4, 0, 5]);
+    // The letters that are left are numbered again.
+    assert_eq!(remaining, vec![0, 1, 0, 2, 0, 3, 0, 4]);
     for survivor in ["A", "B", "D", "E"] {
         assert_query_geometry_unchanged(&input, &output.pdf, survivor);
     }
@@ -2858,9 +2911,9 @@ fn embedded_cmap_word_spacing_uses_source_code_not_tounicode_text() {
     // Tw applies only to single-byte code 0x20. Here ToUnicode maps CID code 0x01 to
     // U+0020, so an engine that keyed word spacing off the *decoded text* would apply
     // Tw=-100 to the leading glyphs and shift the rendered `X` far left of the
-    // rectangle. Keying off the source code keeps `X` in x=102..112, so exactly that
-    // glyph is removed and the three preceding codes survive untouched.
-    assert_eq!(page_shown_bytes(&output.pdf), vec![1, 1, 1]);
+    // rectangle and leave it. Keying off the source code keeps `X` in x=102..112, so
+    // it is removed, and with it the three blanks, which now lead to nothing.
+    assert_eq!(page_shown_bytes(&output.pdf), Vec::<u8>::new());
     assert!(
         !extract_text(&output.pdf)
             .expect("extract misleading-space CMap output")
@@ -2957,7 +3010,7 @@ fn marked_content_scope_crossing_text_object_boundary_fails_closed() {
 }
 
 #[test]
-fn intersecting_actual_text_marked_content_fails_closed() {
+fn replacement_text_goes_with_the_text_it_stands_for() {
     let input = pdf_with_operations(vec![
         Operation::new(
             "BDC",
@@ -2972,15 +3025,40 @@ fn intersecting_actual_text_marked_content_fails_closed() {
         Operation::new("Tf", vec!["F1".into(), 20.into()]),
         Operation::new("Td", vec![72.into(), 720.into()]),
         Operation::new("Tj", vec![Object::string_literal("VISIBLE-SECRET")]),
+        Operation::new("Td", vec![0.into(), (-600).into()]),
+        Operation::new("Tj", vec![Object::string_literal("KEPT")]),
         Operation::new("ET", vec![]),
         Operation::new("EMC", vec![]),
     ]);
 
-    assert_unsupported(redact_pure(&input, &[full_page_area(0)]));
+    let has_replacement = |pdf: &[u8]| {
+        page_operations(pdf).iter().any(|operation| {
+            operation.operands.iter().any(|operand| {
+                operand.as_dict().is_ok_and(|dict| {
+                    dict.get(b"ActualText").and_then(Object::as_str).ok()
+                        == Some(b"REPLACEMENT-SECRET".as_slice())
+                })
+            })
+        })
+    };
+    assert!(has_replacement(&input));
+
+    // The words stand for the kept text as well, so they go even though a part
+    // of what they stand for stays.
+    let output = redact_pure(&input, &[top_text_area(0)]).expect("redact replaced text");
+    assert!(!has_replacement(&output.pdf));
+    assert!(!bytes_contain(&output.pdf, "REPLACEMENT-SECRET"));
+    assert!(!bytes_contain(&output.pdf, "VISIBLE-SECRET"));
+    assert_eq!(page_shown_bytes(&output.pdf), b"KEPT".to_vec());
+
+    // Clear of the area they stay.
+    let output = redact_pure(&input, &[area_for_region(0, 0, 400.0, 500.0, 300.0, 400.0)])
+        .expect("redact an empty place");
+    assert!(has_replacement(&output.pdf));
 }
 
 #[test]
-fn used_extgstate_soft_mask_fails_closed() {
+fn a_soft_mask_goes_with_what_is_under_it() {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
     let mask_group_id = doc.add_object(Stream::new(
@@ -3022,11 +3100,12 @@ fn used_extgstate_soft_mask_fails_closed() {
     });
     let input = finish_doc(doc, pages_id, vec![page_id.into()]);
 
-    assert_unsupported(redact_pure(&input, &[full_page_area(0)]));
+    let output = redact_pure(&input, &[full_page_area(0)]).expect("redact the whole page");
+    assert!(!bytes_contain(&output.pdf, "SMask"));
 }
 
 #[test]
-fn used_pattern_scn_color_fails_closed() {
+fn a_pattern_goes_with_the_line_that_has_it() {
     let mut doc = Document::with_version("1.7");
     let pages_id = doc.new_object_id();
     let pattern_id = doc.add_object(Stream::new(
@@ -3063,7 +3142,8 @@ fn used_pattern_scn_color_fails_closed() {
     });
     let input = finish_doc(doc, pages_id, vec![page_id.into()]);
 
-    assert_unsupported(redact_pure(&input, &[full_page_area(0)]));
+    let output = redact_pure(&input, &[full_page_area(0)]).expect("redact the whole page");
+    assert!(!bytes_contain(&output.pdf, "Pattern"));
 }
 
 #[test]
@@ -3104,20 +3184,19 @@ fn encrypted_pdf_fails_closed() {
 }
 
 #[test]
-fn intersecting_form_is_removed_in_full_and_pruned() {
+fn text_of_an_intersecting_form_is_removed_and_the_form_pruned() {
     let secret = "FORM-SECRET-prune";
     let input = form_pdf(secret, true);
     let output = redact_pure(&input, &[top_text_area(0)]).expect("redact form");
 
+    // The form is read letter by letter; nothing else is in it, so it goes too.
     assert!(!bytes_contain(&output.pdf, secret));
     assert!(
-        output
-            .warnings
+        page_operations(&output.pdf)
             .iter()
-            .any(|warning| warning.kind.as_str() == "form_xobject"),
-        "expected excess-coverage warning, got {:?}",
-        output.warnings
+            .all(|operation| operation.operator != "Do")
     );
+    assert_eq!(output.warnings, Vec::new());
     assert_single_page_with_requested_coverage(&output.pdf);
 }
 
@@ -3173,6 +3252,74 @@ fn intersecting_inline_image_is_removed_with_its_exact_samples() {
     assert_single_page_with_requested_coverage(&output.pdf);
 }
 
+/// Ghostscript writes small pictures into the content, packed and with entries
+/// that are arrays and dictionaries.
+#[test]
+fn inline_images_of_every_form_stay_or_go() {
+    let mut packed = compressed_stream(dictionary! {}, &[7; 300]).content;
+    packed.insert(0, b' ');
+    let pictures: [(&str, &[u8]); 6] = [
+        (
+            "/CS/Named/W 10/H 10/BPC 8/F/Fl/DP<</Predictor 1/Columns 10/Colors 3>>",
+            &packed,
+        ),
+        ("/W 1/H 1/BPC 8/CS/RGB/F[/AHx]/DP[null]", b"\nFF EI 00 00>"),
+        ("/W 8/H 1/BPC 1/IM true/D[1 0]", b" \x55"),
+        ("/W 8/H 1/BPC 1/CS[/I/RGB 1<000000FFFFFF>]/F/AHx", b" 55>"),
+        ("/W 1/H 1/BPC 8/CS/Named/F/AHx", b" 010203>"),
+        ("/W 1/H 1/BPC 8/CS/G", b" \x01"),
+    ];
+    for (entries, data) in pictures {
+        let mut content = b"q 100 0 0 50 300 100 cm\nBI ".to_vec();
+        content.extend_from_slice(entries.as_bytes());
+        content.extend_from_slice(b" ID");
+        content.extend_from_slice(data);
+        content.extend_from_slice(b"\nEI Q\nBT /F1 12 Tf 72 700 Td (Pay Priya) Tj ET\n");
+        let resources = dictionary! {
+            "Font" => dictionary! { "F1" => dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+            } },
+            "ColorSpace" => dictionary! { "Named" => vec![
+                "CalRGB".into(),
+                dictionary! { "WhitePoint" => vec![1.into(), 1.into(), 1.into()] }.into(),
+            ] },
+        };
+        let input = pdf_with_raw_content(content, dictionary! {}, resources);
+        let text = |pdf: &[u8]| extract_text(pdf).expect("read the text");
+        // The name goes and the picture stays.
+        let near_name = area(0, 15.0, 9.0, 20.0, 5.0);
+        let output = redact_pure(&input, &[near_name]).expect("redact the name");
+        assert!(!text(&output.pdf).contains("Priya"), "{entries}");
+        let count = |pdf: &[u8]| pdf.windows(4).filter(|word| *word == b"\nEI\n").count();
+        assert_eq!(count(&page_content(&output.pdf)), 1, "{entries}");
+        if entries.contains("Named") {
+            let content = page_content(&output.pdf);
+            let content = String::from_utf8_lossy(&content);
+            assert!(!content.contains("/Named"), "the resource has a new name");
+            assert!(bytes_contain(&output.pdf, "CalRGB"));
+        }
+        // It can be read again.
+        redact_pure(&output.pdf, &[area(0, 80.0, 80.0, 2.0, 2.0)]).expect(entries);
+        // The picture goes and the text stays.
+        let on_picture = area(0, 55.0, 83.0, 5.0, 2.0);
+        let output = redact_pure(&input, &[on_picture]).expect("redact the picture");
+        assert!(text(&output.pdf).contains("Priya"), "{entries}");
+        assert_eq!(count(&page_content(&output.pdf)), 0, "{entries}");
+    }
+    // The end of this data is not clear.
+    let content = b"BI /W 9 /H 9 /BPC 8 /CS /Named ID abcEI Q".to_vec();
+    let input = pdf_with_raw_content(content, dictionary! {}, dictionary! {});
+    assert_unsupported(redact_pure(&input, &[full_page_area(0)]));
+}
+
+fn page_content(pdf: &[u8]) -> Vec<u8> {
+    let document = Document::load_mem(pdf).expect("load the page");
+    let page = document.get_pages()[&1];
+    document.get_page_content(page).expect("read the page")
+}
+
 #[test]
 fn intersecting_image_xobject_and_masks_are_removed_and_pruned() {
     let input = image_xobject_pdf(false);
@@ -3226,7 +3373,8 @@ fn intersecting_painted_clip_keeps_clip_and_suppresses_only_paint() {
         Operation::new("re", vec![72.into(), 600.into(), 160.into(), 130.into()]),
         Operation::new("W", vec![]),
         Operation::new("S", vec![]),
-        Operation::new("re", vec![350.into(), 450.into(), 80.into(), 80.into()]),
+        // Partly in the clip.
+        Operation::new("re", vec![200.into(), 450.into(), 230.into(), 200.into()]),
         Operation::new("f", vec![]),
     ]);
     let selected = area_for_region(0, 0, 70.0, 85.0, 680.0, 700.0);
@@ -3246,7 +3394,7 @@ fn intersecting_painted_clip_keeps_clip_and_suppresses_only_paint() {
 
 #[test]
 #[serial(pdfium)]
-fn clipping_q_q_scope_is_retained_without_escaping() {
+fn clip_with_nothing_left_under_it_is_not_written() {
     let input = pdf_with_operations(vec![
         Operation::new("q", vec![]),
         Operation::new("re", vec![72.into(), 600.into(), 160.into(), 130.into()]),
@@ -3260,25 +3408,13 @@ fn clipping_q_q_scope_is_retained_without_escaping() {
     let output = redact_pure(&input, &[selected]).expect("rewrite scoped clipping path");
     let operations = page_operations(&output.pdf);
 
-    assert_operator_pair(&operations, "W", "n");
-    let retained_clip = operations
-        .iter()
-        .position(|operation| operation.operator == "W")
-        .expect("retained clip");
-    let restored = operations
-        .iter()
-        .skip(retained_clip)
-        .position(|operation| operation.operator == "Q")
-        .map(|offset| retained_clip + offset)
-        .expect("clip graphics state is restored");
-    let later_fill = operations
-        .iter()
-        .skip(restored + 1)
-        .any(|operation| operation.operator == "f");
-    assert!(later_fill, "content after Q was incorrectly clipped away");
+    assert!(
+        operations.iter().all(|operation| operation.operator != "W"),
+        "a clip that nothing is painted under says where something was"
+    );
     assert!(
         pixel_is_dark(&output.pdf, 390, 490),
-        "the retained clip escaped its q/Q scope"
+        "content after the clip was incorrectly clipped away"
     );
 }
 
@@ -3290,7 +3426,7 @@ fn intersecting_even_odd_clip_retains_winding_rule() {
         Operation::new("re", vec![140.into(), 640.into(), 60.into(), 50.into()]),
         Operation::new("W*", vec![]),
         Operation::new("S", vec![]),
-        Operation::new("re", vec![72.into(), 580.into(), 220.into(), 170.into()]),
+        Operation::new("re", vec![100.into(), 580.into(), 192.into(), 170.into()]),
         Operation::new("f", vec![]),
     ]);
     let selected = area_for_region(0, 0, 70.0, 85.0, 680.0, 700.0);
@@ -3315,7 +3451,8 @@ fn intersecting_fill_and_clip_replaces_fill_with_end_path() {
         Operation::new("re", vec![72.into(), 600.into(), 160.into(), 130.into()]),
         Operation::new("W", vec![]),
         Operation::new("f", vec![]),
-        Operation::new("re", vec![350.into(), 450.into(), 80.into(), 80.into()]),
+        // Partly in the clip.
+        Operation::new("re", vec![200.into(), 450.into(), 230.into(), 200.into()]),
         Operation::new("f", vec![]),
     ]);
     let selected = area_for_region(0, 0, 70.0, 85.0, 680.0, 700.0);
@@ -3348,7 +3485,8 @@ fn transformed_painted_clip_is_retained_in_device_space() {
         Operation::new("re", vec![0.into(), 100.into(), 80.into(), 65.into()]),
         Operation::new("W", vec![]),
         Operation::new("S", vec![]),
-        Operation::new("re", vec![150.into(), 20.into(), 40.into(), 40.into()]),
+        // Partly in the clip.
+        Operation::new("re", vec![40.into(), 20.into(), 150.into(), 100.into()]),
         Operation::new("f", vec![]),
         Operation::new("Q", vec![]),
     ]);
@@ -3424,10 +3562,13 @@ fn clipping_form_inherits_invoking_line_width_for_path_geometry() {
     );
     let selected = area_for_region(0, 0, 220.0, 280.0, 464.0, 469.0);
     let output = redact_pure(&input, &[selected]).expect("redact inherited-width Form stroke");
-    let operations = form_operations(&output.pdf);
+    let operations = page_operations(&output.pdf);
 
+    // The line was all that the form drew, so the form is gone with it.
     assert!(
-        operations.iter().all(|operation| operation.operator != "S"),
+        operations
+            .iter()
+            .all(|operation| !matches!(operation.operator.as_str(), "S" | "Do")),
         "path enlarged by the invoking line width survived: {operations:?}"
     );
 }
@@ -3441,8 +3582,10 @@ fn nested_form_resources_merge_inherited_and_local_entries() {
 
     assert!(!bytes_contain(&output.pdf, "NESTED-RESOURCE-SECRET"));
     assert!(!extracted.contains("NESTED-RESOURCE-SECRET"));
+    // The last two letters lie beyond the `/BBox` of the form, where no reader
+    // sees them, so they do not stay in a form that is written again.
     assert!(
-        extracted.contains("NESTED-RESOURCE-KEEP"),
+        extracted.contains("NESTED-RESOURCE-KE") && !extracted.contains("KEEP"),
         "local nested font content disappeared: {extracted:?}"
     );
     assert_eq!(
@@ -3464,10 +3607,12 @@ fn intersecting_widget_field_value_and_appearance_are_removed_and_pruned() {
 }
 
 #[test]
-fn struct_tree_actual_text_without_marked_content_fails_closed() {
+fn struct_tree_actual_text_without_marked_content_goes_with_the_tree() {
     let input = struct_tree_without_marked_content_pdf();
+    let output = redact_pure(&input, &[top_text_area(0)]).expect("redact the tagged page");
 
-    assert_unsupported(redact_pure(&input, &[top_text_area(0)]));
+    assert!(!bytes_contain(&output.pdf, "STRUCT-ACTUALTEXT-SECRET-8a77"));
+    assert!(!bytes_contain(&output.pdf, "StructTreeRoot"));
 }
 
 #[test]
@@ -3512,7 +3657,7 @@ fn shading_disjoint_from_redaction_under_active_clip_is_preserved() {
 #[serial(pdfium)]
 fn intersecting_clipped_shading_coverage_is_bounded_by_active_clip() {
     let input = clipped_shading_pdf();
-    let selected = area_for_region(0, 0, 30.0, 40.0, 30.0, 40.0);
+    let selected = area_for_region(0, 0, 15.0, 75.0, 15.0, 75.0);
     let output = redact_pure(&input, &[selected]).expect("remove intersecting clipped shading");
 
     assert!(
@@ -3529,40 +3674,26 @@ fn intersecting_clipped_shading_coverage_is_bounded_by_active_clip() {
 
 #[test]
 #[serial(pdfium)]
-fn graphics_disjoint_from_redaction_under_active_clip_are_preserved() {
+fn graphics_hidden_by_a_clip_do_not_stay_on_a_redacted_page() {
     let input = disjoint_clipped_graphics_pdf();
-    let selected = area_for_region(0, 0, 410.0, 420.0, 410.0, 420.0);
-    let output = redact_pure(&input, &[selected]).expect("preserve disjoint clipped graphics");
-    let operations = page_operations(&output.pdf);
+    // Over their hidden places, and far from everything.
+    for (left, right) in [(410.0, 420.0), (210.0, 220.0)] {
+        let selected = area_for_region(0, 0, left, right, 410.0, 420.0);
+        let output = redact_pure(&input, &[selected]).expect("redact clipped graphics");
 
-    assert!(
-        operations
-            .iter()
-            .any(|operation| operation.operator == "BI"),
-        "disjoint clipped inline image was removed"
-    );
-    assert_eq!(
-        operations
-            .iter()
-            .filter(|operation| operation.operator == "Do")
-            .count(),
-        2,
-        "disjoint clipped image/Form XObjects were removed"
-    );
-    assert!(
-        operations
-            .iter()
-            .filter(|operation| operation.operator == "f")
-            .count()
-            >= 1,
-        "disjoint clipped vector path was removed"
-    );
-    assert!(bytes_contain(&output.pdf, "CLIPPED-IMAGE-KEEP-b1e4"));
-    assert!(bytes_contain(&output.pdf, "CLIPPED-FORM-KEEP-c7a2"));
-    assert!(
-        !pixel_is_dark(&output.pdf, 445, 445),
-        "raw bounds from invisible clipped graphics blackened unrelated content"
-    );
+        assert!(
+            page_operations(&output.pdf)
+                .iter()
+                .all(|operation| !matches!(operation.operator.as_str(), "BI" | "Do" | "W")),
+            "a picture that nobody can see is still on the page"
+        );
+        assert!(!bytes_contain(&output.pdf, "CLIPPED-IMAGE-KEEP-b1e4"));
+        assert!(!bytes_contain(&output.pdf, "CLIPPED-FORM-KEEP-c7a2"));
+        assert!(
+            !pixel_is_dark(&output.pdf, 445, 445),
+            "raw bounds from invisible clipped graphics blackened unrelated content"
+        );
+    }
 }
 
 // DK-24 (Q42): this test used to expect the title and author to survive.
@@ -3607,7 +3738,8 @@ fn partial_text_object_selection_rewrites_only_intersecting_glyphs() {
     assert!(!extract_text(&output.pdf).unwrap().contains("SECRET"));
     assert_query_geometry_unchanged(&input, &output.pdf, "ALPHA");
     assert_query_geometry_unchanged(&input, &output.pdf, "OMEGA");
-    assert_eq!(page_show_count(&output.pdf), 1);
+    // What follows the removed text is placed on its own.
+    assert_eq!(page_show_count(&output.pdf), 2);
 }
 
 #[test]
@@ -3645,7 +3777,11 @@ fn warning_output_is_deterministic_and_stably_sorted() {
         first
             .warnings
             .iter()
-            .all(|warning| warning.code.as_str() == "over_redaction")
+            // The black rectangle stays, and the text that it hides goes.
+            .all(|warning| matches!(
+                warning.code.as_str(),
+                "over_redaction" | "hidden_text_removed"
+            ))
     );
 }
 

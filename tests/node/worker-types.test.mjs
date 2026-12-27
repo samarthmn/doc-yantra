@@ -48,7 +48,7 @@ test("source redaction declarations use the complete literal warning contract", 
   const pdfDeclaration = readFileSync(join(ROOT, "pdf-core", "wasm", "worker.d.ts"), "utf8");
   assert.match(pdfDeclaration, /warnings: RedactionWarning\[\]/);
   // DK-24: the PDF engine also reports each kind of removed document data,
-  // with kind 'document' and page 0.
+  // with kind 'document' and page 0, and what a person should look at.
   const pdfWarning = pdfDeclaration.match(/interface RedactionWarning\s*\{([\s\S]*?)\n\}/)?.[1];
   for (const code of [
     "document_info_removed",
@@ -59,6 +59,13 @@ test("source redaction declarations use the complete literal warning contract", 
     "page_labels_removed",
     "thumbnails_removed",
     "piece_info_removed",
+    "tags_removed",
+    "scripts_removed",
+    "form_data_removed",
+    "hidden_pages_removed",
+    "hidden_text_removed",
+    "covered_text_kept",
+    "possible_copy_kept",
   ]) {
     assert.match(pdfWarning, new RegExp(`code:[^;]*['"]${code}['"]`), `pdf-core omits ${code}`);
   }

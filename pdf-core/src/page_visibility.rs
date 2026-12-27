@@ -3198,7 +3198,7 @@ impl<'a> Judge<'a> {
 
 /// How many samples the mask of a picture claims to have. Its data counts too:
 /// many pictures can name the same mask.
-fn mask_samples(document: &Document, stream: &Stream) -> u64 {
+pub(crate) fn mask_samples(document: &Document, stream: &Stream) -> u64 {
     let mask = [b"SMask".as_slice(), b"Mask"]
         .iter()
         .find_map(|key| {

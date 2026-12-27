@@ -9,6 +9,7 @@ use lopdf::content::Content;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use crate::error::{PdfCoreError, Result};
+use crate::pdf_load::load_document;
 
 /// Page-tree attributes that pages may inherit from ancestor `Pages` nodes
 /// (PDF 32000-1 §7.7.3.4). They must be materialized onto each page dict
@@ -1928,7 +1929,7 @@ fn load_doc(bytes: &[u8]) -> Result<Document> {
     if bytes.is_empty() {
         return Err(PdfCoreError::InvalidInput("empty PDF input".into()));
     }
-    let doc = Document::load_mem(bytes)?;
+    let doc = load_document(bytes)?;
     crate::meta::guard_object_count(&doc)?;
     Ok(doc)
 }
@@ -2029,7 +2030,7 @@ fn page_ids_for(
 /// Copies inheritable attributes (Resources, MediaBox, CropBox, Rotate) from
 /// ancestor `Pages` nodes onto every page dict that is missing them, so pages
 /// can safely be re-parented to a flat root without losing fonts or size.
-fn materialize_inherited_attributes(doc: &mut Document) -> Result<()> {
+pub(crate) fn materialize_inherited_attributes(doc: &mut Document) -> Result<()> {
     let mut budget = MergeBudget::default();
     materialize_inherited_attributes_with_budget(doc, &mut budget)
 }
@@ -2141,7 +2142,7 @@ pub(crate) fn validate_output_pdf(
     let fail = |detail: &str| {
         PdfCoreError::OutputValidation(format!("output validation failed ({operation}): {detail}"))
     };
-    let doc = Document::load_mem(bytes).map_err(|_| fail("output does not parse"))?;
+    let doc = load_document(bytes).map_err(|_| fail("output does not parse"))?;
     let catalog = doc.catalog().map_err(|_| fail("catalog is not loadable"))?;
     if catalog
         .get(b"Type")

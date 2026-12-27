@@ -450,9 +450,24 @@ describe("ordinary documents of the first fix round (DK-134)", () => {
     assert.deepEqual(reasons(written(Buffer.alloc(300 * 1024 * 1024, 32))), ["too_complex", null]);
   });
 
-  test("redaction still refuses such a page", () => {
+  test("such a page is redacted like any other, also when its data is hexadecimal", () => {
+    const hexadecimal = makePdf([{ content: "" }, NEXT_PAGE], {
+      content0: { dict: "/Filter /ASCIIHexDecode", data: `${Buffer.from(agreement).toString("hex")}>` },
+    });
+    for (const pdf of [reportLab(written(agreement)), hexadecimal]) {
+      const [phrase] = readText(pdf, { phrases: [{ pageIndex: 0, text: "Jane Doe" }] }).phrases;
+      const areas = phrase.places.flatMap(({ lines }) =>
+        lines.map(({ redactArea }) => ({ pageIndex: 0, ...redactArea })),
+      );
+      assert.equal(areas.length, 1);
+      const report = main.redact_pdf_with_report(pdf, JSON.stringify(areas));
+      assert.deepEqual(readText(report.pdf).pages.map((page) => page.text), ["Signed by", "NEXT PAGE"]);
+    }
+  });
+
+  test("redaction refuses a page in a format that it cannot read", () => {
     const areas = JSON.stringify([{ pageIndex: 0, left: 10, top: 10, width: 30, height: 5 }]);
-    assert.throws(() => main.redact_pdf(reportLab(written(agreement)), areas), /unsupported/u);
+    assert.throws(() => main.redact_pdf(fixture("reasons/unsupported.pdf"), areas), /"code":"unsupported_feature"/u);
   });
 
   test("words in table cells that touch stay apart, although the edge cuts off the space", () => {

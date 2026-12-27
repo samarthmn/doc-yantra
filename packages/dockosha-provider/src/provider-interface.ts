@@ -78,6 +78,20 @@ export type OfficePdfResult =
 export type RedactionWarning =
   | string
   | {
+      /**
+       * A person should look at `over_redaction` (more was removed than the
+       * areas cover), `covered_text_kept` (a black area covers text that stays),
+       * `possible_copy_kept` (a link, note, form field or picture that stays may
+       * show what was removed) and any code that is not known here.
+       *
+       * For information: `hidden_text_removed`, and one code with the kind
+       * `document` and page 0 for each kind of document data that was removed:
+       * `document_info_removed`, `xmp_metadata_removed`, `attachments_removed`,
+       * `bookmarks_removed`, `named_destinations_removed`,
+       * `page_labels_removed`, `thumbnails_removed`, `piece_info_removed`,
+       * `tags_removed`, `scripts_removed`, `form_data_removed` and
+       * `hidden_pages_removed`.
+       */
       code: string;
       page: number;
       kind?: string;
