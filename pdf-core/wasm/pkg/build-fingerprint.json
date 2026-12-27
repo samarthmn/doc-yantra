@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "37a24c78ae45bb110eb837e6d019eb903ac2dffddac39f40e5da44e9c46527f5",
+  "sourceHash": "bb213ab793bf3410a21e15dc64a23ef9275f6b1802ebda5b892f8f529e275da2",
   "fileCount": 85,
-  "artifactHash": "c0b6a7f9b22d74a00f8516a32c5fc6af9b23bc2dd7e41a696d53ae17bfb9ab09",
+  "artifactHash": "0a4e915c89b965950780b70e4a9c56c0a5e951ff99664e17ba273d3363bd9252",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -32,7 +32,7 @@
     },
     {
       "path": "THIRD_PARTY_RUST_LICENSES.txt",
-      "sha256": "a98d5b49ab1c7e03d770579eb8f7bd564300d73f3fdad56e45012284f1920db9",
+      "sha256": "8a1a6f5e9e63b0d28bf05f87f021e32b473a2e1395d899f5896766e8dd87dc06",
       "byteLength": 316392
     },
     {
@@ -52,7 +52,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "99eb886cbee1cfd20fd4df80c84922f969e9e856951016452176684699143ace",
+      "sha256": "25e213cf4d75e03aa2264d408a2105ed6a7e4b5e650c715e351f8f358b70a25d",
       "byteLength": 1900
     },
     {
@@ -67,8 +67,8 @@
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "b39807268deb58ecb77ea3b5e24b1b52a0a014351b9807151d5cf759e7198397",
-      "byteLength": 8434498
+      "sha256": "cdc18a16c1fedbaf726d7dcbd7a2d02727af34afe65e4da71e0864cc2bf68b5a",
+      "byteLength": 8434488
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",

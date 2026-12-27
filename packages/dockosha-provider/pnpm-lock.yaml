@@ -9,11 +9,11 @@ importers:
   .:
     dependencies:
       '@samarthmn/doc-yantra':
-        specifier: 0.0.30
-        version: 0.0.30
+        specifier: 0.0.31
+        version: 0.0.31
       '@samarthmn/doc-yantra-office':
-        specifier: 0.0.30
-        version: 0.0.30
+        specifier: 0.0.31
+        version: 0.0.31
       zod:
         specifier: ^4.1.1
         version: 4.4.3
@@ -27,11 +27,11 @@ importers:
 
 packages:
 
-  '@samarthmn/doc-yantra-office@0.0.30':
-    resolution: {integrity: sha512-87HuQ/hdfeDkO/b1FB8a1SCt95W24EONho9sRbtr0j6GlnX9brkDPw4STbz0WZAhF1JyW0utD1MH5n65um4iug==}
+  '@samarthmn/doc-yantra-office@0.0.31':
+    resolution: {integrity: sha512-XtAfRqJZYTrutSvC8hf7Lq7MQbVCbSXdSdzx9aKTc21DVSYFlac1aWtsWgpT6rxZ8yQD4Kft7UpBj9Kxt4Xp0A==}
 
-  '@samarthmn/doc-yantra@0.0.30':
-    resolution: {integrity: sha512-dVPlXNA3MKGg/WHJR+BaeXy6kacyN1EvkLv4P7pCPawERAmTNRWz0raOzdpDOfK8BT+zEFJd5Z9i3VKPVSehBw==}
+  '@samarthmn/doc-yantra@0.0.31':
+    resolution: {integrity: sha512-yVDWyC8TXXcciWxagHKRNak1WI0luq8CeI7Vsmj/z/Z3q2z/uI8xY4CncERnxVh4ZlU4Yce8qT61t7qJbE6yOQ==}
 
   '@types/node@20.19.43':
     resolution: {integrity: sha512-6oYBAi5ikg4Pl+kGsoYtawUMBT2zZMCvPNF7pVLnHZfd1zf38DRiWn/gT01RYCdUqkv7Fhr+C9ot4/tb+2sVvA==}
@@ -49,9 +49,9 @@ packages:
 
 snapshots:
 
-  '@samarthmn/doc-yantra-office@0.0.30': {}
+  '@samarthmn/doc-yantra-office@0.0.31': {}
 
-  '@samarthmn/doc-yantra@0.0.30': {}
+  '@samarthmn/doc-yantra@0.0.31': {}
 
   '@types/node@20.19.43':
     dependencies:
