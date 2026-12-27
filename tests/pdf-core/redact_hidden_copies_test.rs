@@ -24,9 +24,6 @@ const SECRET: &str = "REDACT-ME-4242";
 /// the page dictionary and the catalog.
 type Customize = Box<dyn Fn(&mut Document, ObjectId, &mut Dictionary, &mut Dictionary)>;
 
-/// Changes a test PDF before it is saved, given the document and its catalog.
-type CustomizeCatalog = Box<dyn Fn(&mut Document, &mut Dictionary)>;
-
 fn top_band() -> RedactArea {
     hidden_copies_area()
 }
@@ -249,6 +246,18 @@ fn secret_page(secret: &[u8]) -> Vec<Operation> {
     let mut operations = show_line(secret, 24, 72, 720);
     operations.extend(show_line(b"Kept line outside the redaction", 12, 72, 100));
     operations
+}
+
+/// Puts `value` into an entry of a note outside the redacted area. The note
+/// stays, and with it every entry the engine does not know.
+fn hide_in_note(doc: &mut Document, page: &mut Dictionary, value: impl Into<Object>) {
+    let note = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Text",
+        "Rect" => vec![500.into(), 40.into(), 520.into(), 60.into()],
+        "DocYantraHidden" => value.into(),
+    });
+    page.set("Annots", vec![note.into()]);
 }
 
 #[test]
@@ -538,6 +547,13 @@ fn report_shape_unchanged() {
         RedactionWarningCode::PageLabelsRemoved,
         RedactionWarningCode::ThumbnailsRemoved,
         RedactionWarningCode::PieceInfoRemoved,
+        RedactionWarningCode::HiddenTextRemoved,
+        RedactionWarningCode::CoveredTextKept,
+        RedactionWarningCode::TagsRemoved,
+        RedactionWarningCode::ScriptsRemoved,
+        RedactionWarningCode::FormDataRemoved,
+        RedactionWarningCode::HiddenPagesRemoved,
+        RedactionWarningCode::PossibleCopyKept,
     ]
     .map(RedactionWarningCode::as_str);
     assert_eq!(
@@ -552,6 +568,13 @@ fn report_shape_unchanged() {
             "page_labels_removed",
             "thumbnails_removed",
             "piece_info_removed",
+            "hidden_text_removed",
+            "covered_text_kept",
+            "tags_removed",
+            "scripts_removed",
+            "form_data_removed",
+            "hidden_pages_removed",
+            "possible_copy_kept",
         ]
     );
     assert_eq!(RedactionObjectKind::Document.as_str(), "document");
@@ -564,10 +587,10 @@ fn warnings_stay_within_the_app_limit_when_many_objects_are_over_redacted() {
     let mut operations = Vec::new();
     for index in 0..1_100 {
         let y = 40.0 + f64::from(index) * 0.65;
-        operations.push(Operation::new(
-            "re",
-            vec![0.into(), y.into(), 612.into(), 0.3.into()],
-        ));
+        // Thin wedges: plain rules would stay.
+        operations.push(Operation::new("m", vec![0.into(), y.into()]));
+        operations.push(Operation::new("l", vec![612.into(), y.into()]));
+        operations.push(Operation::new("l", vec![612.into(), (y + 0.3).into()]));
         operations.push(Operation::new("f", vec![]));
     }
     let input = custom_pdf(operations, |doc, _, _, _| {
@@ -621,35 +644,25 @@ fn warnings_stay_within_the_app_limit_when_many_objects_are_over_redacted() {
 fn redacted_text_hidden_outside_known_carriers_fails_closed() {
     let cases: Vec<(&str, Customize)> = vec![
         (
-            "custom catalog string",
-            Box::new(|_, _, _, catalog| {
-                catalog.set("DocYantraHidden", Object::string_literal(SECRET));
+            "custom string",
+            Box::new(|doc, _, page, _| {
+                hide_in_note(doc, page, Object::string_literal(SECRET));
             }),
         ),
         (
             "custom UTF-16 string",
-            Box::new(|_, _, page, _| {
-                page.set("DocYantraHidden", utf16_text(&format!("copy: {SECRET}")));
+            Box::new(|doc, _, page, _| {
+                hide_in_note(doc, page, utf16_text(&format!("copy: {SECRET}")));
             }),
         ),
         (
             "custom compressed stream",
-            Box::new(|doc, _, _, catalog| {
+            Box::new(|doc, _, page, _| {
                 let stream = doc.add_object(flate_stream(
                     dictionary! {},
                     format!("var hidden = '{SECRET}';").as_bytes(),
                 ));
-                catalog.set(
-                    "Names",
-                    dictionary! {
-                        "JavaScript" => dictionary! {
-                            "Names" => vec![
-                                Object::string_literal("init"),
-                                dictionary! { "S" => "JavaScript", "JS" => stream }.into(),
-                            ],
-                        },
-                    },
-                );
+                hide_in_note(doc, page, stream);
             }),
         ),
         (
@@ -675,44 +688,76 @@ fn redacted_text_hidden_outside_known_carriers_fails_closed() {
 }
 
 #[test]
+fn entries_the_engine_does_not_know_are_not_copied() {
+    let cases: Vec<(&str, Customize, &[&str])> = vec![
+        (
+            "custom catalog string",
+            Box::new(|_, _, _, catalog| {
+                catalog.set("DocYantraHidden", Object::string_literal(SECRET));
+            }),
+            &[],
+        ),
+        (
+            "custom page string",
+            Box::new(|_, _, page, _| {
+                page.set("DocYantraHidden", utf16_text(&format!("copy: {SECRET}")));
+            }),
+            &[],
+        ),
+        (
+            "document script",
+            Box::new(|doc, _, _, catalog| {
+                let stream = doc.add_object(flate_stream(
+                    dictionary! {},
+                    format!("var hidden = '{SECRET}';").as_bytes(),
+                ));
+                catalog.set(
+                    "Names",
+                    dictionary! {
+                        "JavaScript" => dictionary! {
+                            "Names" => vec![
+                                Object::string_literal("init"),
+                                dictionary! { "S" => "JavaScript", "JS" => stream }.into(),
+                            ],
+                        },
+                    },
+                );
+            }),
+            &["scripts_removed"],
+        ),
+    ];
+    for (label, customize, codes) in cases {
+        let input = custom_pdf(
+            secret_page(SECRET.as_bytes()),
+            |doc, page_id, page, catalog| customize(doc, page_id, page, catalog),
+        );
+        assert!(!leaks(&input, SECRET).is_empty());
+        let output =
+            redact_pure(&input, &[top_band()]).unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new(), "{label}");
+        assert_eq!(warning_codes(&output), codes, "{label}");
+    }
+}
+
+#[test]
 fn hidden_copies_are_found_in_utf8_utf16_and_pdfdocencoding() {
     // "Zürich" is one byte per letter in WinAnsi and PDFDocEncoding, two in
     // UTF-8, so each copy below only matches through its own encoding.
     let secret = "Zürich-Geheim-7";
     let win_ansi: Vec<u8> = secret.chars().map(|character| character as u8).collect();
-    let cases: Vec<(&str, CustomizeCatalog)> = vec![
+    let stream = flate_stream(dictionary! {}, format!("<note>{secret}</note>").as_bytes());
+    let cases = [
         (
             "PDFDocEncoding string",
-            Box::new({
-                let bytes = win_ansi.clone();
-                move |_, catalog| {
-                    catalog.set(
-                        "DocYantraHidden",
-                        Object::String(bytes.clone(), lopdf::StringFormat::Literal),
-                    );
-                }
-            }),
+            Object::String(win_ansi.clone(), lopdf::StringFormat::Literal),
         ),
-        (
-            "UTF-16BE string",
-            Box::new(move |_, catalog| {
-                catalog.set("DocYantraHidden", utf16_text(secret));
-            }),
-        ),
-        (
-            "UTF-8 stream",
-            Box::new(move |doc, catalog| {
-                let stream = doc.add_object(flate_stream(
-                    dictionary! {},
-                    format!("<note>{secret}</note>").as_bytes(),
-                ));
-                catalog.set("DocYantraHidden", stream);
-            }),
-        ),
+        ("UTF-16BE string", utf16_text(secret)),
+        ("UTF-8 stream", Object::Stream(stream)),
     ];
-    for (label, customize) in cases {
-        let input = custom_pdf(secret_page(&win_ansi), |doc, _, _, catalog| {
-            customize(doc, catalog)
+    for (label, copy) in cases {
+        let input = custom_pdf(secret_page(&win_ansi), |doc, _, page, _| {
+            let copy = doc.add_object(copy);
+            hide_in_note(doc, page, copy);
         });
         assert_fails_closed(redact_pure(&input, &[top_band()]), "redacted text", label);
     }
@@ -802,19 +847,9 @@ fn streams_the_re_check_cannot_read_fail_closed() {
                 "{label}: only decoding the stream finds the copy"
             );
         }
-        let input = custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, _, catalog| {
+        let input = custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, page, _| {
             let script = doc.add_object(stream);
-            catalog.set(
-                "Names",
-                dictionary! {
-                    "JavaScript" => dictionary! {
-                        "Names" => vec![
-                            Object::string_literal("init"),
-                            dictionary! { "S" => "JavaScript", "JS" => script }.into(),
-                        ],
-                    },
-                },
-            );
+            hide_in_note(doc, page, script);
         });
         assert_fails_closed(redact_pure(&input, &[top_band()]), expected, label);
     }
@@ -827,23 +862,13 @@ fn referenced_filters_and_parameters_are_followed() {
     // picture data.
     let script = format!("var hidden = '{SECRET}';");
     let predicted = png_predicted(script.as_bytes(), 8, 1);
-    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, page, _| {
         let params = doc.add_object(dictionary! { "Predictor" => 12, "Columns" => 8 });
         let script = doc.add_object(flate_stream(
             dictionary! { "DecodeParms" => params },
             &predicted,
         ));
-        catalog.set(
-            "Names",
-            dictionary! {
-                "JavaScript" => dictionary! {
-                    "Names" => vec![
-                        Object::string_literal("init"),
-                        dictionary! { "S" => "JavaScript", "JS" => script }.into(),
-                    ],
-                },
-            },
-        );
+        hide_in_note(doc, page, script);
     });
     assert_fails_closed(
         redact_pure(&input, &[top_band()]),
@@ -854,10 +879,10 @@ fn referenced_filters_and_parameters_are_followed() {
     let mut picture = vec![0xFF, 0xD8, 0xFF, 0xFE];
     picture.extend_from_slice(SECRET.as_bytes());
     picture.extend_from_slice(&[0xFF, 0xD9]);
-    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+    let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, page, _| {
         let filter = doc.add_object(Object::Name(b"DCTDecode".to_vec()));
         let stream = doc.add_object(Stream::new(dictionary! { "Filter" => filter }, picture));
-        catalog.set("DocYantraPicture", stream);
+        hide_in_note(doc, page, stream);
     });
     redact_pure(&input, &[top_band()])
         .unwrap_or_else(|error| panic!("a picture filter in its own object: refused: {error:?}"));
@@ -880,7 +905,7 @@ fn image_codec_streams_are_neither_decoded_nor_refused() {
     ];
     for filter in filters {
         let label = format!("{filter:?}");
-        let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, _, catalog| {
+        let input = custom_pdf(secret_page(SECRET.as_bytes()), |doc, _, page, _| {
             let data = match &filter {
                 Object::Array(_) => picture
                     .iter()
@@ -892,7 +917,7 @@ fn image_codec_streams_are_neither_decoded_nor_refused() {
                 dictionary! { "Filter" => filter.clone() },
                 data,
             ));
-            catalog.set("DocYantraPicture", stream);
+            hide_in_note(doc, page, stream);
         });
         let output = redact_pure(&input, &[top_band()])
             .unwrap_or_else(|error| panic!("{label}: picture data refused: {error:?}"));
@@ -903,22 +928,12 @@ fn image_codec_streams_are_neither_decoded_nor_refused() {
     }
 }
 
-/// A PDF whose catalog runs `script` as document JavaScript: outside the
-/// page content, so the re-check reads it.
+/// A PDF with `script` in a note: outside the page content, so the re-check
+/// reads it.
 fn script_pdf(script: Stream) -> Vec<u8> {
-    custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, _, catalog| {
+    custom_pdf(secret_page(SECRET.as_bytes()), move |doc, _, page, _| {
         let script = doc.add_object(script);
-        catalog.set(
-            "Names",
-            dictionary! {
-                "JavaScript" => dictionary! {
-                    "Names" => vec![
-                        Object::string_literal("init"),
-                        dictionary! { "S" => "JavaScript", "JS" => script }.into(),
-                    ],
-                },
-            },
-        );
+        hide_in_note(doc, page, script);
     })
 }
 
@@ -1052,7 +1067,10 @@ fn file_attachment_annotations_no_page_lists_are_removed_too() {
     );
     assert!(!leaks(&input, SECRET).is_empty());
     let output = redact_pure(&input, &[top_band()]).expect("redact unlisted attachment");
-    assert_eq!(warning_codes(&output), ["attachments_removed"]);
+    assert_eq!(
+        warning_codes(&output),
+        ["attachments_removed", "tags_removed"]
+    );
     assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new());
 }
 
@@ -1075,9 +1093,11 @@ fn text_form(doc: &mut Document, text: &[u8], resources: Dictionary) -> ObjectId
 }
 
 #[test]
-fn undrawn_form_with_the_redacted_text_fails_closed() {
+fn undrawn_form_with_the_redacted_text_does_not_stay() {
     // A form the page lists but never draws is not page content, so a copy
     // of the redacted text in it is a hidden copy. Drawn, it is page content.
+    // The output lists only what its content draws, on every page and in every
+    // form.
     #[derive(Clone, Copy, Debug)]
     enum Case {
         Drawn,
@@ -1118,12 +1138,20 @@ fn undrawn_form_with_the_redacted_text_fails_closed() {
         "the drawn form lies outside the area and stays: {:?}",
         warning_codes(&drawn)
     );
-    for case in [Case::Undrawn, Case::UndrawnInsideDrawn, Case::InsideUndrawn] {
-        assert_fails_closed(
-            redact_pure(&build(case), &[top_band()]),
-            "redacted text",
-            &format!("{case:?}"),
-        );
+    for (case, in_front) in [
+        (Case::Undrawn, false),
+        (Case::Undrawn, true),
+        (Case::InsideUndrawn, false),
+        (Case::InsideUndrawn, true),
+        (Case::UndrawnInsideDrawn, false),
+    ] {
+        let mut input = build(case);
+        if in_front {
+            input = with_first_page_in_front(&input);
+        }
+        let output =
+            redact_pure(&input, &[top_band()]).unwrap_or_else(|error| panic!("{case:?}: {error}"));
+        assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new(), "{case:?}");
     }
 }
 
@@ -1190,10 +1218,11 @@ fn mesh_shading(doc: &mut Document, data: &[u8]) -> ObjectId {
 }
 
 #[test]
-fn resources_no_page_content_uses_fail_closed_when_they_hold_the_text() {
+fn resources_no_page_content_uses_do_not_keep_the_text() {
     // A resource the page lists but that no content, form, pattern, glyph,
     // soft mask or appearance uses is not page content, so a copy of the
-    // redacted text in it is a hidden copy, like a form nothing draws.
+    // redacted text in it is a hidden copy, like a form nothing draws. Every
+    // page of the output lists only what it uses.
     let cases: Vec<(&str, Customize)> = vec![
         (
             "unused tiling pattern",
@@ -1289,8 +1318,47 @@ fn resources_no_page_content_uses_fail_closed_when_they_hold_the_text() {
             secret_page(SECRET.as_bytes()),
             |doc, page_id, page, catalog| customize(doc, page_id, page, catalog),
         );
-        assert_fails_closed(redact_pure(&input, &[top_band()]), "redacted text", label);
+        for input in [with_first_page_in_front(&input), input] {
+            let output = redact_pure(&input, &[top_band()])
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new(), "{label}");
+        }
     }
+}
+
+/// `pdf` with a page in front that shows the redacted line and nothing else.
+fn with_first_page_in_front(pdf: &[u8]) -> Vec<u8> {
+    let mut document = Document::load_mem(pdf).expect("load the fixture");
+    let second = document.get_pages()[&1];
+    let mut page = document.get_dictionary(second).expect("page").clone();
+    // The other page keeps its list of resources but not the line.
+    let content = Content {
+        operations: show_line(b"Kept line outside the redaction", 12, 72, 100),
+    };
+    let content = document.add_object(Stream::new(
+        dictionary! {},
+        content.encode().expect("encode content"),
+    ));
+    document
+        .get_dictionary_mut(second)
+        .expect("page")
+        .set("Contents", content);
+    let font = dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+    page.set(
+        "Resources",
+        dictionary! { "Font" => dictionary! { "F1" => font } },
+    );
+    let parent = page
+        .get(b"Parent")
+        .and_then(Object::as_reference)
+        .expect("page tree");
+    let first = document.add_object(page);
+    let tree = document.get_dictionary_mut(parent).expect("page tree");
+    tree.set("Kids", vec![first.into(), second.into()]);
+    tree.set("Count", 2);
+    let mut bytes = Vec::new();
+    document.save_to(&mut bytes).expect("save the fixture");
+    bytes
 }
 
 #[test]
@@ -1405,13 +1473,13 @@ fn same_text_in_other_page_content_is_allowed() {
 
 #[test]
 fn redacted_text_shorter_than_four_characters_is_not_searched() {
-    let input = custom_pdf(secret_page(b"ABC"), |_, _, _, catalog| {
-        catalog.set("DocYantraHidden", Object::string_literal("ABC"));
+    let input = custom_pdf(secret_page(b"ABC"), |doc, _, page, _| {
+        hide_in_note(doc, page, Object::string_literal("ABC"));
     });
     redact_pure(&input, &[top_band()]).expect("three characters are below the search threshold");
 
-    let input = custom_pdf(secret_page(b"ABCD"), |_, _, _, catalog| {
-        catalog.set("DocYantraHidden", Object::string_literal("ABCD"));
+    let input = custom_pdf(secret_page(b"ABCD"), |doc, _, page, _| {
+        hide_in_note(doc, page, Object::string_literal("ABCD"));
     });
     assert_fails_closed(
         redact_pure(&input, &[top_band()]),
@@ -1448,7 +1516,7 @@ fn identity_h_text_is_named_through_its_to_unicode_map() {
         Operation::new("ET", vec![]),
     ];
     let build = |hide: bool| {
-        custom_pdf(operations.clone(), |doc, _, page, catalog| {
+        custom_pdf(operations.clone(), |doc, _, page, _| {
             let to_unicode = doc.add_object(Stream::new(dictionary! {}, cmap.clone().into_bytes()));
             let descendant = doc.add_object(dictionary! {
                 "Type" => "Font",
@@ -1474,7 +1542,7 @@ fn identity_h_text_is_named_through_its_to_unicode_map() {
                 dictionary! { "Font" => dictionary! { "F2" => font } },
             );
             if hide {
-                catalog.set("DocYantraHidden", utf16_text(secret));
+                hide_in_note(doc, page, utf16_text(secret));
             }
         })
     };
@@ -1509,13 +1577,13 @@ fn kerned_words_and_separate_lines_are_searched_as_written() {
         ("kerned words", "JOHN SMITH"),
         ("second line", "SECOND-LINE-22"),
     ] {
-        let input = custom_pdf(operations.clone(), |_, _, _, catalog| {
-            catalog.set("DocYantraHidden", Object::string_literal(copy));
+        let input = custom_pdf(operations.clone(), |doc, _, page, _| {
+            hide_in_note(doc, page, Object::string_literal(copy));
         });
         assert_fails_closed(redact_pure(&input, &[top_band()]), "redacted text", label);
     }
-    let input = custom_pdf(operations, |_, _, _, catalog| {
-        catalog.set("DocYantraHidden", Object::string_literal("JOHNSMITH"));
+    let input = custom_pdf(operations, |doc, _, page, _| {
+        hide_in_note(doc, page, Object::string_literal("JOHNSMITH"));
     });
     redact_pure(&input, &[top_band()])
         .expect("a copy without the visible word gap is not the redacted text");
@@ -1540,15 +1608,15 @@ fn text_in_separate_columns_is_searched_separately() {
         Operation::new("ET", vec![]),
     ];
     for copy in ["LEFT-CELL", "RIGHT-CELL"] {
-        let input = custom_pdf(operations.clone(), |_, _, _, catalog| {
-            catalog.set("DocYantraHidden", Object::string_literal(copy));
+        let input = custom_pdf(operations.clone(), |doc, _, page, _| {
+            hide_in_note(doc, page, Object::string_literal(copy));
         });
         assert_fails_closed(redact_pure(&input, &[top_band()]), "redacted text", copy);
     }
 }
 
 #[test]
-fn removed_field_value_copied_into_xfa_fails_closed() {
+fn removed_field_value_copied_into_xfa_goes_too() {
     let build = |with_xfa: bool| {
         custom_pdf(Vec::new(), |doc, page_id, page, catalog| {
             let appearance = doc.add_object(Stream::new(
@@ -1584,13 +1652,16 @@ fn removed_field_value_copied_into_xfa_fails_closed() {
             catalog.set("AcroForm", acroform);
         })
     };
-    let output = redact_pure(&build(false), &[top_band()]).expect("redact the field");
-    assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new());
-    assert_fails_closed(
-        redact_pure(&build(true), &[top_band()]),
-        "redacted text",
-        "XFA copy",
-    );
+    for with_xfa in [false, true] {
+        let output = redact_pure(&build(with_xfa), &[top_band()]).expect("redact the field");
+        assert_eq!(leaks(&output.pdf, SECRET), Vec::<String>::new());
+        let expected: &[&str] = if with_xfa {
+            &["form_data_removed"]
+        } else {
+            &[]
+        };
+        assert_eq!(warning_codes(&output), expected);
+    }
 }
 
 #[test]
@@ -1622,9 +1693,10 @@ fn sample_documents_still_redact_and_report_their_document_data() {
             vec![
                 "bookmarks_removed",
                 "document_info_removed",
+                "tags_removed",
                 "xmp_metadata_removed"
             ],
-            "{relative}: these samples carry Info, XMP and bookmarks"
+            "{relative}: these samples carry Info, XMP, bookmarks and tags"
         );
     }
 }

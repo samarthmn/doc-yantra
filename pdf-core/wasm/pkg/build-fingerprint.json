@@ -1,8 +1,8 @@
 {
   "target": "pdf",
-  "sourceHash": "cb10f614e4bea23bdee4a397e66e75f3beb91303d4978c5ad2f490ec34fc4fd2",
-  "fileCount": 56,
-  "artifactHash": "51206e02f2589edef13e33bd1fd138506ed75163bf0508f3693cf827d6ac3823",
+  "sourceHash": "37a24c78ae45bb110eb837e6d019eb903ac2dffddac39f40e5da44e9c46527f5",
+  "fileCount": 85,
+  "artifactHash": "c0b6a7f9b22d74a00f8516a32c5fc6af9b23bc2dd7e41a696d53ae17bfb9ab09",
   "artifactFileCount": 23,
   "artifacts": [
     {
@@ -22,8 +22,8 @@
     },
     {
       "path": "README.md",
-      "sha256": "f744bf11778d6c9322a34f9d6ac3e2a90079643f5d27ad5358deefc31a1d17f7",
-      "byteLength": 5072
+      "sha256": "ac7e9fc858af47622660243d0092c507a3b8b62e06530189e8df48780e6dc195",
+      "byteLength": 5182
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",
@@ -67,8 +67,8 @@
     },
     {
       "path": "pdf_core_wasm_bg.wasm",
-      "sha256": "a5951589c71de9bab7776b3758ea2c9e3de1f68c9ff1940944493f070f4a8037",
-      "byteLength": 7458750
+      "sha256": "b39807268deb58ecb77ea3b5e24b1b52a0a014351b9807151d5cf759e7198397",
+      "byteLength": 8434498
     },
     {
       "path": "pdf_core_wasm_bg.wasm.d.ts",
@@ -112,8 +112,8 @@
     },
     {
       "path": "worker.d.ts",
-      "sha256": "e1c7dfb3cc32fc5d7b8e9d354a623db846ca1c5c73df235394cb8fe695fff642",
-      "byteLength": 19093
+      "sha256": "ea9a0d29a8958642472007ee1b148821daee00c38d1a08450ef1bc48d685cab6",
+      "byteLength": 19822
     },
     {
       "path": "worker.js",

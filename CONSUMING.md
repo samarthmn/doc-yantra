@@ -351,7 +351,10 @@ const areas = phrases.flatMap(({ pageIndex, places }) =>
     lines.map(({ redactArea }) => ({ pageIndex, ...redactArea })),
   ),
 );
-const redacted = await worker.redactPdf({ pdf, areasJson: JSON.stringify(areas) });
+const { pdf: redacted, warnings } = await worker.redactPdfWithReport({
+  pdf,
+  areasJson: JSON.stringify(areas),
+});
 ```
 
 - The search uses the same case and finds whole words only. Whole words do not
@@ -362,7 +365,8 @@ const redacted = await worker.redactPdf({ pdf, areasJson: JSON.stringify(areas) 
 - Each place has one entry in `lines` for each line it runs over. `area` is the
   box around the full letters: use it to show the phrase. `redactArea` is a thin
   strip through the letters: use it to redact. Redacting `area` can also remove
-  letters from the lines above and below.
+  letters from the lines above and below. The strip says where to redact, not
+  what will be black: the bar on the page is as high as the line.
 - More than 2,000 lines in one answer fail the call with `resource_limit`. The
   list is never shortened silently.
 
@@ -420,9 +424,9 @@ draw it.
   but one Flate filter, is not opened. The letters then have the size that the
   PDF gives them, as in fonts of other types. The same holds for the last fonts
   of a page with more than about 250 MB of font programs.
-- Page text and pictures can be read on pages whose content is Flate data
-  written as ASCII 85 text, as ReportLab makes them. Redaction refuses such
-  pages.
+- Page text and pictures can be read on pages whose content is written as
+  ASCII 85 or hexadecimal text, Flate data or not, as ReportLab makes them.
+  Redaction takes such pages too.
 - The scan formats were checked with made-up files written by common encoders,
   not with files from a real scanner.
 
@@ -450,8 +454,56 @@ the worker offers them as `redactPdf` and `redactPdfWithReport` (input
 and the other four are percentages of the page as it is displayed.
 
 Redaction removes what is drawn under each area from the page itself, not
-just covers it. It also removes, from the whole file, the hidden document data
-that can hold a copy of the redacted text:
+just covers it. The page is read into a list of what it draws, the removed
+parts are taken out, and the page is written again from what is left. Pages
+without an area keep their content; only the character codes in it can change,
+when a font is written again.
+
+#### What an area removes
+
+- **Text** goes letter by letter. A letter goes when its box meets an area,
+  also when it is clipped away or outside the page, or when its middle lies in
+  an area that crosses its line. Accents, blanks and marks for emphasis go with
+  the letters they belong to. So does text that nobody could see before and
+  that would show up, such as text under a picture that is removed.
+- **Pictures** go as a whole when any part of them is in an area. One that has
+  text on it leaves a plain grey box, so that the text can still be read. When
+  the same picture is drawn in another place too, such as the background of
+  slides, it stays there if the areas were for text on it and a reader sees all
+  of the same part there, with nothing but letters over it. Otherwise the file is
+  refused, also when the picture has transparent parts, such as a PNG logo.
+- **Lines, shapes and shadings** go when their outline runs through an area or
+  lies in it. A background or border that surrounds an area stays, and so do
+  plain boxes and rules that an area only cuts; those end where the area
+  starts. Underlines and highlights of removed words are cut back.
+- **Forms (reused drawings)** are read like the page. A small one that cannot be
+  read goes as a whole.
+- **Comments, links and form fields** go when they are in an area, with their
+  pop-ups and replies. So do highlights and other marks on text in an area.
+
+A redacted page also loses all text and drawings that are clipped away or
+outside the page, wherever they are, and invisible text that repeats the removed
+text. The invisible recognised text of a scan goes with its picture and stays
+with it. Marks that programs put around text (marked content) are dropped,
+except layers and replacement texts of letters that all stay.
+
+Removed text on one line gets **one black bar**, whatever the number of words
+or requested boxes. Kept text or a gap of more than three font sizes starts a
+new one. A bar ends at the kept text beside it, or at the next half font size
+when there is none near, and has about the height of the line. A requested box
+is drawn instead when it holds the bar, and as well when it reaches well beyond
+it or has something other than text in it. Text on a curve gets the requested
+box only. Do not expect the black shapes to have the size of the areas.
+
+**Fonts** that draw fewer letters than before are written again with the
+letters that are left, and so are other copies of the same font. Their
+character codes change, except in a font where only the codes tell the text.
+All other fonts stay as they are.
+
+#### What is always removed
+
+Redaction also removes hidden document data from the whole file, wherever the
+areas are:
 
 - the document information (title, author, subject, keywords and the other
   properties) and every XMP metadata packet;
@@ -462,38 +514,67 @@ that can hold a copy of the redacted text:
   page directly;
 - page labels;
 - page thumbnails;
-- private application data (`/PieceInfo`).
+- private application data (`/PieceInfo`);
+- accessibility tags (the structure tree);
+- scripts, and actions that run by themselves, such as when the file is opened
+  or a field changes: form fields no longer calculate or check their values.
+  The page that a file opens at stays;
+- XFA form data; the form fields themselves stay;
+- page templates and pages that the page tree does not list.
 
-A PDF portfolio (`/Collection`) is refused with `unsupported_feature`, because
-its content is the attached files that redaction removes.
+The file is then built again from its pages. The file identifier, catalog and
+page entries that are not known, article threads, digital signature
+permissions, objects that no page uses, and earlier versions of an incremental
+file are not carried over. A layer whose name resembles the removed text gets
+another name. Any digital signature in the file is no longer valid.
 
-Before it returns, redaction reloads its output and checks it again. None of
-the data above may be left, and no string or stream outside the page content
-may hold a redacted text of four or more characters, written in UTF-8, UTF-16
-or PDFDocEncoding; a compressed stream is searched both as stored and as
+#### Checks before the result is returned
+
+Redaction reloads its output and checks it. A second reader compares it with
+the source, knowing the areas only. It refuses letters that should be gone,
+letters that are missing, moved or changed without a warning, content and black
+shapes that stand for nothing, and fonts that list letters nobody draws. Pages
+without an area are compared too when one of their fonts was written again.
+
+None of the data above may be left, and no string or stream outside the page
+content may hold a redacted text of four or more characters, written in UTF-8,
+UTF-16 or PDFDocEncoding; a compressed stream is searched both as stored and as
 decoded, PNG and TIFF predictors included. A stream outside the page content
 that the check cannot decode refuses the file, except picture data (JPEG, JPEG
 2000, JBIG2 and CCITT fax), which decodes to pixels, not text. So does a
 stream that stores anything its filters do not read, other than white space:
 bytes after the end of its data, or bytes other than hex digits in ASCIIHex
 data. Redacted texts are the words of the removed glyphs, as far as their
-fonts name them, and the text of removed comments and form fields. A removed
-glyph whose font gives it no Unicode spelling cannot be spelled, so copies of
-such text elsewhere in the file are not looked for; the data above is removed
-either way. Page content (each page's drawing, its fonts and pictures, and the
-look of kept comments and fields) is not searched, so the same words may still
-show where they were not redacted. A resource a page lists but nothing uses (a
-form, pattern, shading, font, graphics state, colour space or marked-content
-property list), with what only it would draw, is not page content and is
-searched. Dates and pictures are not searched. A hit, or a stream the check
-cannot decode, refuses the file with `unsupported_feature` instead of
-returning it, and the error never quotes the text.
+fonts name them, and the text of removed comments and form fields. Page
+content (each page's drawing, its fonts and pictures, and the look of kept
+comments and fields) is not searched, so the same words may still show where
+they were not redacted. Dates and pictures are not searched.
 
-Each warning is `{ code, page, kind, message }`. `over_redaction` (kind
-`text`, `inline_image`, `image_xobject`, `form_xobject`, `vector_path`,
-`shading`, `annotation` or `widget`) says an area also removed content that
-only partly overlapped it. Each kind of document data that was removed adds
-one warning with kind `document` and page `0`:
+#### Warnings
+
+Each warning is `{ code, page, kind, message }`. Branch on `code` and `kind`,
+never on `message`. No message quotes removed text. Codes may be added in later
+versions: treat one you do not know as one that a person should look at.
+
+These are about a page, and a person should look at it:
+
+| Code | Kind | Meaning |
+| --- | --- | --- |
+| `over_redaction` | `text`, `inline_image`, `image_xobject`, `form_xobject`, `vector_path`, `shading`, `annotation` or `widget` | More was removed than the areas cover: letters that reach beyond an area, or a whole object of this kind |
+| `covered_text_kept` | `text` | A black area covers text that was not removed. It cannot be seen, but it can still be copied |
+| `possible_copy_kept` | `annotation` | A link or note that stays resembles the removed text |
+| `possible_copy_kept` | `widget` | A form field that stays resembles the removed text |
+| `possible_copy_kept` | `image_xobject` | A removed picture can still be seen in another place; `page` is the page it was removed from |
+| `possible_copy_kept` | `document` | Some removed text could not be read, so links, form fields and notes were not compared with it. `page` is `0` |
+
+This one is for information:
+
+| Code | Kind | Meaning |
+| --- | --- | --- |
+| `hidden_text_removed` | `text` | Text that nobody could see was removed from a page with an area: it was clipped away, outside the page, invisible or under something |
+
+Each kind of document data that was removed adds one warning with kind
+`document` and page `0`, also for information:
 
 | Code | Removed |
 | --- | --- |
@@ -505,15 +586,56 @@ one warning with kind `document` and page `0`:
 | `page_labels_removed` | page labels |
 | `thumbnails_removed` | page thumbnails |
 | `piece_info_removed` | private application data |
+| `tags_removed` | accessibility tags |
+| `scripts_removed` | scripts and actions that run by themselves |
+| `form_data_removed` | XFA form data |
+| `hidden_pages_removed` | page templates and pages outside the page tree |
 
 Codes are at most 64 characters and messages at most 512. A report holds at
-most 1,024 warnings: the document warnings always stay, and `over_redaction`
-warnings past the limit are dropped.
+most 1,024 warnings: past the limit, `over_redaction` warnings are dropped
+first and those about the document last.
+
+#### Refusals
+
+Redaction refuses a file instead of returning one that it is not sure of. The
+error has a `code` and sometimes a `detail`:
+
+| Code | Detail | Meaning |
+| --- | --- | --- |
+| `invalid_input` | | The areas are missing, not valid, or on a page that is not there |
+| `malformed_container` | | The file is damaged, or its structure leads in a circle |
+| `password_protected` | | The file has a protection that cannot be read |
+| `resource_limit` | | The file is too large, or has too much in it |
+| `unsupported_feature` | `font_not_reducible` | A font of the text that stays cannot be written again |
+| `unsupported_feature` | `audit_letters`, `audit_content`, `audit_bars` or `audit_fonts` | The check of the output found something that does not fit |
+| `unsupported_feature` | | Anything else that cannot be redacted safely; the message says what |
+
+Cases of the last kind that ordinary files can have:
+
+- a PDF portfolio (`/Collection`), whose content is the attached files that
+  redaction removes;
+- files that need a password to open. One that is only protected against changes
+  is redacted, and the result has no protection;
+- text in an area that is used as a mask or as a clip for something else;
+- a soft mask, or a form that cannot be read, over much of the page that
+  reaches an area;
+- something in an area that may hide text under it, when the engine cannot tell
+  whether removing it would show that text;
+- a picture in an area that is drawn in another place too, as described above;
+- a form field in an area that has another box outside the areas;
+- a removed text of four or more characters that is still in a link, a form
+  field, a note or other data that stays, letter for letter;
+- page content in a format that redaction does not read (LZW, or packed with a
+  predictor). Plain and Flate content is read, also when it is written as ASCII
+  85 or hexadecimal text.
 
 ## Safety and limits
 
 Malformed, unsupported, encrypted, or oversized inputs fail closed with a
-recoverable `unsupported:*` error. A WebAssembly panic/trap is not recoverable;
+recoverable `unsupported:*` error. Every export that opens a PDF first looks at
+its cross-reference sections and stream lengths: a file whose structure leads in
+a circle, or whose sections cannot be read, fails with `malformed_container`
+before it is parsed. A WebAssembly panic/trap is not recoverable;
 validate input sizes before passing untrusted bytes to the synchronous exports.
 Worker APIs isolate the engine and expose structured failures.
 

@@ -6,7 +6,12 @@ use std::io::Write;
 use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Object, Stream, StringFormat, dictionary};
 
-use crate::redact_types::{RedactArea, RedactOutput};
+use crate::redact_pure::TestHooks;
+use crate::redact_types::{RedactArea, RedactOutput, RedactionWarning};
+
+pub mod fonts;
+pub mod layouts;
+pub mod mistakes;
 
 /// Builds a minimal valid PDF (US Letter, 612x792) with one page per entry in
 /// `page_texts`, each drawing its text in Helvetica 24pt at (72, 720).
@@ -68,7 +73,7 @@ pub fn sample_pdf(page_texts: &[&str]) -> Vec<u8> {
 
 /// Warning codes of the hidden-document-data carriers that
 /// [`hidden_copies_pdf`] can add, one per carrier type.
-pub const HIDDEN_COPY_CARRIERS: [&str; 8] = [
+pub const HIDDEN_COPY_CARRIERS: [&str; 12] = [
     "document_info_removed",
     "xmp_metadata_removed",
     "attachments_removed",
@@ -77,6 +82,10 @@ pub const HIDDEN_COPY_CARRIERS: [&str; 8] = [
     "page_labels_removed",
     "thumbnails_removed",
     "piece_info_removed",
+    "tags_removed",
+    "scripts_removed",
+    "form_data_removed",
+    "hidden_pages_removed",
 ];
 
 /// The redaction area over the secret line of [`hidden_copies_pdf`]: the top
@@ -109,6 +118,12 @@ pub fn hidden_copies_area() -> RedactArea {
 /// - `thumbnails_removed`: a page thumbnail whose samples are the secret.
 /// - `piece_info_removed`: page `/PieceInfo` private data (string and Flate
 ///   stream).
+/// - `tags_removed`: a structure element with a title and replacement text.
+/// - `scripts_removed`: a document script, run when the file and the page are
+///   opened, and one in a link.
+/// - `form_data_removed`: XFA data beside a kept form field.
+/// - `hidden_pages_removed`: a page template, and a page that only a link
+///   leads to.
 pub fn hidden_copies_pdf(secret: &str, carriers: &[&str]) -> Vec<u8> {
     let has = |code: &str| carriers.contains(&code);
     let mut doc = Document::with_version("1.7");
@@ -352,6 +367,92 @@ pub fn hidden_copies_pdf(secret: &str, carriers: &[&str]) -> Vec<u8> {
         page.set("LastModified", Object::string_literal("D:20260101000000Z"));
     }
 
+    if has("tags_removed") {
+        let element = doc.add_object(dictionary! {
+            "Type" => "StructElem",
+            "S" => "P",
+            "Pg" => page_id,
+            "T" => utf16_text(secret),
+            "ActualText" => Object::string_literal(secret),
+        });
+        let tree = doc.add_object(dictionary! { "Type" => "StructTreeRoot", "K" => element });
+        catalog.set("StructTreeRoot", tree);
+        catalog.set("MarkInfo", dictionary! { "Marked" => true });
+        page.set("StructParents", 0);
+    }
+    if has("scripts_removed") {
+        let code = doc.add_object(flate_stream(
+            dictionary! {},
+            format!("var hidden = '{secret}';").as_bytes(),
+        ));
+        let script = doc.add_object(dictionary! { "S" => "JavaScript", "JS" => code });
+        names.set(
+            "JavaScript",
+            dictionary! { "Names" => vec![Object::string_literal(secret), script.into()] },
+        );
+        catalog.set("OpenAction", script);
+        page.set("AA", dictionary! { "O" => script });
+        let link = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![72.into(), 65.into(), 300.into(), 85.into()],
+            "A" => dictionary! {
+                "S" => "JavaScript",
+                "JS" => Object::string_literal(format!("app.alert('{secret}')")),
+            },
+        });
+        annots.push(link.into());
+    }
+    if has("form_data_removed") {
+        let data = doc.add_object(flate_stream(
+            dictionary! {},
+            format!("<xfa:datasets><name>{secret}</name></xfa:datasets>").as_bytes(),
+        ));
+        let field = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("city"),
+            "V" => Object::string_literal("Pune"),
+            "Rect" => vec![72.into(), 40.into(), 300.into(), 60.into()],
+        });
+        annots.push(field.into());
+        catalog.set(
+            "AcroForm",
+            dictionary! {
+                "Fields" => vec![field.into()],
+                "XFA" => vec![Object::string_literal("datasets"), data.into()],
+            },
+        );
+    }
+    if has("hidden_pages_removed") {
+        let content = doc.add_object(flate_stream(
+            dictionary! {},
+            format!("BT /F1 12 Tf 72 720 Td ({secret}) Tj ET").as_bytes(),
+        ));
+        let mut hidden = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => content,
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+        };
+        let outside = doc.add_object(hidden.clone());
+        hidden.set("Type", "Template");
+        let template = doc.add_object(hidden);
+        names.set(
+            "Templates",
+            dictionary! { "Names" => vec![Object::string_literal(secret), template.into()] },
+        );
+        let link = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![320.into(), 65.into(), 400.into(), 85.into()],
+            "Dest" => vec![outside.into(), "Fit".into()],
+        });
+        annots.push(link.into());
+    }
+
     if !annots.is_empty() {
         page.set("Annots", annots);
     }
@@ -391,7 +492,68 @@ pub fn redact_pure_skipping_removal(
                 "{warning_code:?} is not a document-data warning code"
             ))
         })?;
-    crate::redact_pure::redact_pure_inner(pdf, areas, Some(carrier))
+    let hooks = TestHooks {
+        skip: Some(carrier),
+        change: None,
+    };
+    crate::redact_pure::redact_pure_inner(pdf, areas, &hooks)
+}
+
+/// The check of redacted files on its own: whether `output` is what is left of
+/// `source` without `areas`.
+pub fn audit_redaction(
+    source: &[u8],
+    output: &[u8],
+    areas: &[RedactArea],
+    warnings: &[RedactionWarning],
+) -> crate::Result<()> {
+    crate::redact_audit::audit(source, output, areas, warnings)
+}
+
+/// Reads every page into the list that redaction works on and writes it again
+/// with nothing removed. With `rewrite_forms` every form that can be read is
+/// written again too; otherwise forms stay as they are where they can.
+pub fn rewrite_pages(pdf: &[u8], rewrite_forms: bool) -> crate::Result<Vec<u8>> {
+    let mut document = Document::load_mem(pdf)?;
+    let mut masks = crate::redact_write::Masks::default();
+    for (index, page_id) in (0u32..).zip(document.get_pages().into_values()) {
+        let mut content = crate::redact_ir::read_page(&document, page_id, index)?;
+        if rewrite_forms {
+            content.rewrite_forms();
+        }
+        crate::redact_write::write_page(&mut document, page_id, index, &content, &[], &mut masks)?;
+    }
+    document.prune_objects();
+    document.renumber_objects();
+    let mut output = Vec::new();
+    document.save_to(&mut output)?;
+    Ok(output)
+}
+
+/// A letter as the page-text reader finds it, hidden ones included.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PageLetter {
+    pub text: Option<String>,
+    /// Where it stands on its baseline, text rise included.
+    pub origin: (f64, f64),
+    /// From there to one font size above it.
+    pub up: (f64, f64),
+    /// Its box on the page.
+    pub bounds: crate::redact_types::BoxPts,
+}
+
+/// Every letter of a page in painting order.
+pub fn page_letters(pdf: &[u8], page_index: u32) -> crate::Result<Vec<PageLetter>> {
+    let scan = crate::page_text::LoadedPdf::load(pdf)?.scan_page(page_index)?;
+    Ok(scan
+        .letters()
+        .map(|(glyph, text)| PageLetter {
+            text: text.map(str::to_string),
+            origin: glyph.baseline,
+            up: glyph.up,
+            bounds: glyph.bounds,
+        })
+        .collect())
 }
 
 /// A PDF text string in UTF-16BE with a byte-order mark.

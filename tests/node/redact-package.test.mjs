@@ -295,14 +295,71 @@ describe("redaction removes hidden document data (DK-24)", () => {
     assert.match(envelope.message, /portfolio/);
   });
 
-  test("fails closed when the redacted text hides outside the page content", () => {
-    const input = buildPdf([
-      `<< /Type /Catalog /Pages 2 0 R /DocYantraHidden (${secret}) >>`,
+  const pageWith = (catalog, page, ...objects) =>
+    buildPdf([
+      `<< /Type /Catalog /Pages 2 0 R ${catalog} >>`,
       "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
-      stream(`BT /F1 24 Tf 72 720 Td (${secret}) Tj ET`),
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> ${page} >>`,
+      stream(`BT /F1 24 Tf 72 720 Td (${secret}) Tj 0 -400 Td (Kept line) Tj ET`),
       "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      ...objects,
     ]);
+
+  test("leaves out entries that are not known", () => {
+    const input = pageWith(`/DocYantraHidden (${secret})`, `/DocYantraHidden (${secret})`);
+    const report = main.redact_pdf_with_report(input, topBand);
+    assert.ok(!containsSecret(report.pdf, secret));
+    assert.ok(!Buffer.from(report.pdf).includes("DocYantraHidden"));
+    assert.ok(drawnText(report.pdf).includes("Kept line"));
+    assert.deepEqual(report.warnings, []);
+  });
+
+  test("removes tags, scripts, form data and hidden pages and reports each once", () => {
+    const input = pageWith(
+      `/MarkInfo << /Marked true >> /StructTreeRoot << /Type /StructTreeRoot /K << /S /P /ActualText (${secret}) >> >> ` +
+        `/OpenAction << /S /JavaScript /JS (${secret}) >> /AcroForm << /Fields [] /XFA (${secret}) >> ` +
+        `/Names << /Templates << /Names [(One) 6 0 R] >> >>`,
+      "",
+      `<< /Type /Template /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 5 0 R >> >> >>`,
+      stream(`BT /F1 24 Tf 72 720 Td (${secret}) Tj ET`),
+    );
+    const report = main.redact_pdf_with_report(input, topBand);
+    assert.ok(!containsSecret(report.pdf, secret));
+    assert.deepEqual(
+      report.warnings.map(({ code, kind, page }) => [code, kind, page]).sort(),
+      ["form_data_removed", "hidden_pages_removed", "scripts_removed", "tags_removed"].map((code) => [
+        code,
+        "document",
+        0,
+      ]),
+    );
+  });
+
+  test("reports hidden text, and a link that resembles the redacted text", () => {
+    const input = buildPdf([
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>",
+      stream("BT /F1 24 Tf 72 720 Td (Harbour Tea) Tj 0 -400 Td (Kept line) Tj ET BT /F1 24 Tf 700 500 Td (Beside the page) Tj ET"),
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+      "<< /Type /Annot /Subtype /Link /Rect [72 310 200 350] /A << /S /URI /URI (https://example.com/harbour-tea) >> >>",
+    ]);
+    const report = main.redact_pdf_with_report(input, topBand);
+    assert.deepEqual(
+      report.warnings.map(({ code, kind, page }) => [code, kind, page]).sort(),
+      [
+        ["hidden_text_removed", "text", 0],
+        ["possible_copy_kept", "annotation", 0],
+      ],
+    );
+    for (const { message } of report.warnings) assert.doesNotMatch(message, /harbour/iu);
+  });
+
+  test("fails closed when the redacted text hides outside the page content", () => {
+    const input = pageWith(
+      "",
+      `/Annots [<< /Type /Annot /Subtype /Link /Rect [72 310 200 350] /A << /S /URI /URI (https://example.com/${secret}) >> >>]`,
+    );
     const envelope = engineError(() => main.redact_pdf(input, topBand));
     assert.equal(envelope.code, "unsupported_feature");
     assert.match(envelope.message, /redacted text/);

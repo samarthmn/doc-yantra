@@ -102,10 +102,20 @@ export interface RedactPdfInput extends PdfInput {
 
 export interface RedactionWarning {
   /**
-   * `over_redaction`: an area also removed content that only partly overlapped
-   * it. The `*_removed` codes each report one kind of hidden document data
-   * that redaction removed because it can hold a copy of the redacted text;
-   * they appear at most once, with kind `document` and page 0.
+   * What a person should look at:
+   * - `over_redaction`: more was removed than the areas cover.
+   * - `covered_text_kept`: a black area covers text that was not removed.
+   * - `possible_copy_kept`: a link or note (kind `annotation`), a form field
+   *   (`widget`) or another place of a removed picture (`image_xobject`) may
+   *   show what was removed; with kind `document` and page 0, some removed text
+   *   could not be read and was not compared with links, fields and notes.
+   *
+   * For information:
+   * - `hidden_text_removed`: text that nobody could see was removed from a page
+   *   with an area.
+   * - the other `*_removed` codes: one kind of hidden document data that
+   *   redaction always removes. Each appears at most once, with kind `document`
+   *   and page 0.
    */
   code: 'over_redaction'
     | 'document_info_removed'
@@ -115,7 +125,14 @@ export interface RedactionWarning {
     | 'named_destinations_removed'
     | 'page_labels_removed'
     | 'thumbnails_removed'
-    | 'piece_info_removed';
+    | 'piece_info_removed'
+    | 'tags_removed'
+    | 'scripts_removed'
+    | 'form_data_removed'
+    | 'hidden_pages_removed'
+    | 'hidden_text_removed'
+    | 'covered_text_kept'
+    | 'possible_copy_kept';
   kind: 'text' | 'inline_image' | 'image_xobject' | 'form_xobject' | 'vector_path' | 'shading' | 'annotation' | 'widget' | 'document';
   /** Zero-based page index; runtime guarantees a bounded integer >= 0. */
   page: number;
@@ -355,7 +372,8 @@ export interface PhraseLine {
   /** The full letters, for showing where the phrase is. */
   area: PercentRegion;
   /** A thin strip through the letters. Pass this one to redaction: it removes
-   * the phrase and leaves the lines above and below alone. */
+   * the phrase and leaves the lines above and below alone. The black bar on the
+   * page is as high as the line. */
   redactArea: PercentRegion;
 }
 

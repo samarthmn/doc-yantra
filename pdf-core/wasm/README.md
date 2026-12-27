@@ -9,7 +9,8 @@ Chromium.
 - Redact areas of a PDF. The content underneath is removed, not covered by a box,
   and so is the hidden document data that could hold a copy of it (document
   information, XMP metadata, attachments, bookmarks, named destinations, page
-  labels, thumbnails and private application data)
+  labels, thumbnails, private application data, accessibility tags, scripts, XFA
+  form data and hidden pages). Files that cannot be redacted safely are refused
 - Count pages and validate a PDF
 - Make a PDF from plain text, Markdown or CSV
 

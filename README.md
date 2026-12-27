@@ -76,12 +76,16 @@ visual stamp density instead of one sparse row). Explicit spacing values are
 honored exactly as before.
 
 Redaction removes what lies under each area from the page, not just covers it.
-It also removes the hidden document data that can hold a copy of the redacted
-text: the document information (title, author and the other properties), XMP
-metadata, attached files, bookmarks, named destinations, page labels, page
-thumbnails and private application data (`/PieceInfo`). It refuses PDF
-portfolios, checks its output again before returning it, and reports each kind
-of data it removed as a warning. See [Redaction](CONSUMING.md#redaction).
+The page is written again from what stays, removed text on a line gets one black
+bar, and fonts keep only the letters that are still drawn. It also removes the
+hidden document data that can hold a copy of the redacted text: the document
+information (title, author and the other properties), XMP metadata, attached
+files, bookmarks, named destinations, page labels, page thumbnails, private
+application data (`/PieceInfo`), accessibility tags, scripts, XFA form data and
+hidden pages. It compares its output with the source before returning it,
+refuses files that it cannot redact safely, such as PDF portfolios, and reports
+what it removed, and what a person should look at, as warnings. See
+[Redaction](CONSUMING.md#redaction).
 
 ## Developing the engine
 

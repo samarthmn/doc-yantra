@@ -6,41 +6,38 @@
 //! `/Metadata` stream, embedded files and `/AF` associated files,
 //! file-attachment annotations, bookmarks, named destinations, page labels,
 //! page thumbnails and `/PieceInfo`. Links and `GoTo` actions that used a
-//! named destination are pointed at their page directly first. Portfolios
+//! named destination are pointed at their page directly first. Tags, scripts,
+//! form data and hidden pages go too (`redact_extras`). Portfolios
 //! (`/Collection`) are refused: their content is the attached files.
 //!
-//! The saved output is then re-checked. None of those carriers may remain, and
-//! every decoded string and stream outside the page content is searched for
-//! each redacted text of four or more characters, in UTF-8, UTF-16 and
-//! PDFDocEncoding. A hit fails closed. Page content — content streams, the
-//! resources they draw with, annotation appearances and the form default
-//! resources — is not searched: the same words may legitimately appear on
-//! another page or outside the redacted areas. A Form XObject that resources
-//! list but nothing draws is not page content, so its content is searched.
+//! The document is then built anew from its pages (`redact_rebuild`), which
+//! leaves out what no page uses, and the saved output is checked again. None of
+//! those carriers may remain, and every decoded string and stream outside the
+//! page content is searched for each redacted text of four or more characters,
+//! in UTF-8, UTF-16 and PDFDocEncoding. A hit fails closed. Page content —
+//! content streams, the resources they draw with, annotation appearances and
+//! the form default resources — is not searched: the same words may
+//! legitimately appear on another page or outside the redacted areas. Layers
+//! and property lists that content names are searched.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::error::{PdfCoreError, Result};
 use crate::prune::{
-    DEFAULT_COLOR_SPACES, DecodeError, Leftovers, RESOURCE_CATEGORIES, decode_bounded,
+    DEFAULT_COLOR_SPACES, DecodeError, Leftovers, MAX_NAMES, RESOURCE_CATEGORIES, decode_bounded,
     ends_in_image_codec, scan_names,
 };
+use crate::redact_copies::Matcher;
+use crate::redact_extras::{self, TAG_KEYS};
+use crate::redact_rebuild;
 use crate::redact_types::{RedactionObjectKind, RedactionWarning, RedactionWarningCode};
 
 /// Deepest object nesting walked when removing or checking document data.
-const MAX_NESTING: usize = 256;
+pub(crate) const MAX_NESTING: usize = 256;
 /// Most entries read from one named-destination tree or dictionary.
 const MAX_NAMED_DESTINATIONS: usize = 200_000;
-/// Most distinct redacted texts searched for in one output.
-const MAX_REDACTED_TEXTS: usize = 100_000;
-/// Most bytes of redacted text (all encodings) searched for in one output.
-const MAX_REDACTED_TEXT_BYTES: usize = 16 * 1024 * 1024;
-/// Longest redacted text searched for, in characters; longer ones are cut.
-const MAX_REDACTED_TEXT_CHARS: usize = 1024;
-/// Fewest non-space characters a redacted text needs to be searched for.
-const MIN_REDACTED_TEXT_CHARS: usize = 4;
 /// Decoded stream bytes searched in one output before the re-check refuses.
 const MAX_SEARCHED_STREAM_BYTES: usize = 512 * 1024 * 1024;
 /// Decoded content bytes scanned to learn which forms are drawn.
@@ -60,10 +57,14 @@ pub(crate) enum DocumentData {
     PageLabels,
     Thumbnails,
     PieceInfo,
+    Tags,
+    Scripts,
+    FormData,
+    HiddenPages,
 }
 
 impl DocumentData {
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Info,
         Self::Xmp,
         Self::Attachments,
@@ -72,6 +73,10 @@ impl DocumentData {
         Self::PageLabels,
         Self::Thumbnails,
         Self::PieceInfo,
+        Self::Tags,
+        Self::Scripts,
+        Self::FormData,
+        Self::HiddenPages,
     ];
 
     pub(crate) const fn warning_code(self) -> RedactionWarningCode {
@@ -84,6 +89,10 @@ impl DocumentData {
             Self::PageLabels => RedactionWarningCode::PageLabelsRemoved,
             Self::Thumbnails => RedactionWarningCode::ThumbnailsRemoved,
             Self::PieceInfo => RedactionWarningCode::PieceInfoRemoved,
+            Self::Tags => RedactionWarningCode::TagsRemoved,
+            Self::Scripts => RedactionWarningCode::ScriptsRemoved,
+            Self::FormData => RedactionWarningCode::FormDataRemoved,
+            Self::HiddenPages => RedactionWarningCode::HiddenPagesRemoved,
         }
     }
 
@@ -112,27 +121,41 @@ impl DocumentData {
             Self::PieceInfo => {
                 "document: redaction removed the private application data (/PieceInfo)"
             }
+            Self::Tags => {
+                "document: redaction removed the accessibility tags (structure tree), which can repeat the redacted text"
+            }
+            Self::Scripts => {
+                "document: redaction removed the scripts and the actions that run by themselves; form fields no longer calculate"
+            }
+            Self::FormData => {
+                "document: redaction removed the XFA form data; the form fields themselves stay"
+            }
+            Self::HiddenPages => {
+                "document: redaction removed page templates and pages that are not in the page tree"
+            }
         }
     }
 }
 
 /// Dictionary keys removed wherever they appear, and the carrier each belongs to.
-const SWEPT_KEYS: [(&[u8], DocumentData); 6] = [
+const SWEPT_KEYS: [(&[u8], DocumentData); 8] = [
     (b"Metadata", DocumentData::Xmp),
     (b"AF", DocumentData::Attachments),
     (b"EF", DocumentData::Attachments),
     (b"RF", DocumentData::Attachments),
     (b"Thumb", DocumentData::Thumbnails),
     (b"PieceInfo", DocumentData::PieceInfo),
+    (TAG_KEYS[0], DocumentData::Tags),
+    (TAG_KEYS[1], DocumentData::Tags),
 ];
 
-fn too_deep() -> PdfCoreError {
+pub(crate) fn too_deep() -> PdfCoreError {
     PdfCoreError::Unsupported(
         "PDF objects are nested too deeply to check for hidden document data".to_string(),
     )
 }
 
-fn catalog_error(error: lopdf::Error) -> PdfCoreError {
+pub(crate) fn catalog_error(error: lopdf::Error) -> PdfCoreError {
     PdfCoreError::Unsupported(format!(
         "PDF catalog cannot be read for document data removal: {error}"
     ))
@@ -151,6 +174,19 @@ pub(crate) fn refuse_portfolio(document: &Document) -> Result<()> {
     Ok(())
 }
 
+type Remove = fn(&mut Document) -> Result<bool>;
+
+/// The carriers that `redact_extras` removes.
+const EXTRAS: [(DocumentData, Remove); 4] = [
+    (DocumentData::Tags, redact_extras::remove_tags),
+    (DocumentData::Scripts, redact_extras::remove_scripts),
+    (DocumentData::FormData, redact_extras::remove_form_data),
+    (
+        DocumentData::HiddenPages,
+        redact_extras::remove_hidden_pages,
+    ),
+];
+
 /// Removes every kind of hidden document data and returns the kinds that
 /// were present. `skip` leaves one kind in place; only the test hook sets it.
 pub(crate) fn remove_document_data(
@@ -160,6 +196,12 @@ pub(crate) fn remove_document_data(
     let wanted = |kind: DocumentData| skip != Some(kind);
     let mut removed = BTreeSet::new();
 
+    redact_extras::refuse_unclear_page_tree(document)?;
+    for (kind, remove) in EXTRAS {
+        if wanted(kind) && remove(document)? {
+            removed.insert(kind);
+        }
+    }
     if wanted(DocumentData::NamedDestinations) && remove_named_destinations(document)? {
         removed.insert(DocumentData::NamedDestinations);
     }
@@ -181,8 +223,10 @@ pub(crate) fn remove_document_data(
         }
     }
     if wanted(DocumentData::Attachments) {
-        let tree =
-            with_names(document, |names| names.remove(b"EmbeddedFiles").is_some()).unwrap_or(false);
+        let tree = with_catalog_entry(document, b"Names", |names| {
+            names.remove(b"EmbeddedFiles").is_some()
+        })
+        .unwrap_or(false);
         let annotations = remove_file_attachment_annotations(document)?;
         if tree || annotations {
             removed.insert(DocumentData::Attachments);
@@ -198,12 +242,13 @@ pub(crate) fn remove_document_data(
     }
     sweep_dict(&mut document.trailer, &keys, &mut removed, 0)?;
 
-    if with_names(document, |names| names.is_empty()) == Some(true) {
+    if with_catalog_entry(document, b"Names", |names| names.is_empty()) == Some(true) {
         document
             .catalog_mut()
             .map_err(catalog_error)?
             .remove(b"Names");
     }
+    redact_rebuild::drop_unlinked(document)?;
     Ok(removed)
 }
 
@@ -241,15 +286,23 @@ fn remove_info(document: &mut Document) -> bool {
     }
 }
 
-/// Runs `edit` on the catalog's `/Names` dictionary, direct or indirect.
-fn with_names<R>(document: &mut Document, edit: impl FnOnce(&mut Dictionary) -> R) -> Option<R> {
-    let names = document.catalog().ok()?.get(b"Names").ok()?.clone();
-    match names {
-        Object::Reference(id) => document.get_dictionary_mut(id).ok().map(edit),
+/// Runs `edit` on the dictionary that the catalog names with `key`, direct or
+/// indirect.
+pub(crate) fn with_catalog_entry<R>(
+    document: &mut Document,
+    key: &[u8],
+    edit: impl FnOnce(&mut Dictionary) -> R,
+) -> Option<R> {
+    let entry = document.catalog().ok()?.get(key).ok()?;
+    match entry {
+        Object::Reference(id) => {
+            let id = *id;
+            document.get_dictionary_mut(id).ok().map(edit)
+        }
         Object::Dictionary(_) => document
             .catalog_mut()
             .ok()?
-            .get_mut(b"Names")
+            .get_mut(key)
             .ok()?
             .as_dict_mut()
             .ok()
@@ -258,7 +311,7 @@ fn with_names<R>(document: &mut Document, edit: impl FnOnce(&mut Dictionary) -> 
     }
 }
 
-fn resolve<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
+pub(crate) fn resolve<'a>(document: &'a Document, object: &'a Object) -> &'a Object {
     let mut current = object;
     for _ in 0..32 {
         match current {
@@ -400,7 +453,7 @@ fn remove_named_destinations(document: &mut Document) -> Result<bool> {
         .catalog_mut()
         .map_err(catalog_error)?
         .remove(b"Dests");
-    with_names(document, |names| names.remove(b"Dests"));
+    with_catalog_entry(document, b"Names", |names| names.remove(b"Dests"));
     Ok(true)
 }
 
@@ -662,7 +715,8 @@ fn leftover(what: &str) -> PdfCoreError {
     ))
 }
 
-/// Fails closed when any kind of hidden document data survived into `document`.
+/// Fails closed when any kind of hidden document data is in `document`: once
+/// after the removal, and again in the output.
 pub(crate) fn verify_document_data_removed(document: &Document) -> Result<()> {
     if document.trailer.has(b"Info") {
         return Err(leftover("the document information dictionary (/Info)"));
@@ -693,6 +747,21 @@ pub(crate) fn verify_document_data_removed(document: &Document) -> Result<()> {
     check_object(&Object::Dictionary(document.trailer.clone()), 0)?;
     for object in document.objects.values() {
         check_object(object, 0)?;
+    }
+    if let Some(extra) = redact_extras::find_extra(document)? {
+        return Err(leftover(extra));
+    }
+    Ok(())
+}
+
+/// Fails closed when the output has more than its pages need: a file
+/// identifier, or resources that no content uses.
+pub(crate) fn verify_nothing_unused(document: &Document) -> Result<()> {
+    if document.trailer.has(b"ID") {
+        return Err(leftover("a file identifier (/ID)"));
+    }
+    if has_unused_resources(document)? {
+        return Err(leftover("resources that no page content uses"));
     }
     Ok(())
 }
@@ -744,136 +813,10 @@ fn check_object(object: &Object, depth: usize) -> Result<()> {
 // Output re-check: no copy of the redacted text outside the page content
 // ---------------------------------------------------------------------------
 
-/// Turns raw redacted texts into the strings searched for: one per line,
-/// whitespace collapsed, at least four non-space characters, at most 1,024
-/// characters, no duplicates.
-fn search_texts(redacted_text: &[String]) -> Result<BTreeSet<String>> {
-    let mut texts = BTreeSet::new();
-    for text in redacted_text {
-        for line in text.split(['\r', '\n']) {
-            let mut collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
-            if collapsed.chars().filter(|c| !c.is_whitespace()).count() < MIN_REDACTED_TEXT_CHARS {
-                continue;
-            }
-            if let Some((cut, _)) = collapsed.char_indices().nth(MAX_REDACTED_TEXT_CHARS) {
-                collapsed.truncate(cut);
-            }
-            texts.insert(collapsed);
-            if texts.len() > MAX_REDACTED_TEXTS {
-                return Err(too_much_text());
-            }
-        }
-    }
-    Ok(texts)
-}
-
-fn too_much_text() -> PdfCoreError {
-    PdfCoreError::Unsupported(
-        "redaction removed too much text to re-check the output safely".to_string(),
-    )
-}
-
-/// The byte forms a text takes inside a PDF: UTF-8, UTF-16 in both byte
-/// orders, and PDFDocEncoding when every character has a PDFDocEncoding byte.
-fn encodings(text: &str, pdf_doc: &HashMap<char, u8>) -> Vec<Vec<u8>> {
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut forms = vec![
-        text.as_bytes().to_vec(),
-        units.iter().flat_map(|unit| unit.to_be_bytes()).collect(),
-        units.iter().flat_map(|unit| unit.to_le_bytes()).collect(),
-    ];
-    if let Some(bytes) = text
-        .chars()
-        .map(|character| pdf_doc.get(&character).copied())
-        .collect::<Option<Vec<u8>>>()
-    {
-        forms.push(bytes);
-    }
-    forms
-}
-
-/// Multi-pattern byte search: a bitmap over the first two bytes skips most
-/// positions, and a map on the first four bytes finds the candidates.
-struct Matcher {
-    patterns: Vec<Vec<u8>>,
-    by_prefix: HashMap<[u8; 4], Vec<usize>>,
-    first_pairs: Vec<u64>,
-}
-
-impl Matcher {
-    fn new(redacted_text: &[String]) -> Result<Option<Self>> {
-        let texts = search_texts(redacted_text)?;
-        if texts.is_empty() {
-            return Ok(None);
-        }
-        let pdf_doc: HashMap<char, u8> = (0..=255u8)
-            .map(|byte| (crate::meta::pdf_doc_char(byte), byte))
-            .collect();
-        let mut unique = BTreeSet::new();
-        let mut total = 0usize;
-        for text in &texts {
-            for form in encodings(text, &pdf_doc) {
-                let length = form.len();
-                if length >= 4 && unique.insert(form) {
-                    total = total.saturating_add(length);
-                }
-            }
-            if total > MAX_REDACTED_TEXT_BYTES {
-                return Err(too_much_text());
-            }
-        }
-        let patterns: Vec<Vec<u8>> = unique.into_iter().collect();
-        let mut by_prefix: HashMap<[u8; 4], Vec<usize>> = HashMap::new();
-        let mut first_pairs = vec![0u64; 1024];
-        for (index, pattern) in patterns.iter().enumerate() {
-            by_prefix
-                .entry([pattern[0], pattern[1], pattern[2], pattern[3]])
-                .or_default()
-                .push(index);
-            let pair = usize::from(u16::from_be_bytes([pattern[0], pattern[1]]));
-            first_pairs[pair / 64] |= 1 << (pair % 64);
-        }
-        Ok(Some(Self {
-            patterns,
-            by_prefix,
-            first_pairs,
-        }))
-    }
-
-    fn found_in(&self, haystack: &[u8]) -> bool {
-        if haystack.len() < 4 {
-            return false;
-        }
-        for start in 0..=haystack.len() - 4 {
-            let pair = usize::from(u16::from_be_bytes([haystack[start], haystack[start + 1]]));
-            if (self.first_pairs[pair / 64] & (1 << (pair % 64))) == 0 {
-                continue;
-            }
-            let prefix = [
-                haystack[start],
-                haystack[start + 1],
-                haystack[start + 2],
-                haystack[start + 3],
-            ];
-            if let Some(candidates) = self.by_prefix.get(&prefix)
-                && candidates
-                    .iter()
-                    .any(|index| haystack[start..].starts_with(&self.patterns[*index]))
-            {
-                return true;
-            }
-        }
-        false
-    }
-}
-
 /// Fails closed when a redacted text of four or more characters appears in
 /// any decoded string or stream of `document` outside the page content, or
 /// when such a stream cannot be decoded.
-pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[String]) -> Result<()> {
-    let Some(matcher) = Matcher::new(redacted_text)? else {
-        return Ok(());
-    };
+pub(crate) fn verify_no_hidden_copies(document: &Document, matcher: &Matcher) -> Result<()> {
     let scope = PageScope::of(document)?;
     let mut search = Search {
         document,
@@ -882,24 +825,14 @@ pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[Stri
     };
     search.dict(&document.trailer, Place::Trailer, false, 0)?;
     for (id, object) in &document.objects {
-        if scope.content.contains(id) {
-            continue;
-        }
+        let place = Place::Object(*id);
         let page_node = scope.page_nodes.contains(id);
-        search.object(object, Place::Object(*id), b"", page_node, 0)?;
-    }
-    // A resource the pages list but nothing uses is not page content, nor
-    // is what only it would draw.
-    let unused = unused_resources(document)?;
-    for id in &unused.objects {
-        if scope.content.contains(id)
-            && let Ok(object) = document.get_object(*id)
-        {
-            search.object(object, Place::Object(*id), b"", false, 0)?;
+        if !scope.content.contains(id) {
+            search.object(object, place, b"", page_node, 0)?;
         }
-    }
-    for (holder, category, value) in &unused.direct {
-        search.object(value, Place::Object(*holder), category, false, 0)?;
+        if page_node || scope.content.contains(id) {
+            search.property_lists(object, place, 0)?;
+        }
     }
     Ok(())
 }
@@ -907,14 +840,14 @@ pub(crate) fn verify_no_hidden_copies(document: &Document, redacted_text: &[Stri
 /// A resource dictionary, or one category of it, with the indirect object
 /// that is it or holds it, to say where a hit sits.
 #[derive(Clone, Copy)]
-struct Resources<'a> {
-    dict: &'a Dictionary,
-    holder: ObjectId,
+pub(crate) struct Resources<'a> {
+    pub(crate) dict: &'a Dictionary,
+    pub(crate) holder: ObjectId,
 }
 
 /// `object` with references followed, and the indirect object that is it,
 /// or `holder` when it is a direct object inside `holder`.
-fn resolve_held<'a>(
+pub(crate) fn resolve_held<'a>(
     document: &'a Document,
     object: &'a Object,
     holder: ObjectId,
@@ -938,7 +871,7 @@ fn resolve_held<'a>(
 
 /// The resource dictionary `dict`, which sits in `holder`, names with
 /// `/Resources`, if any.
-fn own_resources<'a>(
+pub(crate) fn own_resources<'a>(
     document: &'a Document,
     dict: &'a Dictionary,
     holder: ObjectId,
@@ -951,7 +884,7 @@ fn own_resources<'a>(
 }
 
 /// One category (`/XObject`, `/Font`, ...) of a resource dictionary.
-fn resource_category<'a>(
+pub(crate) fn resource_category<'a>(
     document: &'a Document,
     resources: Resources<'a>,
     category: &[u8],
@@ -968,7 +901,7 @@ fn resource_category<'a>(
 }
 
 /// The page's `/Resources`, inherited from the page tree when it has none.
-fn page_resources(document: &Document, page_id: ObjectId) -> Option<Resources<'_>> {
+pub(crate) fn page_resources(document: &Document, page_id: ObjectId) -> Option<Resources<'_>> {
     let mut node = Some(page_id);
     for _ in 0..64 {
         let id = node?;
@@ -982,7 +915,7 @@ fn page_resources(document: &Document, page_id: ObjectId) -> Option<Resources<'_
 }
 
 /// The content stream ids of a page's `/Contents`.
-fn page_content_streams(document: &Document, page: &Dictionary) -> Vec<ObjectId> {
+pub(crate) fn page_content_streams(document: &Document, page: &Dictionary) -> Vec<ObjectId> {
     let Ok(contents) = page.get(b"Contents") else {
         return Vec::new();
     };
@@ -1069,22 +1002,10 @@ fn drawn_parts<'a>(
     (scans, shading)
 }
 
-/// What no page content uses: indirect objects, and direct resource entries
-/// with the object they sit in, their category and their value.
-struct Unused<'a> {
-    objects: BTreeSet<ObjectId>,
-    direct: Vec<(ObjectId, &'a [u8], &'a Object)>,
-}
-
-/// Resource entries that a resource dictionary of the page content lists but
-/// that no page, form, tiling pattern, Type 3 glyph, soft mask or annotation
-/// appearance uses, and what only they would draw: the content of forms and
-/// tiling patterns, Type 3 glyphs, soft-mask groups, the shading of a shading
-/// pattern, and the entries of their own resources. None of it is page
-/// content, so it is searched like any other data. What an entry only points
-/// at (a font program, a colour profile, a function) is not drawn content
-/// and stays with the page content, as for used entries.
-fn unused_resources(document: &Document) -> Result<Unused<'_>> {
+/// Whether a resource dictionary of the page content lists something that no
+/// page, form, tiling pattern, Type 3 glyph, soft mask or annotation appearance
+/// uses.
+fn has_unused_resources(document: &Document) -> Result<bool> {
     /// A direct entry: the object it sits in, its category and its name.
     type Entry<'a> = (ObjectId, &'a [u8], &'a [u8]);
     let too_much = || {
@@ -1141,8 +1062,8 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
 
     // Follow every name a scanned stream uses into the resources it draws
     // with. A stream that cannot be decoded counts as using every name.
-    let mut listed: BTreeSet<ObjectId> = BTreeSet::new();
-    let mut listed_direct: BTreeMap<Entry<'_>, &Object> = BTreeMap::new();
+    let mut listed: HashSet<ObjectId> = HashSet::new();
+    let mut listed_direct: HashSet<Entry<'_>> = HashSet::new();
     let mut used_direct: HashSet<Entry<'_>> = HashSet::new();
     let mut scanned: HashSet<ObjectId> = HashSet::new();
     let mut budget = MAX_SCANNED_CONTENT_BYTES;
@@ -1159,7 +1080,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
         let names = match decode_bounded(document, content, Leftovers::Skip) {
             Ok(data) => {
                 budget = budget.checked_sub(data.len()).ok_or_else(too_much)?;
-                Some(scan_names(&data))
+                Some(scan_names(&data)).filter(|names| names.len() <= MAX_NAMES)
             }
             Err(_) => None,
         };
@@ -1172,7 +1093,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
             };
             for (name, value) in entries.dict.iter() {
                 // A default colour space applies to device colours unnamed.
-                let used = names.as_ref().is_none_or(|names| names.contains(name))
+                let used = names.as_ref().is_none_or(|names| names.has(category, name))
                     || (category == b"ColorSpace"
                         && DEFAULT_COLOR_SPACES.contains(&name.as_slice()));
                 let (object, id) = resolve_held(document, value, entries.holder);
@@ -1184,7 +1105,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
                     drawn.insert(id);
                 } else {
                     let entry = (entries.holder, category, name.as_slice());
-                    listed_direct.entry(entry).or_insert(value);
+                    listed_direct.insert(entry);
                     if !used {
                         continue;
                     }
@@ -1200,70 +1121,7 @@ fn unused_resources(document: &Document) -> Result<Unused<'_>> {
         }
     }
 
-    // What only unused entries would draw is unused too, and so are the
-    // entries of its own resources that nothing uses.
-    let mut objects: BTreeSet<ObjectId> = listed
-        .into_iter()
-        .filter(|id| !drawn.contains(id))
-        .collect();
-    let mut direct = Vec::new();
-    let mut pending: Vec<(&Object, ObjectId)> = objects
-        .iter()
-        .filter_map(|id| Some((document.get_object(*id).ok()?, *id)))
-        .collect();
-    for (&(holder, category, name), &value) in &listed_direct {
-        if !used_direct.contains(&(holder, category, name)) {
-            direct.push((holder, category, value));
-            pending.push((value, holder));
-        }
-    }
-    let mut seen_direct: HashSet<Entry<'_>> = listed_direct.into_keys().collect();
-    let mut expanded: HashSet<*const Dictionary> = HashSet::new();
-    while let Some((object, id)) = pending.pop() {
-        if objects.len() + direct.len() > MAX_SCANNED_STREAMS {
-            return Err(too_much());
-        }
-        let (scans, shading) = drawn_parts(document, object, id, None);
-        if let Some(shading) = shading
-            && !drawn.contains(&shading)
-        {
-            objects.insert(shading);
-        }
-        for Scan { stream, resources } in scans {
-            if !drawn.contains(&stream)
-                && objects.insert(stream)
-                && let Ok(part) = document.get_object(stream)
-            {
-                pending.push((part, stream));
-            }
-            let Some(resources) = resources else {
-                continue;
-            };
-            if !expanded.insert(std::ptr::from_ref(resources.dict)) {
-                continue;
-            }
-            for category in RESOURCE_CATEGORIES {
-                let Some(entries) = resource_category(document, resources, category) else {
-                    continue;
-                };
-                for (name, value) in entries.dict.iter() {
-                    let (inner, inner_id) = resolve_held(document, value, entries.holder);
-                    if value.as_reference().is_ok() {
-                        if !drawn.contains(&inner_id) && objects.insert(inner_id) {
-                            pending.push((inner, inner_id));
-                        }
-                    } else {
-                        let entry = (entries.holder, category, name.as_slice());
-                        if !used_direct.contains(&entry) && seen_direct.insert(entry) {
-                            direct.push((entries.holder, category, value));
-                            pending.push((value, entries.holder));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(Unused { objects, direct })
+    Ok(!listed.is_subset(&drawn) || !listed_direct.is_subset(&used_direct))
 }
 
 /// The objects that make up the page content, which the search skips, and the
@@ -1288,7 +1146,12 @@ impl PageScope {
                 let Ok(dict) = document.get_dictionary(id) else {
                     break;
                 };
-                for key in [b"Contents".as_slice(), b"Resources", b"Group"] {
+                for key in [
+                    b"Contents".as_slice(),
+                    b"Resources",
+                    b"Group",
+                    b"OutputIntents",
+                ] {
                     if let Ok(value) = dict.get(key) {
                         roots.push(value.clone());
                     }
@@ -1308,16 +1171,13 @@ impl PageScope {
                 node = dict.get(b"Parent").and_then(Object::as_reference).ok();
             }
         }
-        if let Ok(catalog) = document.catalog() {
-            if let Ok(intents) = catalog.get(b"OutputIntents") {
-                roots.push(intents.clone());
-            }
-            if let Ok(form) = catalog.get(b"AcroForm")
-                && let Ok(form) = resolve(document, form).as_dict()
-                && let Ok(resources) = form.get(b"DR")
-            {
-                roots.push(resources.clone());
-            }
+        if let Some(form) = document.catalog().ok().and_then(|catalog| {
+            resolve(document, catalog.get(b"AcroForm").ok()?)
+                .as_dict()
+                .ok()
+        }) && let Ok(resources) = form.get(b"DR")
+        {
+            roots.push(resources.clone());
         }
 
         let mut content = HashSet::new();
@@ -1377,7 +1237,9 @@ fn collect_references(object: &Object, out: &mut Vec<ObjectId>, depth: usize) ->
 
 fn collect_dict_references(dict: &Dictionary, out: &mut Vec<ObjectId>, depth: usize) -> Result<()> {
     for (key, value) in dict.iter() {
-        if matches!(key.as_slice(), b"Parent" | b"P") {
+        // Layers and property lists are no page content: they hold names and
+        // texts.
+        if matches!(key.as_slice(), b"Parent" | b"P" | b"Properties" | b"OC") {
             continue;
         }
         collect_references(value, out, depth + 1)?;
@@ -1394,7 +1256,7 @@ enum Place {
 struct Search<'a> {
     /// Where references in a stream's /Filter and /DecodeParms lead.
     document: &'a Document,
-    matcher: Matcher,
+    matcher: &'a Matcher,
     stream_budget: usize,
 }
 
@@ -1433,14 +1295,14 @@ impl Search<'_> {
         }
         match object {
             Object::String(bytes, _) => {
-                if self.matcher.found_in(bytes) {
+                if self.matcher.found_in(bytes)? {
                     return Err(Self::hit(place, key));
                 }
             }
             // Names are structural, except a named-destination reference
             // left in a link or GoTo action.
             Object::Name(bytes) if matches!(key, b"Dest" | b"D") => {
-                if self.matcher.found_in(bytes) {
+                if self.matcher.found_in(bytes)? {
                     return Err(Self::hit(place, key));
                 }
             }
@@ -1498,6 +1360,32 @@ impl Search<'_> {
         Ok(())
     }
 
+    /// Searches the property lists that the resources in `object` hold.
+    fn property_lists(&mut self, object: &Object, place: Place, depth: usize) -> Result<()> {
+        if depth > MAX_NESTING {
+            return Err(too_deep());
+        }
+        let dict = match object {
+            Object::Array(items) => {
+                for item in items {
+                    self.property_lists(item, place, depth + 1)?;
+                }
+                return Ok(());
+            }
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => &stream.dict,
+            _ => return Ok(()),
+        };
+        for (key, value) in dict.iter() {
+            if key == b"Properties" {
+                self.object(value, place, key, false, depth + 1)?;
+            } else {
+                self.property_lists(value, place, depth + 1)?;
+            }
+        }
+        Ok(())
+    }
+
     fn stream_data(&mut self, stream: &Stream, place: Place, key: &[u8]) -> Result<()> {
         // Image samples are pixels, not text, and would match by chance.
         if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Image".as_slice()) {
@@ -1542,7 +1430,7 @@ impl Search<'_> {
                         .to_string(),
                 )
             })?;
-            if self.matcher.found_in(bytes) {
+            if self.matcher.found_in(bytes)? {
                 return Err(Self::hit(place, key));
             }
         }
@@ -1555,49 +1443,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_texts_keep_lines_of_four_or_more_characters() {
-        let texts = search_texts(&[
-            "  John   Smith \n".to_string(),
-            "abc".to_string(),
-            "a b c d".to_string(),
-            "line one\r\nline two".to_string(),
-        ])
-        .expect("normalize texts");
-        assert_eq!(
-            texts.into_iter().collect::<Vec<_>>(),
-            ["John Smith", "a b c d", "line one", "line two"]
-        );
-    }
+    fn unused_resources_and_file_identifiers_are_found() {
+        let load = || {
+            let pdf = crate::testkit::sample_pdf(&["One page"]);
+            Document::load_mem(&pdf).expect("load the page")
+        };
+        let mut document = load();
+        verify_nothing_unused(&document).expect("the page uses its font");
+        document
+            .trailer
+            .set("ID", vec![Object::string_literal("x")]);
+        assert!(verify_nothing_unused(&document).is_err());
 
-    #[test]
-    fn matcher_finds_every_encoding() {
-        let matcher = Matcher::new(&["Zürich-7".to_string()])
-            .expect("build matcher")
-            .expect("one text");
-        let utf8 = "x Zürich-7 y".as_bytes().to_vec();
-        let utf16be: Vec<u8> = "Zürich-7"
-            .encode_utf16()
-            .flat_map(u16::to_be_bytes)
-            .collect();
-        let utf16le: Vec<u8> = "Zürich-7"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        let pdf_doc = b"Z\xFCrich-7".to_vec();
-        for haystack in [utf8, utf16be, utf16le, pdf_doc] {
-            assert!(matcher.found_in(&haystack), "{haystack:?}");
+        for direct in [true, false] {
+            let mut document = load();
+            let font = Object::Dictionary(lopdf::dictionary! { "Type" => "Font" });
+            let font = if direct {
+                font
+            } else {
+                Object::Reference(document.add_object(font))
+            };
+            let page = document.get_pages()[&1];
+            let resources = document
+                .get_dictionary_mut(page)
+                .and_then(|page| page.get_mut(b"Resources"))
+                .and_then(Object::as_dict_mut)
+                .expect("resources");
+            let fonts = resources.get_mut(b"Font").and_then(Object::as_dict_mut);
+            fonts.expect("fonts").set("F2", font);
+            assert!(verify_nothing_unused(&document).is_err());
         }
-        assert!(!matcher.found_in(b"Zurich-7"));
-        assert!(!matcher.found_in(b"Z"));
-    }
-
-    #[test]
-    fn short_texts_build_no_matcher() {
-        assert!(
-            Matcher::new(&["abc".to_string()])
-                .expect("matcher")
-                .is_none()
-        );
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::embed_font::{
 };
 use crate::error::{PdfCoreError, Result};
 use crate::fonts::StandardFont;
+use crate::pdf_load::load_document;
 
 /// Tiling pattern for watermark placement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,7 +125,7 @@ const IMG_RES: &str = "DKwmImg";
 /// page edges — DocYantra's pdf-lib implementation does not shrink either
 /// (spec parity).
 pub fn apply_watermark(pdf: &[u8], spec: &WatermarkSpec) -> Result<Vec<u8>> {
-    let mut doc = Document::load_mem(pdf)?;
+    let mut doc = load_document(pdf)?;
     crate::meta::guard_object_count(&doc)?;
 
     if spec.lines.len() > MAX_WATERMARK_LINES {

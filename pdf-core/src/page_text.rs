@@ -98,8 +98,9 @@ use crate::page_visibility::{
     is_faint,
 };
 use crate::prune::{DecodeError, Leftovers, decode_bounded};
+use crate::redact_places::PlacedLetter;
 use crate::redact_pure::{
-    self as rp, ClipRule, CodeKey, ContentRefusal, GraphicsState, Matrix, PathGeometry,
+    self as rp, ClipRule, CodeKey, ContentRefusal, GraphicsState, Matrix, PathGeometry, TextLine,
 };
 use crate::redact_types::{BoxPts, PageRotation, RedactArea, derotate_box, resolve_rect};
 
@@ -127,7 +128,7 @@ pub(crate) const MAX_NAME_BYTES: usize = 1024;
 const FORM_DRAW_BYTES: usize = 1024;
 /// Most bytes of font data (character maps, drawn letters) one page reads. A
 /// stream counts for every font that uses it.
-const MAX_FONT_BYTES_PER_PAGE: u64 = 128 * 1024 * 1024;
+pub(crate) const MAX_FONT_BYTES_PER_PAGE: u64 = 128 * 1024 * 1024;
 /// Most bytes one font program may unpack to. The largest fonts in use, with
 /// every Chinese, Japanese and Korean letter, have about half of this.
 const MAX_FONT_PROGRAM_BYTES: usize = 64 * 1024 * 1024;
@@ -700,8 +701,68 @@ fn decoded_length(document: &Document, stream: &Stream) -> u64 {
     }
 }
 
-/// The work of unpacking a font program (`/FontFile2`), and whether page reading
-/// opens it: only plain and simple Flate data of a length measured here.
+/// The bytes of data that reading `font` unpacks: its character maps, its drawn
+/// letters and its program, where boxes or codes come from it. The size of its lists is added.
+/// More than [`MAX_FONT_BYTES_PER_PAGE`] is a font that must not be read.
+pub(crate) fn font_data_bytes(document: &Document, font: &Object) -> u64 {
+    let Ok(font) = document
+        .dereference(font)
+        .and_then(|(_, font)| font.as_dict())
+    else {
+        return 0;
+    };
+    let descendant = entry(document, font, b"DescendantFonts")
+        .and_then(|object| object.as_array().ok())
+        .and_then(|fonts| document.dereference(fonts.first()?).ok())
+        .and_then(|(_, object)| object.as_dict().ok());
+    let mut bytes = 0u64;
+    let mut add = |object: Option<&Object>| {
+        bytes = bytes.saturating_add(match object {
+            Some(Object::Stream(stream)) => decoded_length(document, stream),
+            Some(Object::Array(items)) => items
+                .iter()
+                .map(|item| match document.dereference(item) {
+                    Ok((_, Object::Array(inner))) => 16 * (1 + inner.len() as u64),
+                    _ => 16,
+                })
+                .sum(),
+            _ => 0,
+        });
+    };
+    for dict in [Some(font), descendant].into_iter().flatten() {
+        for key in [
+            b"ToUnicode".as_slice(),
+            b"Encoding",
+            b"CIDToGIDMap",
+            b"Widths",
+            b"W",
+            b"W2",
+        ] {
+            add(entry(document, dict, key));
+        }
+        for (part, key) in [
+            (b"Encoding".as_slice(), b"Differences".as_slice()),
+            (b"FontDescriptor", b"FontFile2"),
+        ] {
+            let part = entry(document, dict, part).and_then(|object| object.as_dict().ok());
+            add(part.and_then(|part| entry(document, part, key)));
+        }
+    }
+    add(descendant
+        .and_then(|font| entry(document, font, b"FontDescriptor")?.as_dict().ok())
+        .and_then(|descriptor| entry(document, descriptor, b"FontFile3")));
+    add(crate::redact_fonts::encoding_program(document, font)
+        .and_then(|program| document.dereference(program).ok())
+        .map(|(_, program)| program));
+    let letters = entry(document, font, b"CharProcs").and_then(|object| object.as_dict().ok());
+    for (_, letter) in letters.into_iter().flat_map(|letters| letters.iter()) {
+        add(document.dereference(letter).ok().map(|(_, letter)| letter));
+    }
+    bytes
+}
+
+/// The work of unpacking a font program, and whether page reading opens it:
+/// only plain and simple Flate data of a length measured here.
 fn program_size(stream: &Stream) -> (u64, bool) {
     let length = stream.content.len() as u64;
     let plain = (length, length <= MAX_FONT_PROGRAM_BYTES as u64);
@@ -742,8 +803,12 @@ fn without_program(document: &Document, font: &Dictionary) -> Option<Object> {
         .as_dict()
         .ok()?
         .clone();
-    // The program is only opened for fonts that name this map.
-    descendant.remove(b"CIDToGIDMap");
+    let descriptor = entry(document, &descendant, b"FontDescriptor");
+    if let Some(mut descriptor) = descriptor.and_then(|object| object.as_dict().cloned().ok()) {
+        descriptor.remove(b"FontFile2");
+        descriptor.remove(b"FontFile3");
+        descendant.set("FontDescriptor", descriptor);
+    }
     let mut font = font.clone();
     font.set(
         "DescendantFonts",
@@ -835,7 +900,10 @@ pub(crate) struct LoadedPdf {
 
 impl LoadedPdf {
     pub(crate) fn load(pdf: &[u8]) -> Result<Self> {
-        let document = crate::meta::load_for_read(pdf)?;
+        Self::of(crate::meta::load_for_read(pdf)?)
+    }
+
+    pub(crate) fn of(document: Document) -> Result<Self> {
         let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
         if pages.is_empty() {
             return Err(PdfCoreError::InvalidInput("PDF has zero pages".to_string()));
@@ -931,36 +999,48 @@ impl LoadedPdf {
     }
 
     /// The same without judging what a reader sees of each picture.
-    fn scan_page_for_text(&self, page_index: u32) -> Result<PageScan> {
+    pub(crate) fn scan_page_for_text(&self, page_index: u32) -> Result<PageScan> {
         self.scan(page_index, false)
     }
 
     fn scan(&self, page_index: u32, judge_pictures: bool) -> Result<PageScan> {
-        let page_id = self.page_id(page_index)?;
         let geometry = self.geometry(page_index)?;
+        let mut scanner = self.scanner(page_index, geometry)?;
+        scanner.walk_page()?;
+        scanner.judge(judge_pictures)?;
+        let scan = PageScan {
+            page_index,
+            geometry,
+            unclear: scanner
+                .glyphs
+                .iter()
+                .any(|glyph| glyph.visibility == GlyphVisibility::Unclear),
+            glyphs: scanner.glyphs,
+            glyph_text: scanner.glyph_text,
+            lines: scanner.lines,
+            images: scanner.images,
+            left_out_images: scanner.left_out_images,
+            other_content: scanner.other_content,
+            comment_text: scanner.comment_text,
+        };
+        scan.check_text_size()?;
+        Ok(scan)
+    }
+
+    /// Reads a page from its start. Nothing is read yet.
+    fn scanner(&self, page_index: u32, geometry: PageGeometry) -> Result<Scanner<'_>> {
         if geometry.width.max(geometry.height) > MAX_PAGE_SIDE {
             return Err(too_complex(page_index, "the page is too large"));
         }
-        let document = &self.document;
-        let bytes = page_content(document, page_id, page_index)?;
-        let content = content_operations(&bytes, page_index, "page content stream")?;
-        let resources = rp::find_inherited(document, page_id, b"Resources")?
-            .map(|object| rp::deref(document, object))
-            .transpose()?
-            .map(|object| {
-                object
-                    .as_dict()
-                    .map_err(|_| rp::unsupported(page_index, "page /Resources is not a dictionary"))
-            })
-            .transpose()?;
-        let mut scanner = Scanner {
-            document,
+        Ok(Scanner {
+            document: &self.document,
+            page_id: self.page_id(page_index)?,
             page_index,
             page_bounds: geometry.bounds(),
             optional_content: &self.optional_content,
             seq: 0,
             operations: 0,
-            content_bytes: bytes.len(),
+            content_bytes: 0,
             steps: Cell::new(0),
             fonts: BTreeMap::new(),
             font_stream_bytes: BTreeMap::new(),
@@ -971,6 +1051,7 @@ impl LoadedPdf {
             glyphs: Vec::new(),
             glyph_text: String::new(),
             looks: Vec::new(),
+            lines: Vec::new(),
             images: Vec::new(),
             picture_places: Vec::new(),
             left_out_images: 0,
@@ -983,37 +1064,72 @@ impl LoadedPdf {
             other_content: false,
             unclear_layers: 0,
             in_comment: false,
+            keeps_comment_letters: false,
             comment_letters: false,
             comment_text: false,
             form_stack: Vec::new(),
-        };
-        drop(bytes);
-        scanner.walk(
-            Resources(resources.into_iter().collect()),
-            &content.operations,
-            ScanState::default(),
-            false,
-        )?;
-        drop(content);
-        scanner.draw_comments(page_id)?;
-        scanner.check_steps()?;
-        scanner.judge(judge_pictures)?;
-        let scan = PageScan {
-            page_index,
-            geometry,
-            unclear: scanner
-                .glyphs
-                .iter()
-                .any(|glyph| glyph.visibility == GlyphVisibility::Unclear),
-            glyphs: scanner.glyphs,
-            glyph_text: scanner.glyph_text,
-            images: scanner.images,
-            left_out_images: scanner.left_out_images,
-            other_content: scanner.other_content,
-            comment_text: scanner.comment_text,
-        };
-        scan.check_text_size()?;
-        Ok(scan)
+        })
+    }
+}
+
+/// Font data kept from page to page while letters are read.
+const MAX_KEPT_FONT_BYTES: u64 = 64 * 1024 * 1024;
+/// How much work an operation is, counted as bytes.
+const OPERATION_WORK: u64 = 64;
+
+/// Reads where the letters of pages stand and what they mean, without judging
+/// what a reader sees. The letters of comments and form fields count too.
+pub(crate) struct LetterReader<'a> {
+    pdf: &'a LoadedPdf,
+    fonts: BTreeMap<*const Object, Option<Rc<PageFont<'a>>>>,
+    kept_bytes: u64,
+}
+
+impl<'a> LetterReader<'a> {
+    pub(crate) fn new(pdf: &'a LoadedPdf) -> Self {
+        Self {
+            pdf,
+            fonts: BTreeMap::new(),
+            kept_bytes: 0,
+        }
+    }
+
+    /// The letters of a page in drawing order. Takes what they cost from
+    /// `work`, also when the page cannot be read.
+    pub(crate) fn letters(&mut self, page_index: u32, work: &mut u64) -> Result<Vec<PlacedLetter>> {
+        if *work == 0 {
+            return Ok(Vec::new());
+        }
+        let mut scanner = self
+            .pdf
+            .scanner(page_index, self.pdf.geometry(page_index)?)?;
+        scanner.keeps_comment_letters = true;
+        scanner.fonts = std::mem::take(&mut self.fonts);
+        let walked = scanner.walk_page();
+        let font_bytes = scanner.font_bytes.saturating_add(scanner.program_bytes);
+        let done = (scanner.content_bytes as u64)
+            .saturating_add(scanner.operations as u64 * OPERATION_WORK)
+            .saturating_add(font_bytes)
+            .saturating_add(scanner.steps.get());
+        *work = work.saturating_sub(done);
+        self.kept_bytes = self.kept_bytes.saturating_add(font_bytes);
+        if self.kept_bytes <= MAX_KEPT_FONT_BYTES {
+            self.fonts = std::mem::take(&mut scanner.fonts);
+        } else {
+            self.kept_bytes = 0;
+        }
+        walked?;
+        Ok(scanner
+            .glyphs
+            .iter()
+            .map(|glyph| {
+                let text = glyph.text.and_then(|(start, length)| {
+                    let start = start as usize;
+                    scanner.glyph_text.get(start..start + length as usize)
+                });
+                PlacedLetter::new(glyph.baseline, text)
+            })
+            .collect())
     }
 }
 
@@ -1352,9 +1468,18 @@ pub(crate) struct ScannedGlyph {
     pub(crate) baseline: (f64, f64),
     /// From the baseline to one font size above it, in user space.
     pub(crate) up: (f64, f64),
+    /// How much of its box the bounds of the clip and the page leave, up to 1.
+    pub(crate) unclipped: f32,
+    /// A form draws it, not the page itself.
+    pub(crate) in_form: bool,
 }
 
 impl ScannedGlyph {
+    /// Where the pen stands before and after the letter, without text rise.
+    pub(crate) fn pens(&self) -> ((f64, f64), (f64, f64)) {
+        (self.origin, self.end)
+    }
+
     pub(crate) fn direction(&self) -> (f64, f64) {
         let dx = self.end.0 - self.origin.0;
         let dy = self.end.1 - self.origin.1;
@@ -1442,6 +1567,8 @@ pub(crate) struct PageScan {
     pub(crate) geometry: PageGeometry,
     pub(crate) glyphs: Vec<ScannedGlyph>,
     glyph_text: String,
+    /// The line of each shown string.
+    lines: Vec<TextLine>,
     pub(crate) images: Vec<ScannedImage>,
     pub(crate) left_out_images: u64,
     other_content: bool,
@@ -1451,10 +1578,21 @@ pub(crate) struct PageScan {
 }
 
 impl PageScan {
-    fn text_of(&self, glyph: &ScannedGlyph) -> Option<&str> {
+    pub(crate) fn text_of(&self, glyph: &ScannedGlyph) -> Option<&str> {
         let (start, len) = glyph.text?;
         self.glyph_text
             .get(start as usize..start as usize + len as usize)
+    }
+
+    /// The line that a letter of this page stands on.
+    pub(crate) fn line_of(&self, glyph: &ScannedGlyph) -> TextLine {
+        self.lines[glyph.look as usize]
+    }
+
+    /// Every letter in painting order, hidden ones included: its text, where
+    /// it stands and one font size up from there.
+    pub(crate) fn letters(&self) -> impl Iterator<Item = (&ScannedGlyph, Option<&str>)> {
+        self.glyphs.iter().map(|glyph| (glyph, self.text_of(glyph)))
     }
 
     pub(crate) fn summary(&self) -> PageSummary {
@@ -1926,6 +2064,7 @@ fn take_steps(steps: &Cell<u64>, count: usize) -> bool {
 
 struct Scanner<'a> {
     document: &'a Document,
+    page_id: ObjectId,
     page_index: u32,
     page_bounds: BoxPts,
     optional_content: &'a OptionalContent,
@@ -1948,6 +2087,8 @@ struct Scanner<'a> {
     glyphs: Vec<ScannedGlyph>,
     glyph_text: String,
     looks: Vec<LetterLook>,
+    /// One for each of [`Self::looks`].
+    lines: Vec<TextLine>,
     images: Vec<ScannedImage>,
     /// One for each of [`Self::images`].
     picture_places: Vec<PicturePlace>,
@@ -1968,6 +2109,8 @@ struct Scanner<'a> {
     /// The drawing of a comment or form field is being walked: its letters
     /// and pictures are not page content.
     in_comment: bool,
+    /// The letters of comments are read like others.
+    keeps_comment_letters: bool,
     /// That drawing shows letters.
     comment_letters: bool,
     comment_text: bool,
@@ -2012,6 +2155,34 @@ fn name_operand<'o>(operation: &'o Operation, page_index: u32) -> Result<&'o [u8
 }
 
 impl<'a> Scanner<'a> {
+    /// Walks everything the page draws, comments and form fields last.
+    fn walk_page(&mut self) -> Result<()> {
+        let (document, page_index) = (self.document, self.page_index);
+        let page_id = self.page_id;
+        let bytes = page_content(document, page_id, page_index)?;
+        self.content_bytes = bytes.len();
+        let content = content_operations(&bytes, page_index, "page content stream")?;
+        drop(bytes);
+        let resources = rp::find_inherited(document, page_id, b"Resources")?
+            .map(|object| rp::deref(document, object))
+            .transpose()?
+            .map(|object| {
+                object
+                    .as_dict()
+                    .map_err(|_| rp::unsupported(page_index, "page /Resources is not a dictionary"))
+            })
+            .transpose()?;
+        self.walk(
+            Resources(resources.into_iter().collect()),
+            &content.operations,
+            ScanState::default(),
+            false,
+        )?;
+        drop(content);
+        self.draw_comments(page_id)?;
+        self.check_steps()
+    }
+
     /// Refuses the page once it took too many steps to look things up.
     fn check_steps(&self) -> Result<()> {
         if self.steps.get() > MAX_LOOKUP_STEPS_PER_PAGE {
@@ -2161,6 +2332,7 @@ impl<'a> Scanner<'a> {
                 self.take_array(entry(document, encoding, b"Differences"));
             }
         }
+        streams.extend(crate::redact_fonts::encoding_program(document, font));
         if let Some(letters) =
             entry(document, font, b"CharProcs").and_then(|object| object.as_dict().ok())
         {
@@ -2195,13 +2367,19 @@ impl<'a> Scanner<'a> {
     /// letters, may be unpacked. It is counted before that.
     fn take_program(&mut self, descendant: &'a Dictionary) -> bool {
         let document = self.document;
-        let opened = entry(document, descendant, b"CIDToGIDMap")
-            .and_then(|object| object.as_name().ok())
-            == Some(b"Identity".as_slice());
+        let name =
+            |key: &[u8]| entry(document, descendant, key).and_then(|object| object.as_name().ok());
+        // The outlines of a CFF program take more work than its size.
+        let (key, weight): (&[u8], u64) = if name(b"Subtype") == Some(b"CIDFontType0") {
+            (b"FontFile3", 4)
+        } else if !descendant.has(b"CIDToGIDMap") || name(b"CIDToGIDMap") == Some(b"Identity") {
+            (b"FontFile2", 1)
+        } else {
+            return true;
+        };
         let program = entry(document, descendant, b"FontDescriptor")
             .and_then(|object| object.as_dict().ok())
-            .and_then(|descriptor| descriptor.get(b"FontFile2").ok())
-            .filter(|_| opened)
+            .and_then(|descriptor| descriptor.get(key).ok())
             .and_then(|object| document.dereference(object).ok());
         let Some((id, Object::Stream(stream))) = program else {
             return true;
@@ -2211,7 +2389,8 @@ impl<'a> Scanner<'a> {
         }
         let known = id.and_then(|id| self.programs.get(&id)).copied();
         let (bytes, fits) = known.unwrap_or_else(|| {
-            let size = program_size(stream);
+            let (bytes, fits) = program_size(stream);
+            let size = (bytes * weight, fits);
             // Measuring it is work too, also when it is not unpacked then.
             self.program_bytes = self.program_bytes.saturating_add(size.0);
             size
@@ -3062,7 +3241,7 @@ impl<'a> Scanner<'a> {
                             0.0
                         };
                     rp::GlyphCell {
-                        step_milli: 0.0,
+                        plain_milli: 0.0,
                         step_x: spacing * style.horizontal_scale,
                         step_y: 0.0,
                         local_box: [0.0, 0.0, 0.0, 0.0],
@@ -3101,6 +3280,11 @@ impl<'a> Scanner<'a> {
         }
         let look = self.looks.len() as u32;
         if !self.in_comment {
+            self.lines.push(TextLine::new(
+                state.graphics.ctm.concat(text.matrix),
+                style,
+                &font.metrics,
+            ));
             self.looks.push(LetterLook {
                 clip: state.clip.clone(),
                 group: state.group,
@@ -3202,6 +3386,7 @@ impl<'a> Scanner<'a> {
                 }
                 None => None,
             };
+            let left = rp::visible_graphics_bounds(bounds, state.graphics.clip, self.page_bounds);
             self.glyphs.push(ScannedGlyph {
                 seq,
                 look,
@@ -3221,6 +3406,8 @@ impl<'a> Scanner<'a> {
                 em,
                 baseline,
                 up: (above.0 - baseline.0, above.1 - baseline.1),
+                unclipped: left.map_or(0.0, |left| left.area() / bounds.area()),
+                in_form: !self.form_stack.is_empty(),
             });
         }
         Ok(())
@@ -3749,7 +3936,7 @@ impl<'a> Scanner<'a> {
             Appearance::Drawing(id, stream) => {
                 let paints = self.paints.len();
                 let unclear_layers = self.unclear_layers;
-                self.in_comment = true;
+                self.in_comment = !self.keeps_comment_letters;
                 self.comment_letters = false;
                 let result = self.draw_appearance(dict, subtype, rect, id, stream);
                 self.in_comment = false;
@@ -3798,48 +3985,9 @@ impl<'a> Scanner<'a> {
     ) -> Result<()> {
         let page_index = self.page_index;
         let document = self.document;
-        let numbers =
-            |key: &[u8]| entry(document, &stream.dict, key).and_then(|o| o.as_array().ok());
-        let bbox = numbers(b"BBox")
-            .ok_or_else(|| rp::unsupported(page_index, "annotation appearance has no /BBox"))?;
-        let bbox = rp::number_array::<4>(document, bbox, page_index, "appearance /BBox")?;
-        let matrix = match numbers(b"Matrix") {
-            Some(values) => {
-                let [a, b, c, d, e, f] =
-                    rp::number_array::<6>(document, values, page_index, "appearance /Matrix")?;
-                Matrix { a, b, c, d, e, f }
-            }
-            None => Matrix::IDENTITY,
-        };
-        let corners = [
-            matrix.point(bbox[0], bbox[1]),
-            matrix.point(bbox[2], bbox[1]),
-            matrix.point(bbox[2], bbox[3]),
-            matrix.point(bbox[0], bbox[3]),
-        ];
-        let least = |values: [f64; 4]| values.into_iter().fold(f64::INFINITY, f64::min);
-        let most = |values: [f64; 4]| values.into_iter().fold(f64::NEG_INFINITY, f64::max);
-        let (left, right) = (least(corners.map(|p| p.0)), most(corners.map(|p| p.0)));
-        let (bottom, top) = (least(corners.map(|p| p.1)), most(corners.map(|p| p.1)));
-        if right <= left || top <= bottom {
+        let Some(place) = appearance_place(document, stream, rect, page_index)? else {
             return Ok(());
-        }
-        let across = (rect[1] - rect[0]) / (right - left);
-        let up = (rect[3] - rect[2]) / (top - bottom);
-        let place = Matrix {
-            a: across,
-            b: 0.0,
-            c: 0.0,
-            d: up,
-            e: rect[0] - left * across,
-            f: rect[2] - bottom * up,
         };
-        if !place.is_finite() {
-            return Err(rp::unsupported(
-                page_index,
-                "annotation appearance cannot be placed",
-            ));
-        }
         let mut state = ScanState::default();
         state.graphics.ctm = place;
         if let Some(blend) = entry(document, dict, b"BM") {
@@ -3903,8 +4051,60 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// Where the drawing of a comment is put on the page: the box around its turned
+/// `/BBox` is fitted into `rect`. `None` when that box has no size.
+pub(crate) fn appearance_place(
+    document: &Document,
+    stream: &Stream,
+    rect: Area,
+    page_index: u32,
+) -> Result<Option<Matrix>> {
+    let numbers = |key: &[u8]| entry(document, &stream.dict, key).and_then(|o| o.as_array().ok());
+    let bbox = numbers(b"BBox")
+        .ok_or_else(|| rp::unsupported(page_index, "annotation appearance has no /BBox"))?;
+    let bbox = rp::number_array::<4>(document, bbox, page_index, "appearance /BBox")?;
+    let matrix = match numbers(b"Matrix") {
+        Some(values) => {
+            let [a, b, c, d, e, f] =
+                rp::number_array::<6>(document, values, page_index, "appearance /Matrix")?;
+            Matrix { a, b, c, d, e, f }
+        }
+        None => Matrix::IDENTITY,
+    };
+    let corners = [
+        matrix.point(bbox[0], bbox[1]),
+        matrix.point(bbox[2], bbox[1]),
+        matrix.point(bbox[2], bbox[3]),
+        matrix.point(bbox[0], bbox[3]),
+    ];
+    let least = |values: [f64; 4]| values.into_iter().fold(f64::INFINITY, f64::min);
+    let most = |values: [f64; 4]| values.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let (left, right) = (least(corners.map(|p| p.0)), most(corners.map(|p| p.0)));
+    let (bottom, top) = (least(corners.map(|p| p.1)), most(corners.map(|p| p.1)));
+    if right <= left || top <= bottom {
+        return Ok(None);
+    }
+    let across = (rect[1] - rect[0]) / (right - left);
+    let up = (rect[3] - rect[2]) / (top - bottom);
+    let place = Matrix {
+        a: across,
+        b: 0.0,
+        c: 0.0,
+        d: up,
+        e: rect[0] - left * across,
+        f: rect[2] - bottom * up,
+    };
+    if !place.is_finite() {
+        return Err(rp::unsupported(
+            page_index,
+            "annotation appearance cannot be placed",
+        ));
+    }
+    Ok(Some(place))
+}
+
 /// The normal appearance of a comment or form field.
-enum Appearance<'a> {
+pub(crate) enum Appearance<'a> {
     /// It has none: how it looks is up to the viewer.
     Missing,
     /// It draws nothing in its present state.
@@ -3914,7 +4114,7 @@ enum Appearance<'a> {
 
 /// The normal appearance (`/AP /N`) of a comment or form field, in the state
 /// `/AS` names.
-fn appearance_of<'a>(document: &'a Document, dict: &'a Dictionary) -> Appearance<'a> {
+pub(crate) fn appearance_of<'a>(document: &'a Document, dict: &'a Dictionary) -> Appearance<'a> {
     // Drawings are streams, and those always have a number of their own.
     let drawing = |object: &'a Object| match document.dereference(object) {
         Ok((Some(id), Object::Stream(stream))) => Some(Appearance::Drawing(id, stream)),

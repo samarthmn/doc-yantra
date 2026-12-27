@@ -17,7 +17,7 @@ pdfium: BSD — the AGPL PyMuPDF dependency is gone).
 | `watermark` | text/image/hybrid watermarks (single + grid, rotation, opacity) — an exact port of DocYantra's pdf-lib algorithm; page-number / Bates stamping |
 | `meta` | page count, validate, page sizes, metadata get/set, compress, encrypt (RC4-128) |
 | `generate` | CSV → PDF (paginated tables), Markdown → PDF, text → PDF, images → PDF (PNG, JPEG, WebP, and GIF first frames and TIFF first pages through the shared `image-core` crate) — replaces the Chromium html-to-pdf route for csv/md |
-| `redact_pure` | fail-closed content-stream redaction: displayed-page percentage rects, text/Form/annotation removal, image preservation, black coverage, removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`), and mandatory reload verification with a search for hidden copies of the redacted text |
+| `redact_pure` | fail-closed redaction: displayed-page percentage rects; the page is written again from what stays, with one black bar for each run of removed text; fonts reduced to the letters still drawn; removal of hidden document data (document information, XMP, attachments, bookmarks, named destinations, page labels, thumbnails, `/PieceInfo`, tags, scripts, XFA, hidden pages); a search for copies of the redacted text and a check of the output against the source by a second reader |
 | `page_text` | visible text per page (redaction's font decoding), with what was left out (invisible, clipped, covered, outside the page, unmapped), page box and rotation, recognition flags, whether visible comments or form fields have text (`has_comment_text`), and text inside displayed-percentage regions |
 | `page_find` | where a phrase is in a page's visible text: per line, `area` (the full letters, for showing) and `redact_area` (a thin strip, for redacting) |
 | `page_reason` | one reason for each page that cannot be read, the same for `page_text` and `page_images` unless the text of requested regions is over the limit |
@@ -93,33 +93,56 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   `crate::pdfium::lock()`, a process-wide mutex whose handle lifetime-bounds
   every document borrowed from it. Zone 1 modules are lock-free and fully
   parallel; Zone 2 operations serialize per process.
-- **Pure redaction rewrites intersecting glyphs:** supported text runs retain
-  neighboring glyphs and their advances, including text inside recursively
-  processed Form XObjects. Embedded, static TrueType CID fonts with Identity-H
-  and an explicit Identity CIDToGIDMap use their glyph bounds; other supported
-  fonts retain conservative metrics. No heuristic shrinking is applied.
-  Non-text content can require whole-object removal. `RedactOutput::warnings`
-  reports `over_redaction` with an object kind when removal exceeds the selection.
-- **Pure redaction removes hidden document data:** the trailer `/Info`
+- **Pure redaction writes the page again:** the content of a redacted page and
+  its forms is read into a list of what it draws (`redact_ir`), what lies under
+  the areas is taken out (`redact_select`), and the page is written from the rest
+  with a few plain operators (`redact_write`). The writer never sees what was
+  removed. Letters go one by one, judged by their outline where the font has one;
+  pictures go as a whole; paths, shadings and clips by their outline. Accents,
+  blanks, emphasis marks, underlines and highlights go with their letters. Forms
+  that are clear of every area stay byte for byte.
+- **One bar for each run (`redact_bars`):** removed text on a line gets one
+  black bar that ends at the kept neighbours or on the next half font size. A
+  requested box is drawn when a bar does not stand for it. Bars therefore differ
+  from the areas in size, and there can be fewer of them.
+- **Fonts keep the letters that are drawn (`redact_fonts`):** a font that draws
+  fewer codes than before, and other copies of it, get a new program, widths and
+  ToUnicode table for the drawn codes, numbered by first use. TrueType, Type 1,
+  CFF and Type 3 fonts keep their kind. Strings on other pages that use such a
+  font get the new codes, and their text and places are compared. Other fonts
+  stay byte for byte. A simple TrueType font without an encoding and a ToUnicode
+  table keeps its codes, since only these tell its text, if they are characters
+  and do not just count the letters. A font that has to be written again and
+  cannot be refuses the file with the detail `font_not_reducible`.
+- **Pure redaction always removes hidden document data:** the trailer `/Info`
   dictionary, every XMP `/Metadata` stream, embedded files (`/EmbeddedFiles`,
   `/AF`, `/EF`, `/RF`) and file-attachment annotations with their pop-ups and
   replies, outlines, named destinations (`/Dests`; links and GoTo actions that
   named one are rewritten to the explicit destination first), `/PageLabels`,
-  page `/Thumb` images and `/PieceInfo`. Each carrier type removed adds one
-  warning with kind `document` and page 0: `document_info_removed`,
-  `xmp_metadata_removed`, `attachments_removed`, `bookmarks_removed`,
-  `named_destinations_removed`, `page_labels_removed`, `thumbnails_removed`,
-  `piece_info_removed`. Portfolios (`/Collection`) return `Unsupported`.
-  Reports hold at most `MAX_REDACTION_WARNINGS` (1,024) warnings; document
-  warnings always stay and extra `over_redaction` warnings are dropped.
-- **Pure redaction searches for hidden copies:** the removed glyphs are spelled
-  through their fonts (ToUnicode, CMap, encoding and glyph names) into runs of
-  redacted text, joined with the text of removed annotations and field values.
-  Verification refuses the output if any carrier above remains, or if a
-  redacted text of four or more characters appears, in UTF-8, UTF-16 or
+  page `/Thumb` images, `/PieceInfo`, the structure tree, scripts and `/AA`
+  actions, XFA, and page templates and pages outside the page tree. Each
+  carrier type removed adds one warning with kind `document` and page 0:
+  `document_info_removed`, `xmp_metadata_removed`, `attachments_removed`,
+  `bookmarks_removed`, `named_destinations_removed`, `page_labels_removed`,
+  `thumbnails_removed`, `piece_info_removed`, `tags_removed`,
+  `scripts_removed`, `form_data_removed`, `hidden_pages_removed`. The file is
+  then built again from its pages (`redact_rebuild`), without the file
+  identifier, unknown catalog and page entries, and objects that no page needs.
+  Portfolios (`/Collection`) return `Unsupported`.
+- **Page warnings:** `over_redaction` (more was removed than the areas cover,
+  with the kind of object), `hidden_text_removed` (text that nobody could see),
+  `covered_text_kept` (black covers text that stays) and `possible_copy_kept`
+  (a link, note, field or picture that stays may show what was removed, or could
+  not be compared). Reports hold at most `MAX_REDACTION_WARNINGS` (1,024)
+  warnings; extra `over_redaction` warnings are dropped first and those about
+  the document last.
+- **Pure redaction searches for copies (`redact_copies`):** the removed glyphs
+  are spelled through their fonts (ToUnicode, CMap, encoding and glyph names)
+  into runs of redacted text, joined with the text of removed annotations and
+  field values. Verification refuses the output if any carrier above remains, or
+  if a redacted text of four or more characters appears, in UTF-8, UTF-16 or
   PDFDocEncoding, in a string or decoded stream outside the page content
-  (content streams, resources, appearance streams and `/DR` are page content,
-  except resource entries that nothing uses and what only they would draw;
+  (content streams, resources, appearance streams and `/DR` are page content;
   images, image-codec streams and date strings are skipped). Flate and LZW
   streams are decoded with their PNG or TIFF predictors; damaged data is an
   error, and a stream outside the page content that cannot be decoded refuses
@@ -127,14 +150,24 @@ asset through a trusted channel; the fetch script refuses unverified downloads.
   stored bytes its filters do not read, other than white space (bytes after a
   filter's end marker, or anything but hex digits before an ASCIIHex `>`),
   count as a stream that cannot be decoded; the Flate checksum is not checked.
-  Glyphs whose font gives no Unicode spelling cannot be searched for. Text
-  split by a gap wider than one em is searched as separate runs.
+  Links, notes and fields that only resemble the removed text are reported, and
+  layers that do get another name.
+- **A second reader checks every redacted file (`redact_audit`):** it gets the
+  source, the output, the areas and the warnings, reads both files with the
+  reader of `page_text`, and works out for itself what has to be gone. It refuses
+  the output with the detail `audit_letters`, `audit_content`, `audit_bars` or
+  `audit_fonts`.
 - **Pure redaction fails closed:** unresolved content, geometry, fonts, or
-  malformed streams return `Unsupported`. Intersecting image/vector content and
-  annotations are removed, orphaned streams are pruned, and the saved output is
-  reloaded and re-analyzed before return. Type3 and non-Identity CMaps have bounded
-  validated support; unsupported variants still fail closed. The native legacy
-  pdfium redactor is a separate cross-validation implementation.
+  malformed streams return `Unsupported`, and work past a limit
+  `Unsupported` or `ResourceLimit`. Rare layouts are refused rather than guessed.
+  Page content may be plain or Flate data, also written as ASCII 85 or
+  hexadecimal text. Type3 and non-Identity CMaps have bounded validated support.
+  What is refused, and how callers see it, is in
+  [`CONSUMING.md`](../CONSUMING.md#refusals). The native legacy pdfium redactor
+  is a separate cross-validation implementation.
+- **Files are looked at before they are parsed (`pdf_load`):** a file whose
+  cross-reference sections or stream lengths lead in a circle, or cannot be
+  read, is refused as malformed by every Zone 1 function that opens a PDF.
 - **Page text returns only what a reader sees:** a letter is judged by the
   strip above its baseline in which every letter has ink (0 to 0.4 font sizes),
   or by the middle of its outline's box when the font gives the outline. It is
@@ -206,7 +239,7 @@ The build script generates both Node and browser targets with pinned
 wasm-pack 0.15.0, stamps the package contract, and leaves the publishable output
 under `wasm/pkg`.
 
-The output (`wasm/pkg`, ~2.8MB `.wasm`) is published as
+The output (`wasm/pkg`, ~8.4 MB `.wasm`, 3.3 MB packed) is published as
 `@samarthmn/doc-yantra`, pinned exactly by the app, and listed in
 `serverExternalPackages` in `next.config.ts` so Vercel file-traces the
 binary into each function. **`wasm/pkg` must be committed** — Vercel builds

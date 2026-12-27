@@ -6,6 +6,7 @@ use std::hash::{Hash, Hasher};
 use lopdf::{Dictionary, Document, Object, StringFormat};
 
 use crate::error::{PdfCoreError, Result};
+use crate::pdf_load::load_document;
 
 /// Five million indirect objects already implies hundreds of MiB of parser
 /// state; valid business PDFs remain orders of magnitude below this ceiling.
@@ -359,17 +360,17 @@ pub(crate) fn load_for_read(pdf: &[u8]) -> Result<Document> {
 /// junk pushes the marker out of that window, while pdfium/Acrobat tolerate
 /// at least 1024 bytes of trailing data.
 fn load_doc(pdf: &[u8]) -> Result<Document> {
-    let doc = match Document::load_mem(pdf) {
+    let doc = match load_document(pdf) {
         Ok(doc) => doc,
         Err(err) => {
             if let Some(end) = find_last(pdf, b"%%EOF").map(|pos| pos + b"%%EOF".len())
                 && end < pdf.len()
-                && let Ok(doc) = Document::load_mem(&pdf[..end])
+                && let Ok(doc) = load_document(&pdf[..end])
             {
                 guard_object_count(&doc)?;
                 return Ok(doc);
             }
-            return Err(err.into());
+            return Err(err);
         }
     };
     guard_object_count(&doc)?;

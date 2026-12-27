@@ -17,7 +17,8 @@ use crate::error::{PdfCoreError, Result};
 use crate::page_images::{PercentRegion, PointRect, points_to_percent};
 use crate::page_reason::PageReadReason;
 use crate::page_text::{PageGeometry, PageScan, ScannedGlyph};
-use crate::redact_pure::{intersect_box, union_box};
+use crate::redact_ir::round;
+use crate::redact_pure::{TextLine, intersect_box, union_box};
 use crate::redact_types::BoxPts;
 
 /// Most phrases one call looks for.
@@ -27,11 +28,11 @@ pub const MAX_PHRASE_CHARS: usize = 500;
 /// Most lines one call returns for all its phrases together.
 pub const MAX_PHRASE_LINES_PER_CALL: usize = 2_000;
 
-/// The redaction strip, in font sizes above the baseline.
-const STRIP_BOTTOM: f64 = 0.1;
-const STRIP_TOP: f64 = 0.45;
-/// How far the strip stays inside both ends of the phrase, in points.
+/// How far the strip stays inside both ends of the phrase: this many points, but
+/// not more than this share of the font size and of its own length.
 const STRIP_INSET: f64 = 1.1;
+const STRIP_INSET_SIZES: f64 = 0.1;
+const STRIP_INSET_SHARE: f64 = 0.4;
 /// A gap wider than this many font sizes starts a new area on the same line,
 /// so that no area spans a gutter between columns.
 const LINE_GAP: f64 = 3.0;
@@ -143,12 +144,10 @@ impl<'a> PhraseSearch<'a> {
         let page = self.scan.geometry.bounds();
         let mut lines = Vec::new();
         let mut run: Vec<Letter<'_>> = Vec::new();
-        let mut run_box: Option<BoxPts> = None;
         let mut last = NO_LETTER;
         for position in found {
             if self.text.has(position, LINE_BREAK) {
                 self.close_line(&mut run, lines_left, &mut lines)?;
-                run_box = None;
                 last = NO_LETTER;
                 continue;
             }
@@ -163,14 +162,17 @@ impl<'a> PhraseSearch<'a> {
             let Some(bounds) = intersect_box(glyph.bounds, page) else {
                 continue;
             };
-            if let Some(so_far) = run_box
-                && distance(so_far, bounds) > LINE_GAP * font_size(glyph)
+            let letter = Letter {
+                glyph,
+                line: self.scan.line_of(glyph),
+                bounds,
+            };
+            if let Some(last) = run.last()
+                && gap(last, &letter) > LINE_GAP * letter.line.em
             {
                 self.close_line(&mut run, lines_left, &mut lines)?;
-                run_box = None;
             }
-            run_box = Some(run_box.map_or(bounds, |so_far| union_box(so_far, bounds)));
-            run.push(Letter { glyph, bounds });
+            run.push(letter);
         }
         self.close_line(&mut run, lines_left, &mut lines)?;
         Ok(lines)
@@ -663,6 +665,7 @@ impl Matcher {
 
 struct Letter<'a> {
     glyph: &'a ScannedGlyph,
+    line: TextLine,
     /// Its box, cut to the page.
     bounds: BoxPts,
 }
@@ -727,60 +730,80 @@ fn percent_span(start: f64, size: f64) -> (f64, f64) {
     (from, size)
 }
 
-fn font_size(glyph: &ScannedGlyph) -> f64 {
-    let size = glyph.up.0.hypot(glyph.up.1);
-    if size.is_finite() { size } else { 0.0 }
+/// The way from one letter to the next, between the nearer ends of their pen
+/// cells.
+fn gap(a: &Letter<'_>, b: &Letter<'_>) -> f64 {
+    let (a, b) = (a.glyph.pens(), b.glyph.pens());
+    let way = |from: (f64, f64), to: (f64, f64)| (to.0 - from.0).hypot(to.1 - from.1);
+    way(a.0, b.0)
+        .min(way(a.0, b.1))
+        .min(way(a.1, b.0))
+        .min(way(a.1, b.1))
 }
 
-/// The empty space between two boxes, 0 when they touch.
-fn distance(a: BoxPts, b: BoxPts) -> f64 {
-    let across = (b.left - a.right).max(a.left - b.right).max(0.0);
-    let up = (b.bottom - a.top).max(a.bottom - b.top).max(0.0);
-    f64::from(across).hypot(f64::from(up))
-}
-
-/// A letter measured along and across its line.
-struct Measured {
-    along: (f64, f64),
-    across: (f64, f64),
-    /// Where the strip would lie for this letter alone.
-    strip: (f64, f64),
-}
-
-/// The strip to redact for the letters of one line: it touches every one of
-/// them and stays clear of the lines above and below and of the letters next
-/// to the phrase. For text at an angle no upright rectangle can do that; the
-/// strip then follows the middle of the letters as closely as one can.
+/// The strip to redact for the letters of one line. Redacting it removes every
+/// one of them and stays clear of the lines above and below and of the letters
+/// next to the phrase. For text at an angle no upright rectangle can do that;
+/// the strip then follows the middle of the letters as closely as one can.
+///
+/// It is made from pen positions and font sizes only. The shape of a letter, and
+/// how wide the first or last one is, must not show in it.
 fn redact_strip(letters: &[Letter<'_>]) -> Option<Rect> {
-    // The largest letter knows the direction best: a mark without a width of
-    // its own has none.
-    let main = letters
-        .iter()
-        .max_by(|a, b| a.bounds.area().total_cmp(&b.bounds.area()))?;
-    let direction = main.glyph.direction();
+    // A mark without a width of its own does not know the direction.
+    let has_width = |letter: &&Letter<'_>| {
+        let (start, end) = letter.glyph.pens();
+        start != end
+    };
+    let main = letters.iter().find(has_width).or(letters.first())?;
+    let direction = main.line.along;
     let horizontal = direction.0.abs() >= direction.1.abs();
-    let measured: Vec<Measured> = letters
-        .iter()
-        .map(|letter| measure(letter, direction, horizontal))
-        .collect();
-    let size = font_size(main.glyph);
+    // The same view for lines along x and along y.
+    let view = |(x, y): (f64, f64)| if horizontal { (x, y) } else { (y, x) };
+    let (ahead, aside) = view(direction);
+    let slope = aside / ahead;
 
-    // Along the line: in from both ends, but never past a letter's middle.
-    let outer = |pick: fn(&Measured) -> f64| measured.iter().map(pick);
-    let mut start = outer(|m| m.along.0).fold(f64::INFINITY, f64::min) + STRIP_INSET;
-    let mut end = outer(|m| m.along.1).fold(f64::NEG_INFINITY, f64::max) - STRIP_INSET;
-    for letter in &measured {
-        let width = letter.along.1 - letter.along.0;
-        start = start.min(letter.along.0 + 0.4 * width);
-        end = end.max(letter.along.1 - 0.4 * width);
+    let (mut start, mut end, mut size) = (f64::INFINITY, f64::NEG_INFINITY, 0.0f64);
+    for letter in letters {
+        let glyph = letter.glyph;
+        let (from, to) = glyph.pens();
+        // At an angle, the middle of a letter is not right above its pen.
+        let [low, high] = letter.line.band().map(view);
+        let raised = view(glyph.baseline).0 - view(from).0;
+        let middle = (low.0 + high.0) / 2.0 + raised;
+        let (from, to) = (view(from).0 + middle, view(to).0 + middle);
+        start = start.min(from).min(to);
+        end = end.max(from).max(to);
+        size = size.max(letter.line.em);
     }
+    let inset = STRIP_INSET
+        .min(STRIP_INSET_SIZES * size)
+        .min(STRIP_INSET_SHARE * (end - start));
+    (start, end) = (start + inset, end - inset);
 
-    // Across: where the strips of all letters agree, else through the middle
-    // of each (raised letters, text at an angle).
-    let mut low = outer(|m| m.strip.0).fold(f64::NEG_INFINITY, f64::max);
-    let mut high = outer(|m| m.strip.1).fold(f64::INFINITY, f64::min);
+    // Across: where the middles of all letters agree, at both ends of the line,
+    // else through the middle of each (raised letters, text at an angle).
+    let bands: Vec<(f64, f64)> = letters
+        .iter()
+        .flat_map(|letter| {
+            let pen = view(letter.glyph.baseline);
+            let [low, high] = letter.line.band().map(view);
+            [start, end].map(|place| {
+                let edge = |step: (f64, f64)| pen.1 + step.1 + (place - pen.0 - step.0) * slope;
+                let (low, high) = (edge(low), edge(high));
+                (low.min(high), low.max(high))
+            })
+        })
+        .collect();
+    let mut low = bands
+        .iter()
+        .map(|band| band.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let mut high = bands
+        .iter()
+        .map(|band| band.1)
+        .fold(f64::INFINITY, f64::min);
     if high - low < 0.05 * size {
-        let middles = outer(|m| (m.strip.0 + m.strip.1) / 2.0);
+        let middles = bands.iter().map(|band| (band.0 + band.1) / 2.0);
         (low, high) = middles.fold((f64::INFINITY, f64::NEG_INFINITY), |(low, high), middle| {
             (low.min(middle), high.max(middle))
         });
@@ -788,15 +811,9 @@ fn redact_strip(letters: &[Letter<'_>]) -> Option<Rect> {
         low -= missing / 2.0;
         high += missing / 2.0;
     }
-    // A letter whose box lies elsewhere, such as a quote mark known by its
-    // outline, still has to be touched.
-    let thickness = high - low;
-    for letter in &measured {
-        let touch = 0.2 * thickness.min(letter.across.1 - letter.across.0);
-        high = high.max(letter.across.0 + touch);
-        low = low.min(letter.across.1 - touch);
-    }
 
+    // Widths added up in another order end a tiny bit elsewhere.
+    let [start, end, low, high] = [start, end, low, high].map(|value| round(value, 3));
     let strip = if horizontal {
         Rect {
             left: start,
@@ -816,42 +833,4 @@ fn redact_strip(letters: &[Letter<'_>]) -> Option<Rect> {
         .iter()
         .all(|value| value.is_finite())
         .then_some(strip)
-}
-
-fn measure(letter: &Letter<'_>, direction: (f64, f64), horizontal: bool) -> Measured {
-    let bounds = Rect::from(letter.bounds);
-    let glyph = letter.glyph;
-    // The same view for lines along x and along y.
-    let (along, across, pen, up, slope) = if horizontal {
-        (
-            (bounds.left, bounds.right),
-            (bounds.bottom, bounds.top),
-            glyph.baseline,
-            glyph.up.1,
-            direction.1 / direction.0,
-        )
-    } else {
-        (
-            (bounds.bottom, bounds.top),
-            (bounds.left, bounds.right),
-            (glyph.baseline.1, glyph.baseline.0),
-            glyph.up.0,
-            direction.0 / direction.1,
-        )
-    };
-    let baseline = pen.1 + ((along.0 + along.1) / 2.0 - pen.0) * slope;
-    let edges = (baseline + STRIP_BOTTOM * up, baseline + STRIP_TOP * up);
-    let strip = if up.abs() > 0.3 * font_size(glyph) && edges.0.is_finite() && edges.1.is_finite() {
-        (edges.0.min(edges.1), edges.0.max(edges.1))
-    } else {
-        // Vertical writing stands on no baseline: take the middle of the box.
-        let middle = (across.0 + across.1) / 2.0;
-        let half = (STRIP_TOP - STRIP_BOTTOM) / 2.0 * (across.1 - across.0);
-        (middle - half, middle + half)
-    };
-    Measured {
-        along,
-        across,
-        strip,
-    }
 }

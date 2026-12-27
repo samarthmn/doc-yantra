@@ -28,6 +28,7 @@ use std::rc::Rc;
 use lopdf::{Dictionary, Document, Object, ObjectId, Stream, dictionary};
 
 use crate::error::{PdfCoreError, Result};
+use crate::inline_image::PictureEnds;
 
 const MAX_DEPTH: usize = 64;
 const MAX_TREE_NODES: usize = 1_000_000;
@@ -40,6 +41,13 @@ const MAX_ACTIONS: usize = 1_000;
 const MAX_STREAM_DECODED_BYTES: usize = 128 * 1024 * 1024;
 /// Decoded bytes scanned for one source document, across all its outputs.
 const MAX_TOTAL_DECODED_BYTES: usize = 1024 * 1024 * 1024;
+/// Different names in one content stream.
+pub(crate) const MAX_NAMES: usize = 1_000_000;
+/// Names held until their operator comes. More count for every use.
+const MAX_OPERANDS: usize = 10_000;
+/// Resource names looked up for one source document: pages can share both
+/// their content and a long list of resources.
+const MAX_NAME_LOOKUPS: usize = 200_000_000;
 
 pub(crate) const RESOURCE_CATEGORIES: [&[u8]; 7] = [
     b"XObject",
@@ -155,8 +163,9 @@ pub(crate) struct Source<'a> {
     acroform: Option<Dictionary>,
     field_roots: Vec<ObjectId>,
     field_kids: HashMap<ObjectId, Vec<ObjectId>>,
-    names_cache: RefCell<HashMap<ObjectId, Rc<BTreeSet<Vec<u8>>>>>,
+    names_cache: RefCell<HashMap<ObjectId, Rc<UsedNames>>>,
     decoded_total: Cell<usize>,
+    name_lookups: Cell<usize>,
 }
 
 impl<'a> Source<'a> {
@@ -221,6 +230,7 @@ impl<'a> Source<'a> {
             field_kids: HashMap::new(),
             names_cache: RefCell::new(HashMap::new()),
             decoded_total: Cell::new(0),
+            name_lookups: Cell::new(0),
         };
         source.index_named_destinations(catalog)?;
         source.index_outline(catalog)?;
@@ -547,16 +557,20 @@ impl<'a> Source<'a> {
     }
 
     /// Resource names a content stream uses, cached per stream.
-    fn stream_names(&self, id: ObjectId) -> Result<Rc<BTreeSet<Vec<u8>>>> {
+    fn stream_names(&self, id: ObjectId) -> Result<Rc<UsedNames>> {
         if let Some(names) = self.names_cache.borrow().get(&id) {
             return Ok(names.clone());
         }
         let names = match self.doc.get_object(id) {
             Ok(Object::Stream(stream)) => {
                 let decoded = self.decode(stream, id)?;
-                Rc::new(scan_names(&decoded))
+                let names = scan_names(&decoded);
+                if names.len() > MAX_NAMES {
+                    return Err(limit("resource name count"));
+                }
+                Rc::new(names)
             }
-            _ => Rc::new(BTreeSet::new()),
+            _ => Rc::new(UsedNames::default()),
         };
         self.names_cache.borrow_mut().insert(id, names.clone());
         Ok(names)
@@ -584,55 +598,57 @@ impl<'a> Source<'a> {
         Ok(decoded)
     }
 
-    /// Names used by `streams`, plus the names used by resource-less forms
-    /// and Type 3 fonts they invoke (those borrow the same resources).
+    fn count_names(&self, names: usize) -> Result<()> {
+        let total = self.name_lookups.get().saturating_add(names);
+        if total > MAX_NAME_LOOKUPS {
+            return Err(limit("resource name count"));
+        }
+        self.name_lookups.set(total);
+        Ok(())
+    }
+
+    /// Names used by `streams`, plus the names used by the forms, tiling
+    /// patterns, soft masks and Type 3 fonts they draw with that have no
+    /// resources of their own (those borrow the same resources).
     fn content_names(
         &self,
         streams: &[ObjectId],
         resources: Option<&Dictionary>,
-    ) -> Result<BTreeSet<Vec<u8>>> {
-        let mut names = BTreeSet::new();
+    ) -> Result<UsedNames> {
+        let mut names = UsedNames::default();
         for id in streams {
-            names.extend(self.stream_names(*id)?.iter().cloned());
+            let used = self.stream_names(*id)?;
+            self.count_names(used.0.len())?;
+            names.0.extend(used.0.iter().cloned());
         }
         let Some(resources) = resources else {
             return Ok(names);
         };
-        let mut pending: Vec<Vec<u8>> = names.iter().cloned().collect();
+        let mut pending: Vec<_> = names.0.iter().cloned().collect();
         let mut visited = HashSet::new();
-        while let Some(name) = pending.pop() {
-            for category in [b"XObject".as_slice(), b"Font".as_slice()] {
-                let Some(target) = resources
+        while let Some((used_as, name)) = pending.pop() {
+            for category in [b"XObject".as_slice(), b"Font", b"Pattern", b"ExtGState"] {
+                if used_as.is_some_and(|used_as| used_as != category) {
+                    continue;
+                }
+                let Some(entry) = resources
                     .get(category)
                     .ok()
                     .and_then(|c| resolve(self.doc, c).as_dict().ok())
                     .and_then(|c| c.get(&name).ok())
-                    .and_then(|t| t.as_reference().ok())
                 else {
                     continue;
                 };
-                if !visited.insert(target) || visited.len() > MAX_TREE_NODES {
+                if let Object::Reference(target) = entry
+                    && !visited.insert(*target)
+                {
                     continue;
                 }
-                let mut borrowed = Vec::new();
-                match self.doc.get_object(target) {
-                    Ok(Object::Stream(stream))
-                        if is_name(&stream.dict, b"Subtype", b"Form")
-                            && stream.dict.get(b"Resources").is_err() =>
-                    {
-                        borrowed.push(target);
-                    }
-                    Ok(Object::Dictionary(font))
-                        if is_name(font, b"Subtype", b"Type3")
-                            && font.get(b"Resources").is_err() =>
-                    {
-                        borrowed.extend(char_proc_ids(self.doc, font));
-                    }
-                    _ => {}
-                }
-                for id in borrowed {
-                    for used in self.stream_names(id)?.iter() {
-                        if names.insert(used.clone()) {
+                for id in self.borrowers(entry) {
+                    let borrowed = self.stream_names(id)?;
+                    self.count_names(borrowed.0.len())?;
+                    for used in &borrowed.0 {
+                        if names.0.insert(used.clone()) {
                             pending.push(used.clone());
                         }
                     }
@@ -642,9 +658,48 @@ impl<'a> Source<'a> {
         Ok(names)
     }
 
+    /// The content streams that a resource draws with the resources of the
+    /// content that uses it, because it has none of its own.
+    fn borrowers(&self, entry: &Object) -> Vec<ObjectId> {
+        let has_none = |dict: &Dictionary| dict.get(b"Resources").is_err();
+        let drawn = |entry: &Object| {
+            let id = entry.as_reference().ok()?;
+            let stream = resolve(self.doc, entry).as_stream().ok()?;
+            (bears_content(&stream.dict) && has_none(&stream.dict)).then_some(id)
+        };
+        match resolve(self.doc, entry) {
+            Object::Stream(_) => drawn(entry).into_iter().collect(),
+            Object::Dictionary(font) if is_name(font, b"Subtype", b"Type3") => {
+                if has_none(font) {
+                    char_proc_ids(self.doc, font)
+                } else {
+                    Vec::new()
+                }
+            }
+            Object::Dictionary(settings) => settings
+                .get(b"SMask")
+                .ok()
+                .and_then(|mask| resolve(self.doc, mask).as_dict().ok())
+                .and_then(|mask| drawn(mask.get(b"G").ok()?))
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Builds one output document from `selection` (0-based source page
     /// indices in output order; repeats become distinct page objects).
     pub(crate) fn build(&self, selection: &[usize], operation: &str) -> Result<Vec<u8>> {
+        let mut out = self.rebuild(selection, operation)?;
+        out.compress();
+        let mut bytes = Vec::new();
+        out.save_to(&mut bytes)?;
+        crate::assembly::validate_output_pdf(&bytes, selection.len(), operation)?;
+        Ok(bytes)
+    }
+
+    /// The document [`Source::build`] saves. Copied objects keep their number.
+    pub(crate) fn rebuild(&self, selection: &[usize], operation: &str) -> Result<Document> {
         let kept: BTreeSet<usize> = selection.iter().copied().collect();
         let mut forbidden: HashSet<ObjectId> = self.rebuilt.clone();
         for (index, id) in self.pages.iter().enumerate() {
@@ -682,7 +737,7 @@ impl<'a> Source<'a> {
         let mut written = HashSet::new();
         let mut out_pages = Vec::with_capacity(selection.len());
         for &index in selection {
-            let first = written.insert(index);
+            let first = written.insert(self.pages[index]);
             let page_id = if first {
                 self.pages[index]
             } else {
@@ -734,11 +789,7 @@ impl<'a> Source<'a> {
             }
         }
 
-        out.compress();
-        let mut bytes = Vec::new();
-        out.save_to(&mut bytes)?;
-        crate::assembly::validate_output_pdf(&bytes, selection.len(), operation)?;
-        Ok(bytes)
+        Ok(out)
     }
 
     fn build_page(
@@ -783,6 +834,7 @@ impl<'a> Source<'a> {
         copier: &mut Copier<'_, '_>,
     ) -> Result<Vec<Object>> {
         let mut out = Vec::new();
+        let mut listed = HashSet::new();
         for entry in &self.page_annots[index] {
             let (annot_id, dict) = match entry {
                 Object::Reference(id) => match self.doc.get_dictionary(*id) {
@@ -792,8 +844,14 @@ impl<'a> Source<'a> {
                 Object::Dictionary(dict) => (None, dict),
                 _ => continue,
             };
-            if annot_id.is_some_and(|id| copier.copied.contains(&id)) && first {
-                // Listed twice on the same page: keep one entry.
+            if let Some(id) = annot_id
+                && first
+                && copier.copied.contains(&id)
+            {
+                // Listed twice: one entry on each page.
+                if listed.insert(id) {
+                    out.push(Object::Reference(id));
+                }
                 continue;
             }
             let subtype = dict
@@ -838,8 +896,10 @@ impl<'a> Source<'a> {
                 annot.set("AA", filtered);
             }
             annot.remove(b"StructParent");
-            if !first {
+            if !first || annot.has(b"P") {
                 annot.set("P", Object::Reference(page_id));
+            }
+            if !first {
                 annot.remove(b"Popup");
                 annot.remove(b"IRT");
                 annot.remove(b"Parent");
@@ -847,6 +907,7 @@ impl<'a> Source<'a> {
             let transformed = Object::Dictionary(copier.dict(&annot, 0)?);
             match annot_id {
                 Some(id) if first => {
+                    listed.insert(id);
                     copier.copied.insert(id);
                     copier.out.objects.insert(id, transformed);
                     out.push(Object::Reference(id));
@@ -1070,11 +1131,7 @@ impl Copier<'_, '_> {
 
     /// A direct resource dictionary holding only the names in `used`, and
     /// the default colour spaces.
-    fn filtered_resources(
-        &mut self,
-        resources: &Dictionary,
-        used: &BTreeSet<Vec<u8>>,
-    ) -> Result<Object> {
+    fn filtered_resources(&mut self, resources: &Dictionary, used: &UsedNames) -> Result<Object> {
         let doc = self.source.doc;
         let mut out = Dictionary::new();
         for (key, value) in resources.iter() {
@@ -1086,9 +1143,10 @@ impl Copier<'_, '_> {
                 // named, so they always stay.
                 let implicit =
                     |name: &[u8]| key == b"ColorSpace" && DEFAULT_COLOR_SPACES.contains(&name);
+                self.source.count_names(category.len())?;
                 let mut filtered = Dictionary::new();
                 for (name, entry) in category.iter() {
-                    if (used.contains(name) || implicit(name))
+                    if (used.has(key, name) || implicit(name))
                         && let Some(entry) = self.value(entry, 1)?
                     {
                         filtered.set(name.clone(), entry);
@@ -1097,7 +1155,9 @@ impl Copier<'_, '_> {
                 if !filtered.is_empty() {
                     out.set(key.clone(), filtered);
                 }
-            } else if let Some(value) = self.value(value, 1)? {
+            } else if key == b"ProcSet"
+                && let Some(value) = self.value(value, 1)?
+            {
                 out.set(key.clone(), value);
             }
         }
@@ -1127,16 +1187,9 @@ impl Copier<'_, '_> {
                         .get(b"Resources")
                         .ok()
                         .and_then(|r| resolve(doc, r).as_dict().ok());
-                    let bears_content = is_name(&stream.dict, b"Subtype", b"Form")
-                        || stream
-                            .dict
-                            .get(b"PatternType")
-                            .and_then(Object::as_i64)
-                            .ok()
-                            == Some(1);
                     for (key, value) in stream.dict.iter() {
                         if key == b"Resources"
-                            && bears_content
+                            && bears_content(&stream.dict)
                             && let Some(resources) = own_resources
                         {
                             let used = source.content_names(&[id], Some(resources))?;
@@ -1291,6 +1344,12 @@ fn resolve<'d>(doc: &'d Document, object: &'d Object) -> &'d Object {
 
 fn is_name(dict: &Dictionary, key: &[u8], expected: &[u8]) -> bool {
     dict.get(key).and_then(Object::as_name).ok() == Some(expected)
+}
+
+/// Whether the stream with `dict` is a form or a tiling pattern.
+fn bears_content(dict: &Dictionary) -> bool {
+    is_name(dict, b"Subtype", b"Form")
+        || dict.get(b"PatternType").and_then(Object::as_i64).ok() == Some(1)
 }
 
 fn action_type(action: &Dictionary) -> Option<&[u8]> {
@@ -1889,7 +1948,10 @@ fn lzw(data: &[u8], early_change: bool) -> std::result::Result<(Vec<u8>, usize),
     Ok((out, data.len()))
 }
 
-fn ascii85(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
+pub(crate) fn ascii85(
+    data: &[u8],
+    leftovers: Leftovers,
+) -> std::result::Result<Vec<u8>, DecodeError> {
     let mut out = Vec::new();
     let mut group = [0u32; 5];
     let mut count = 0;
@@ -1938,7 +2000,10 @@ fn ascii85(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, De
     Ok(out)
 }
 
-fn ascii_hex(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>, DecodeError> {
+pub(crate) fn ascii_hex(
+    data: &[u8],
+    leftovers: Leftovers,
+) -> std::result::Result<Vec<u8>, DecodeError> {
     let mut out = Vec::with_capacity(data.len() / 2);
     let mut high: Option<u8> = None;
     let mut end = data.len();
@@ -2000,23 +2065,49 @@ fn run_length(data: &[u8], leftovers: Leftovers) -> std::result::Result<Vec<u8>,
     Ok(out)
 }
 
-fn is_delimiter(byte: u8) -> bool {
+pub(crate) fn is_delimiter(byte: u8) -> bool {
     matches!(
         byte,
         b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
     )
 }
 
-fn is_space(byte: u8) -> bool {
+pub(crate) fn is_space(byte: u8) -> bool {
     matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b'\x0c' | b'\0')
 }
 
-/// Every name token in a content stream outside strings, comments and inline
-/// image data — a superset of the resource names the stream uses.
-pub(crate) fn scan_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
-    let mut names = BTreeSet::new();
+/// The name that starts after a `/`, and how many bytes it takes.
+fn name_at(data: &[u8]) -> (Vec<u8>, usize) {
     let mut index = 0;
-    while index < data.len() {
+    let mut name = Vec::new();
+    while index < data.len() && !is_space(data[index]) && !is_delimiter(data[index]) {
+        if data[index] == b'#'
+            && let Some(hex) = data.get(index + 1..index + 3)
+            && let Ok(text) = std::str::from_utf8(hex)
+            && let Ok(byte) = u8::from_str_radix(text, 16)
+        {
+            name.push(byte);
+            index += 3;
+            continue;
+        }
+        name.push(data[index]);
+        index += 1;
+    }
+    (name, index)
+}
+
+/// Every name token in a content stream outside strings, comments and inline
+/// image data — a superset of the resource names the stream uses. Stops after
+/// more than [`MAX_NAMES`].
+pub(crate) fn scan_names(data: &[u8]) -> UsedNames {
+    let mut names = UsedNames::default();
+    // The names before the next operator.
+    let mut operands = Vec::new();
+    let mut pictures = PictureEnds::new(data.len());
+    // Where the entries of the last inline picture start.
+    let mut entries = 0;
+    let mut index = 0;
+    while index < data.len() && names.len() <= MAX_NAMES {
         match data[index] {
             b'%' => {
                 while index < data.len() && !matches!(data[index], b'\r' | b'\n') {
@@ -2049,22 +2140,12 @@ pub(crate) fn scan_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
                 index += 1;
             }
             b'/' => {
-                index += 1;
-                let mut name = Vec::new();
-                while index < data.len() && !is_space(data[index]) && !is_delimiter(data[index]) {
-                    if data[index] == b'#'
-                        && let Some(hex) = data.get(index + 1..index + 3)
-                        && let Ok(text) = std::str::from_utf8(hex)
-                        && let Ok(byte) = u8::from_str_radix(text, 16)
-                    {
-                        name.push(byte);
-                        index += 3;
-                        continue;
-                    }
-                    name.push(data[index]);
-                    index += 1;
+                let (name, length) = name_at(&data[index + 1..]);
+                operands.push(name);
+                index += 1 + length;
+                if operands.len() > MAX_OPERANDS {
+                    names.add(None, operands.drain(..));
                 }
-                names.insert(name);
             }
             byte if is_space(byte) || is_delimiter(byte) => index += 1,
             _ => {
@@ -2072,26 +2153,80 @@ pub(crate) fn scan_names(data: &[u8]) -> BTreeSet<Vec<u8>> {
                 while index < data.len() && !is_space(data[index]) && !is_delimiter(data[index]) {
                     index += 1;
                 }
-                if &data[start..index] == b"ID" {
-                    // Inline image data runs to whitespace, `EI`, whitespace.
-                    index += 1;
-                    while index + 2 <= data.len() {
-                        if is_space(data[index - 1])
-                            && &data[index..index + 2] == b"EI"
-                            && data
-                                .get(index + 2)
-                                .is_none_or(|b| is_space(*b) || is_delimiter(*b))
-                        {
-                            index += 2;
-                            break;
+                let word = &data[start..index];
+                if !is_operand(word) {
+                    names.add(category_of(word), operands.drain(..));
+                }
+                match word {
+                    b"BI" => entries = index,
+                    b"ID" => match pictures.find(&data[entries..start], &data[index..]) {
+                        Some(end) => {
+                            index += end + 2;
+                            entries = index;
                         }
-                        index += 1;
-                    }
+                        None => {
+                            // Everything after it that looks like a name.
+                            for rest in data[index..].split(|byte| *byte == b'/').skip(1) {
+                                if names.len() <= MAX_NAMES {
+                                    names.add(None, [name_at(rest).0]);
+                                }
+                            }
+                            return names;
+                        }
+                    },
+                    _ => {}
                 }
             }
         }
     }
+    names.add(None, operands);
     names
+}
+
+/// The resource names that content uses, each with the category its operator
+/// looks in, or none when that is not clear.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct UsedNames(BTreeSet<(Option<&'static [u8]>, Vec<u8>)>);
+
+impl UsedNames {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn add(&mut self, category: Option<&'static [u8]>, names: impl IntoIterator<Item = Vec<u8>>) {
+        self.0
+            .extend(names.into_iter().map(|name| (category, name)));
+    }
+
+    pub(crate) fn has(&self, category: &[u8], name: &[u8]) -> bool {
+        let category = RESOURCE_CATEGORIES
+            .into_iter()
+            .find(|known| *known == category);
+        self.0.contains(&(category, name.to_vec())) || self.0.contains(&(None, name.to_vec()))
+    }
+}
+
+/// Whether a word in content is a number or another value, and no operator.
+fn is_operand(word: &[u8]) -> bool {
+    matches!(word, b"true" | b"false" | b"null")
+        || word
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.'))
+}
+
+/// The category of resources that an operator looks names up in.
+fn category_of(operator: &[u8]) -> Option<&'static [u8]> {
+    Some(match operator {
+        b"Do" => b"XObject",
+        b"Tf" => b"Font",
+        b"gs" => b"ExtGState",
+        b"SCN" | b"scn" => b"Pattern",
+        b"sh" => b"Shading",
+        // `ID` ends the entries of an inline picture.
+        b"CS" | b"cs" | b"ID" => b"ColorSpace",
+        b"BDC" | b"DP" => b"Properties",
+        _ => return None,
+    })
 }
 
 #[cfg(test)]
@@ -2103,11 +2238,34 @@ mod tests {
         let content = b"/F1 12 Tf (not /Fake) Tj % /Comment\n<</MCID 0>> BDC /Im#31 Do \
                         BI /W 1 /H 1 ID \x00/Junk EI Q /Last gs";
         let names = scan_names(content);
-        let expected: BTreeSet<Vec<u8>> = [&b"F1"[..], b"MCID", b"Im1", b"W", b"H", b"Last"]
-            .iter()
-            .map(|n| n.to_vec())
-            .collect();
-        assert_eq!(names, expected);
+        let expected: [(&[u8], &[u8]); 6] = [
+            (b"Font", b"F1"),
+            (b"Properties", b"MCID"),
+            (b"XObject", b"Im1"),
+            (b"ColorSpace", b"W"),
+            (b"ColorSpace", b"H"),
+            (b"ExtGState", b"Last"),
+        ];
+        let expected = expected.map(|(category, name)| (Some(category), name.to_vec()));
+        assert_eq!(names.0, BTreeSet::from(expected));
+        // The end of a picture does not need white space before it.
+        let content = b"BI /W 1 /H 1 /BPC 8 /CS /G ID \x00EI /After gs";
+        assert!(scan_names(content).has(b"ExtGState", b"After"));
+        // Nothing gets lost when the end is not there.
+        let content = b"BI /W 1 /H 1 /CS /Own ID (\x00\x01 /After gs";
+        assert!(scan_names(content).has(b"ExtGState", b"After"));
+    }
+
+    #[test]
+    fn names_count_for_the_resources_their_operator_uses() {
+        let names = scan_names(b"/Fm1 Do /F1 -1.5 Tf /Odd nonsense /Late 12");
+        assert!(names.has(b"XObject", b"Fm1") && !names.has(b"Font", b"Fm1"));
+        assert!(names.has(b"Font", b"F1") && !names.has(b"XObject", b"F1"));
+        // Nothing is left out that some viewer might use.
+        for category in RESOURCE_CATEGORIES {
+            assert!(names.has(category, b"Odd") && names.has(category, b"Late"));
+        }
+        assert!(!names.has(b"Font", b"F2"));
     }
 
     #[test]
